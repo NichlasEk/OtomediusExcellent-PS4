@@ -18,7 +18,8 @@ struct TextureSampler {
             return true;
         if ((!mapped_invalid && fetch.type != FetchConstantType::kTexture) ||
             (fetch.format != TextureFormat::k_8 && fetch.format != TextureFormat::k_8_8_8_8 && fetch.format != TextureFormat::k_DXT1 &&
-             fetch.format != TextureFormat::k_DXT2_3 && fetch.format != TextureFormat::k_DXT4_5) ||
+             fetch.format != TextureFormat::k_DXT2_3 && fetch.format != TextureFormat::k_DXT4_5 &&
+             fetch.format != TextureFormat::k_CTX1) ||
             fetch.stacked || fetch.exp_adjust || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
             fetch.sign_y != TextureSign::kUnsigned || fetch.sign_z != TextureSign::kUnsigned ||
             fetch.sign_w != TextureSign::kUnsigned || fetch.mag_filter != fetch.min_filter ||
@@ -35,7 +36,7 @@ struct TextureSampler {
             log_bytes = 0;
         else if (fetch.format != TextureFormat::k_8_8_8_8) {
             block_size = 4;
-            log_bytes = fetch.format == TextureFormat::k_DXT1 ? 3 : 4;
+            log_bytes = (fetch.format == TextureFormat::k_DXT1 || fetch.format == TextureFormat::k_CTX1) ? 3 : 4;
         }
         if (fetch.packed_mips && std::min(width, height) <= 16) {
             if (std::bit_width(width - 1) > std::bit_width(height - 1))
@@ -128,6 +129,15 @@ struct TextureSampler {
         if (block_size == 4) {
             using namespace rex::xenos;
             const unsigned index = 4 * (row & 3) + (col & 3);
+            if (fetch.format == TextureFormat::k_CTX1) {
+                const unsigned select = (load(1) >> (2 * index)) & 3;
+                auto interp = [&](unsigned a, unsigned b) {
+                    return select == 0 ? a : select == 1 ? b : select == 2 ? (2 * a + b) / 3 : (a + 2 * b) / 3;
+                };
+                const unsigned r = interp((word >> 8) & 255, (word >> 24) & 255);
+                const unsigned g = interp(word & 255, (word >> 16) & 255);
+                word = r | (g << 8) | (255u << 24);
+            } else {
             const bool dxt1 = fetch.format == TextureFormat::k_DXT1;
             const u32 endpoints = dxt1 ? word : load(2);
             const unsigned a = endpoints & 65535, b = endpoints >> 16;
@@ -167,6 +177,7 @@ struct TextureSampler {
                         v = select == 2 ? (2 * v0 + v1) / 3 : (v0 + 2 * v1) / 3;
                 }
                 word |= v << (8 * c);
+            }
             }
         }
         Sample4 output{};

@@ -237,7 +237,19 @@ int main() {
     put(0,0xf0);
     bc.prepare();
     assert(bc.texel(0,0)[3] == 0 && bc.texel(1,0)[3] == 1);
-    puts("packed tiled BC1, BC2, BC3 and texture cache invalidation passed");
+    texture.format = TextureFormat::k_CTX1;
+    bc = bind_format();
+    put(0, 0x0030ff90); // g0=0x90, r0=0xff, g1=0x30, r1=0x00
+    put(1, 0xe4);       // selectors 0, 1, 2, 3 across first row
+    assert(std::fabs(bc.texel(0, 0)[0] - 1.f) < 0.00001f &&
+           std::fabs(bc.texel(0, 0)[1] - 0x90 / 255.f) < 0.00001f);
+    assert(std::fabs(bc.texel(1, 0)[0] - 0.f) < 0.00001f &&
+           std::fabs(bc.texel(1, 0)[1] - 0x30 / 255.f) < 0.00001f);
+    assert(std::fabs(bc.texel(2, 0)[0] - 170 / 255.f) < 0.00001f &&
+           std::fabs(bc.texel(2, 0)[1] - 0x70 / 255.f) < 0.00001f);
+    assert(std::fabs(bc.texel(3, 0)[0] - 85 / 255.f) < 0.00001f &&
+           std::fabs(bc.texel(3, 0)[1] - 0x50 / 255.f) < 0.00001f);
+    puts("packed tiled BC1, BC2, BC3, CTX1 and texture cache invalidation passed");
 
     texture.format = TextureFormat::k_8;
     texture.packed_mips = 0;

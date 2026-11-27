@@ -103,52 +103,67 @@ template <class PixelStage> bool raster_mesh_triangle(const MeshVertex (&v)[3], 
                     dy = (y[b] - y[a]) * (area > 0 ? 1.f : -1.f);
         inclusive[j] = dy < 0 || (dy == 0 && dx > 0);
     }
+    const float inv_area = 1.f / area;
+    float dw_dx[3], dw_dy[3], w_row[3];
+    for (unsigned j = 0; j < 3; ++j) {
+        const unsigned a = (j + 1) % 3, b = (j + 2) % 3;
+        dw_dx[j] = -(y[b] - y[a]) * inv_area;
+        dw_dy[j] = (x[b] - x[a]) * inv_area;
+        w_row[j] = edge(a, b, left + center, top + center) * inv_area;
+    }
+    const float vport_zscale = number(Register::PA_CL_VPORT_ZSCALE);
+    const float vport_zoffset = number(Register::PA_CL_VPORT_ZOFFSET);
+    const float clip_z_min = clip.dx_clip_space_def ? 0.f : -1.f;
+    const bool check_clip = !clip.clip_disable;
+    const bool d24s8 = ds.depth_format == DepthRenderTargetFormat::kD24S8;
+    const bool z_enable = depth.z_enable;
+    const bool z_write = depth.z_enable && depth.z_write_enable;
+    const unsigned zfunc = unsigned(depth.zfunc);
+    const bool alpha_test = control.alpha_test_enable;
+    const unsigned alpha_func = unsigned(control.alpha_func);
+    const bool persp = !mode.persp_corr_dis;
+    constexpr unsigned varyings = [] {
+        if constexpr (requires { PixelStage::varying_count; }) return PixelStage::varying_count;
+        else return 16u;
+    }();
     MeshColors colors;
     ps.SetExportSink(&colors);
-    for (int py = top; py < bottom; ++py)
-        for (int px = left; px < right; ++px) {
-            float weight[3];
-            bool covered = true;
-            for (unsigned j = 0; j < 3; ++j) {
-                weight[j] = edge((j + 1) % 3, (j + 2) % 3, px + center, py + center) / area;
-                if (weight[j] < 0 || (weight[j] == 0 && !inclusive[j]))
-                    covered = false;
-            }
-            if (!covered)
+    for (int py = top; py < bottom; ++py) {
+        float w0 = w_row[0], w1 = w_row[1], w2 = w_row[2];
+        for (int px = left; px < right; ++px, w0 += dw_dx[0], w1 += dw_dx[1], w2 += dw_dx[2]) {
+            if ((w0 < 0 || (w0 == 0 && !inclusive[0])) ||
+                (w1 < 0 || (w1 == 0 && !inclusive[1])) ||
+                (w2 < 0 || (w2 == 0 && !inclusive[2])))
                 continue;
-            const float ndc_z = weight[0] * z[0] + weight[1] * z[1] + weight[2] * z[2];
-            if (!clip.clip_disable && (ndc_z < (clip.dx_clip_space_def ? 0.f : -1.f) || ndc_z > 1.f))
+            const float ndc_z = w0 * z[0] + w1 * z[1] + w2 * z[2];
+            if (check_clip && (ndc_z < clip_z_min || ndc_z > 1.f))
                 continue;
-            const float frag_z = std::clamp(ndc_z * number(Register::PA_CL_VPORT_ZSCALE) +
-                                                number(Register::PA_CL_VPORT_ZOFFSET),
-                                            0.f, 1.f);
-            const u32 bits = ds.depth_format == DepthRenderTargetFormat::kD24S8
-                                 ? u32(std::nearbyint(double(frag_z) * 16777215.))
-                                 : Float32To20e4(frag_z, true);
+            const float frag_z = std::clamp(ndc_z * vport_zscale + vport_zoffset, 0.f, 1.f);
+            const u32 bits = d24s8 ? u32(std::nearbyint(double(frag_z) * 16777215.)) : Float32To20e4(frag_z, true);
             auto &depth_sample = edram_sample(ds.depth_base, tiles, px, py, true);
-            if (depth.z_enable && !mesh_compare(unsigned(depth.zfunc), float(bits), float(depth_sample >> 8)))
+            if (z_enable && !mesh_compare(zfunc, float(bits), float(depth_sample >> 8)))
                 continue;
-            if (!mode.persp_corr_dis) {
-                for (unsigned j = 0; j < 3; ++j)
-                    weight[j] *= iw[j];
-                const float sum = weight[0] + weight[1] + weight[2];
-                for (float &w : weight)
-                    w /= sum;
+            if constexpr (varyings > 0) {
+                float pw0 = w0, pw1 = w1, pw2 = w2;
+                if (persp) {
+                    pw0 *= iw[0];
+                    pw1 *= iw[1];
+                    pw2 *= iw[2];
+                    const float inv_sum = 1.f / (pw0 + pw1 + pw2);
+                    pw0 *= inv_sum;
+                    pw1 *= inv_sum;
+                    pw2 *= inv_sum;
+                }
+                auto *temps = ps.GetTempRegisters();
+                for (unsigned j = 0; j < varyings; ++j)
+                    for (unsigned c = 0; c < 4; ++c)
+                        temps[j * 4 + c] = pw0 * v[0].varyings[j][c] + pw1 * v[1].varyings[j][c] +
+                                           pw2 * v[2].varyings[j][c];
             }
-            auto *temps = ps.GetTempRegisters();
-            constexpr unsigned varyings = [] {
-                if constexpr (requires { PixelStage::varying_count; }) return PixelStage::varying_count;
-                else return 16u;
-            }();
-            for (unsigned j = 0; j < varyings; ++j)
-                for (unsigned c = 0; c < 4; ++c)
-                    temps[j * 4 + c] = weight[0] * v[0].varyings[j][c] + weight[1] * v[1].varyings[j][c] +
-                                       weight[2] * v[2].varyings[j][c];
             ps.Execute();
-            if (control.alpha_test_enable &&
-                !mesh_compare(unsigned(control.alpha_func), colors.rgba[0][3], ref))
+            if (alpha_test && !mesh_compare(alpha_func, colors.rgba[0][3], ref))
                 continue;
-            if (depth.z_enable && depth.z_write_enable)
+            if (z_write)
                 depth_sample = (bits << 8) | (depth_sample & 255);
             for (unsigned t = 0; t < 2; ++t) {
                 if (!(mask & (15u << (4 * t))))
@@ -168,5 +183,9 @@ template <class PixelStage> bool raster_mesh_triangle(const MeshVertex (&v)[3], 
                     }
             }
         }
+        w_row[0] += dw_dy[0];
+        w_row[1] += dw_dy[1];
+        w_row[2] += dw_dy[2];
+    }
     return true;
 }
