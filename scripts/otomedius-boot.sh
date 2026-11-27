@@ -34,6 +34,10 @@ awk '
   }
 ' <(cat "$source" titles/otomedius-excellent/orbis-{audio,files,pad}.inc) \
     "$obj/unresolved.txt" > "$out/unbound.inc"
+# The SDK file also contains host-only std::format helpers. Compile its standalone
+# Xbox error conversion namespace against the Orbis C++ library.
+sed -n '/^namespace rex::kernel::xboxkrnl {$/,$p' .deps/rexglue-sdk/src/base/status.cpp > "$out/ntstatus.inc"
+grep -q '^u32 RtlNtStatusToDosError(' "$out/ntstatus.inc"
 g="$(dirname "$obj")/generated"
 scripts/rex-orbis-build.sh --objects "$out" "$source" \
     -I"$g" -I"$out"

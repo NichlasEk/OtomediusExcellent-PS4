@@ -162,5 +162,10 @@ int main() {
     put(2, 0x001ff800);
     put(3, 0);
     assert(bc.texel(0, 0)[3] == 1 && bc.texel(1, 0)[3] == 0);
-    puts("packed tiled BC1, BC2 and BC3 sampling passed");
+    bc.prepare();
+    assert(bc.decoded && bc.texel(0,0)[3] == 1);
+    put(0,0xf0);
+    bc.prepare();
+    assert(bc.texel(0,0)[3] == 0 && bc.texel(1,0)[3] == 1);
+    puts("packed tiled BC1, BC2, BC3 and texture cache invalidation passed");
 }

@@ -4,6 +4,8 @@ struct GuestFile {
     int fd;
     u64 length;
     u64 position;
+    bool movie;
+    unsigned read_count;
 };
 GuestFile guest_files[64];
 unsigned file_reads;
@@ -92,7 +94,9 @@ REX_EXTERN(__imp__NtCreateFile) {
                 sceKernelClose(fd);
                 status = X_STATUS_OBJECT_NAME_INVALID;
             } else {
-                *slot = {next_handle, fd, static_cast<u64>(stat_info.st_size), 0};
+                const auto* extension = std::strrchr(path, '.');
+                *slot = {next_handle, fd, static_cast<u64>(stat_info.st_size), 0,
+                         extension && !strcasecmp(extension,".wmv"), 0};
                 next_handle += 4;
                 write_word(handle, slot->handle);
             }
@@ -167,6 +171,9 @@ REX_EXTERN(__imp__NtReadFile) {
             }
         }
     }
+    if (file->movie && ++file->read_count <= 6)
+        trace("OTOMEDIUS MOVIE READ handle=%08x offset=%llu length=%u bytes=%u status=%08x",
+              file->handle, static_cast<unsigned long long>(offset), length, bytes, status);
     file_result(ctx.r7.u32, status, bytes);
     if (event) {
         write_word(event + 4, 1);

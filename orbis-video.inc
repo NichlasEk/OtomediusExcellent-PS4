@@ -69,12 +69,22 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
     }
     auto* output = static_cast<u32*>(scanout.buffers[index]);
     unsigned colored = 0;
+    const unsigned swizzle = fetch.swizzle & 0x1ff;
+    const unsigned rgb = REXGPU_SWIZZLE_RGBA & 0x1ff;
+    constexpr unsigned bgr = (0u<<6) | (1u<<3) | 2u;
     for (u32 y = 0; y < height; ++y) {
         for (u32 x = 0; x < width; ++x) {
             const u32 offset = fetch.tiled ? scanout_tile_offset(x, y, pitch) : (y * pitch + x) * 4;
             u32 value;
             std::memcpy(&value, source + offset, sizeof(value));
             value = GPUSwap(value, fetch.endianness) & 0x00ffffff;
+            if (swizzle == bgr) {
+                value = ((value & 255) << 16) | (value & 0xff00) | (value >> 16);
+            } else if (swizzle != rgb) {
+                const unsigned components[]{value & 255, (value >> 8) & 255, value >> 16, 255, 0, 255, 0, 0};
+                value = components[swizzle & 7] | (components[(swizzle >> 3) & 7] << 8) |
+                        (components[(swizzle >> 6) & 7] << 16);
+            }
             colored += value != 0;
             output[y * width + x] = value | 0xff000000;
         }
@@ -82,8 +92,8 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
     if (sceVideoOutSubmitFlip(scanout.port, index, ORBIS_VIDEO_OUT_FLIP_VSYNC, ++scanout.frame) < 0)
         stop("Orbis VideoOut flip failed");
     static bool seen_color;
-    if (scanout.frame <= 3 || (colored && !seen_color)) {
-        trace("OTOMEDIUS VIDEOOUT FLIP frame=%u %ux%u nonblack=%u", scanout.frame, width, height, colored);
+    if (scanout.frame <= 3 || (colored && !seen_color) || !(scanout.frame % 60)) {
+        trace("OTOMEDIUS VIDEOOUT FLIP frame=%u %ux%u nonblack=%u swizzle=%03x time_us=%llu", scanout.frame, width, height, colored, fetch.swizzle, static_cast<unsigned long long>(sceKernelGetProcessTime()));
         seen_color |= colored != 0;
     }
 }

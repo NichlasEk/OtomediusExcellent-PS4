@@ -12,6 +12,8 @@
 #include <rex/xenos/packet.h>
 #include <rex/xenos/register.h>
 #include <rex/xenos/ucode.h>
+#include <rex/math.h>
+#include "ntstatus.inc"
 #include <orbis/AudioOut.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
@@ -131,7 +133,7 @@ struct Worker {
     unsigned references;
     u32 priority;
     u8 cpu;
-    bool suspended;
+    u8 suspended;
     bool entered;
     bool finished;
     bool resumed_by_title;
@@ -382,20 +384,15 @@ void object_name(u32 attributes, char (&name)[128]) {
     name[length] = 0;
 }
 
-void reached(const char* name, const PPCContext& ctx) {
-    const unsigned count = ++completed;
-    if (count <= 57 || (std::strcmp(name, "RtlEnterCriticalSection") &&
-                        std::strcmp(name, "RtlLeaveCriticalSection") &&
-                        std::strcmp(name, "RtlTryEnterCriticalSection") &&
-                        std::strcmp(name, "NtWaitForMultipleObjectsEx") &&
-                        std::strcmp(name, "NtSetEvent") &&
-                        std::strcmp(name, "KeDelayExecutionThread") &&
-                        std::strcmp(name, "KeSetEvent") &&
-                        std::strcmp(name, "KeWaitForMultipleObjects") &&
-                        std::strcmp(name, "XAudioGetVoiceCategoryVolume") &&
-                        std::strcmp(name, "XAudioSubmitRenderDriverFrame")))
+// Each import site identifies itself on first use. Hot polling imports can
+// execute thousands of times per frame and console I/O serializes the workers.
+void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen) {
+    const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 57 || (!seen.load(std::memory_order_relaxed) &&
+                        !seen.exchange(true, std::memory_order_relaxed)))
         trace("OTOMEDIUS IMPORT %02u %s lr=%08x\n", count, name, u32(ctx.lr));
 }
+#define reached(name, ctx) do { static std::atomic<bool> seen{}; record_import(name, ctx, seen); } while (false)
 
 [[noreturn]] void unbound(const char* name, const PPCContext& ctx) {
     stop(name, 1, u32(ctx.lr));
@@ -895,7 +892,7 @@ REX_EXTERN(__imp__VdSwap) {
     write_word(commands + 44, height);
     for (u32 i = 12; i < 64; ++i) write_word(commands + i * 4, BuildPacketType2());
     ++xenos_queued_swaps;
-    trace("OTOMEDIUS XENOS SWAP QUEUED %ux%u gpu=%08x format=%u\n", width, height, physical, format);
+    if (xenos_queued_swaps <= 3) trace("OTOMEDIUS XENOS SWAP QUEUED %ux%u gpu=%08x format=%u\n", width, height, physical, format);
     reached("VdSwap", ctx);
 }
 
@@ -926,11 +923,29 @@ REX_EXTERN(__imp__VdEnableRingBufferRPtrWriteBack) {
 }
 
 namespace {
+// Spin locks and critical sections sleep on their own address bucket so an
+// uncontended guest unlock doesn't wake all dispatcher and audio threads.
+struct LockWaiters {
+    pthread_cond_t condition{};
+    unsigned count{};
+    void wait() {
+        ++count;
+        if (pthread_cond_wait(&condition, &kernel_lock)) stop("guest lock wait failed");
+        --count;
+    }
+    void notify() {
+        if (count && pthread_cond_broadcast(&condition)) stop("guest lock wake failed");
+    }
+};
+LockWaiters lock_waiters[64];
+LockWaiters& waiters_for(const u8* address) {
+    return lock_waiters[(static_cast<u32>(address-guest_base) >> 2) % std::size(lock_waiters)];
+}
 void lock_guest_spin(PPCContext& ctx) {
     KernelLock guard;
     u8* lock = checked(ctx.r3.u32, 4);
     if (read_word(lock) == ctx.r13.u32) unbound("recursive guest spin lock", ctx);
-    while (read_word(lock)) guard.wait();
+    while (read_word(lock)) waiters_for(lock).wait();
     write_word(lock, ctx.r13.u32);
 }
 
@@ -939,7 +954,7 @@ void unlock_guest_spin(PPCContext& ctx) {
     u8* lock = checked(ctx.r3.u32, 4);
     if (read_word(lock) != ctx.r13.u32) unbound("guest spin lock owner mismatch", ctx);
     write_word(lock, 0);
-    guard.notify();
+    waiters_for(lock).notify();
 }
 } // namespace
 
@@ -1013,7 +1028,7 @@ REX_EXTERN(__imp__RtlEnterCriticalSection) {
     KernelLock guard;
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
-    while (read_word(cs + 24) && read_word(cs + 24) != owner) guard.wait();
+    while (read_word(cs + 24) && read_word(cs + 24) != owner) waiters_for(cs).wait();
     enter_critical_section(cs, owner);
     reached("RtlEnterCriticalSection", ctx);
 }
@@ -1040,7 +1055,7 @@ REX_EXTERN(__imp__RtlLeaveCriticalSection) {
     write_word(cs + 20, depth - 1);
     if (depth == 1) {
         write_word(cs + 24, 0);
-        guard.notify();
+        waiters_for(cs).notify();
     }
     reached("RtlLeaveCriticalSection", ctx);
 }
@@ -1256,10 +1271,7 @@ REX_EXTERN(__imp__RtlInitAnsiString) {
 
 REX_EXTERN(__imp__RtlNtStatusToDosError) {
     const u32 status = ctx.r3.u32;
-    if (status == 0) ctx.r3.u64 = 0;
-    else if (status == rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND) ctx.r3.u64 = 2;
-    else if (status == rex::kernel::X_STATUS_INVALID_HANDLE) ctx.r3.u64 = 6;
-    else stop("unmapped NT status", 1, u32(ctx.lr));
+    ctx.r3.u64 = rex::kernel::xboxkrnl::RtlNtStatusToDosError(status);
     reached("RtlNtStatusToDosError", ctx);
 }
 
@@ -1592,14 +1604,25 @@ REX_EXTERN(__imp__ObDereferenceObject) {
     reached("ObDereferenceObject", ctx);
 }
 
+REX_EXTERN(__imp__KeQueryBasePriorityThread) {
+    KernelLock guard;
+    const Worker* worker = find_worker(ctx.r3.u32,true);
+    if (worker) ctx.r3.u64 = worker->priority;
+    else if (ctx.r3.u32 == main_thread_object)
+        ctx.r3.u64 = base[main_thread_object + offsetof(rex::kernel::X_KTHREAD, priority)];
+    else ctx.r3.u64 = 0;
+    reached("KeQueryBasePriorityThread",ctx);
+}
+
 REX_EXTERN(__imp__KeSetBasePriorityThread) {
     KernelLock guard;
     Worker* worker = find_worker(ctx.r3.u32, true);
-    if (!worker) unbound("unsupported priority thread", ctx);
+    if (!worker && ctx.r3.u32 != main_thread_object) unbound("unsupported priority thread", ctx);
+    u8& stored = base[ctx.r3.u32 + offsetof(rex::kernel::X_KTHREAD, priority)];
     const i32 priority = ctx.r4.s32;
-    ctx.r3.u64 = worker->priority;
-    worker->priority = priority < 0 ? 0 : priority > 31 ? 31 : priority;
-    guest_base[worker->object() + offsetof(rex::kernel::X_KTHREAD, priority)] = worker->priority;
+    ctx.r3.u64 = worker ? worker->priority : stored;
+    stored = std::clamp(priority,0,31);
+    if (worker) worker->priority = stored;
     reached("KeSetBasePriorityThread", ctx);
 }
 
@@ -1628,16 +1651,34 @@ REX_EXTERN(__imp__KeSetAffinityThread) {
     reached("KeSetAffinityThread", ctx);
 }
 
+REX_EXTERN(__imp__NtSuspendThread) {
+    KernelLock guard;
+    const u32 current = thread_address(ctx);
+    Worker* worker = ctx.r3.u32 == 0xfffffffe ? find_worker(current,true) : find_worker(ctx.r3.u32);
+    if (ctx.r4.u32) write_word(checked(ctx.r4.u32,4), worker ? worker->suspended : 0);
+    if (!worker) ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
+    else if (worker->finished) ctx.r3.u64 = rex::kernel::X_STATUS_THREAD_IS_TERMINATING;
+    else if (worker->suspended == 127) ctx.r3.u64 = 0xc000004a; // STATUS_SUSPEND_COUNT_EXCEEDED
+    else {
+        if (worker->entered && !worker->suspended && worker->object() != current)
+            unbound("external suspend of running guest thread",ctx);
+        base[worker->object() + offsetof(rex::kernel::X_KTHREAD,suspend_count)] = ++worker->suspended;
+        reached("NtSuspendThread",ctx);
+        while (worker->object() == current && worker->suspended) guard.wait();
+        ctx.r3.u64 = 0;
+    }
+}
+
 REX_EXTERN(__imp__NtResumeThread) {
     KernelLock guard;
     Worker* worker = find_worker(ctx.r3.u32);
-    if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), worker && worker->suspended);
+    if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), worker ? worker->suspended : 0);
     if (!worker) {
         ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
     } else {
-        worker->suspended = false;
+        if (worker->suspended) --worker->suspended;
         worker->resumed_by_title = true;
-        base[worker->object() + offsetof(rex::kernel::X_KTHREAD, suspend_count)] = 0;
+        base[worker->object() + offsetof(rex::kernel::X_KTHREAD, suspend_count)] = worker->suspended;
         ctx.r3.u64 = 0;
         guard.notify();
         observe_workers();
@@ -2031,7 +2072,10 @@ void dispatch_xenos_interrupt(u32 mask, u32 source, KernelLock& guard) {
         guard.acquire();
         xenos_irq_active &= ~(1u << cpu);
         ctx.fpscr.SetCSR(host_fpscr);
-        if (source) trace("OTOMEDIUS XENOS IRQ RETURN cpu=%u\n", cpu);
+        if (source) {
+            static unsigned reports;
+            if (reports < 4) { ++reports; trace("OTOMEDIUS XENOS IRQ RETURN cpu=%u\n", cpu); }
+        }
         else if (xenos_vblanks <= 3) trace("OTOMEDIUS XENOS VBLANK PASS cpu=%u count=%u", cpu, xenos_vblanks);
     }
 }
@@ -2358,7 +2402,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         (xenos_shaders[0].hash == 0xfd61825076b3f98aull || xenos_shaders[0].hash == 0x2ea75db71d86aca8ull) &&
                         xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
                         TextureSampler sampler;
-                        if (sampler.bind(0) && draw_solid_rect(false, &sampler)) break;
+                        if (sampler.bind(0)) {
+                            sampler.prepare();
+                            if (draw_solid_rect(false, &sampler)) break;
+                        }
                     }
                     trace("OTOMEDIUS TEX bool=%08x fetch=%08x,%08x,%08x,%08x,%08x,%08x first=%u",
                         xenos_registers[static_cast<u32>(Register::SHADER_CONSTANT_BOOL_128_159)],tf.dword_0,tf.dword_1,tf.dword_2,tf.dword_3,tf.dword_4,tf.dword_5,
@@ -2413,7 +2460,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
             case PM4_XE_SWAP: {
                 if (payload != 4 || stream.word(1) != kSwapSignature || !gpu_memory(stream.word(2), 4))
                     stop("invalid Xenos swap packet");
-                trace("OTOMEDIUS XENOS SWAP RECEIVED %ux%u gpu=%08x\n",
+                if (scanout.frame < 3) trace("OTOMEDIUS XENOS SWAP RECEIVED %ux%u gpu=%08x\n",
                             stream.word(3), stream.word(4), stream.word(2));
                 present_xenos_scanout(stream.word(2), stream.word(3), stream.word(4));
                 break;
@@ -2585,6 +2632,8 @@ extern "C" void __assert_fail(const char*, const char*, int, const char*) {
 
 int main() {
     trace("OTOMEDIUS Orbis entry diagnostic");
+    for (auto& bucket : lock_waiters)
+        if (pthread_cond_init(&bucket.condition,nullptr)) stop("guest lock condition initialization failed");
     if (pthread_mutex_init(&kernel_lock, nullptr) || pthread_cond_init(&kernel_changed, nullptr))
         stop("kernel synchronization initialization failed");
     void* address = nullptr;

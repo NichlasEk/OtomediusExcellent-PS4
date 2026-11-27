@@ -17,6 +17,9 @@ run=$(scripts/otomedius-codegen.sh rex)
 scripts/otomedius-orbis.sh "$run"
 ```
 
+Orbis-steget bygger gästkoden med `-O1`. För diagnostik kan du sätta
+`OTOMEDIUS_PPC_OPT=0` när du kör `scripts/otomedius-orbis.sh`.
+
 Ange en alternativ källa med `scripts/otomedius-codegen.sh rex /sökväg/till/default.xex`.
 Skriptet verifierar hashen före och efter kopiering. Körningarna hamnar under
 Git-ignorerade `private/otomedius-excellent/` och behöver en systemd-användarsession
@@ -34,7 +37,7 @@ för tids- och minnesgränserna. Orbis-steget producerar en relokerbar ELF och
   öppnade 126 olika spelfiler på Titan skrivskyddat. Testet avslutades
   efter 15 sekunder. Loggen har varningar för XMA och
   `NtQueryInformationFile(XFileXctdCompressionInformation)`.
-  Renderad bild och spelbarhet återstår.
+  Linux-körningen med Vulkan visade också Konami-logotypen.
 
 ## Startdiagnostik på Orbis
 
@@ -93,10 +96,16 @@ I shadPS4 ritar den vägen uppstartsrektanglar med fyra sampel per pixel,
 skriver djup och stencil och kopierar kaklade färg- och djupytor ur EDRAM.
 De tre första 1280 × 720-buffertarna var svarta. Den fjärde innehöll
 276 340 pixlar med färgdata och visade spelets ESRB-skylt under intoningen.
-Skärmdumpen från shadPS4 ligger i `build/otomedius-window-capture/shad-color.png`.
+Porten passerar sedan 700 presenterade bilder och visar den röda Konami-logotypen.
+Lokala skärmdumpar från shadPS4 ligger i `build/otomedius-shad-esrb.png` och
+`build/otomedius-shad-konami.png`.
 Spritevägen samplar RGBA8 och BC1/BC2/BC3, använder vertexfärg, alfatest
 och blandning i EDRAM. Meny, styrning inne på en bana och speltempo återstår
 att verifiera.
+Med den optimerade PPC-koden kom första färgade bilden efter cirka nio sekunder.
+Under Konami-skärmen läste spelet en Start-tryckning (`0010`) och därefter
+släppet (`0000`) via shadPS4. Spelet öppnade sedan `SEQ_OP/op_000.wmv`
+och startade två arbetstrådar. Den ena nådde `NtSuspendThread`.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
 Som referens visar ReXGlue med Vulkan på Linux spelets uppstartslogotyp
 med samma lokala rip.

@@ -79,20 +79,30 @@ bool resolve_color_surface() {
     const u32 depth_clear = xenos_registers[static_cast<u32>(Register::RB_DEPTH_CLEAR)];
     const u32 tiles = (surface.surface_pitch + 79) / 80;
     for (int y = rect.top; y < rect.bottom; ++y) {
-        for (int x = rect.left; x < rect.right; ++x) {
-            u32 pixel = edram_sample(is_depth ? depth.depth_base : color.color_base, tiles, x, y, is_depth);
+        // Four adjacent 32-bit texels are contiguous in both tile layouts.
+        // Resolve bounds are aligned to eight, including clipped rectangles.
+        using Pixels = u32 __attribute__((ext_vector_type(4)));
+        for (int x = rect.left; x < rect.right; x += 4) {
+            Pixels pixels;
+            std::memcpy(&pixels, &edram_sample(is_depth ? depth.depth_base : color.color_base,
+                                              tiles, x, y, is_depth), sizeof(pixels));
             if (!is_depth && dest.copy_dest_swap)
-                pixel = (pixel & 0xff00ff00) | ((pixel >> 16) & 0xff) | ((pixel & 0xff) << 16);
-            pixel = GPUSwap(pixel, static_cast<Endian>(dest.copy_dest_endian));
-            std::memcpy(target + scanout_tile_offset(x, y, stride), &pixel, sizeof(pixel));
+                pixels = (pixels & 0xff00ff00u) | ((pixels >> 16) & 255u) | ((pixels & 255u) << 16);
+            for (unsigned i = 0; i < 4; ++i)
+                pixels[i] = GPUSwap(pixels[i], static_cast<Endian>(dest.copy_dest_endian));
+            std::memcpy(target + scanout_tile_offset(x, y, stride), &pixels, sizeof(pixels));
         }
     }
-    // Copy the complete rectangle before clearing potentially overlapping EDRAM tiles.
+    // Finish reading before clearing potentially overlapping color and depth tiles.
     if (control.color_clear_enable || control.depth_clear_enable) {
         for (int y = rect.top; y < rect.bottom; ++y) {
-            for (int x = rect.left; x < rect.right; ++x) {
-                if (control.color_clear_enable) edram_sample(color.color_base, tiles, x, y, false) = color_clear;
-                if (control.depth_clear_enable) edram_sample(depth.depth_base, tiles, x, y, true) = depth_clear;
+            for (int x = rect.left; x < rect.right;) {
+                const int count = std::min(rect.right - x, 40 - x % 40);
+                if (control.color_clear_enable)
+                    std::fill_n(&edram_sample(color.color_base, tiles, x, y, false), count, color_clear);
+                if (control.depth_clear_enable)
+                    std::fill_n(&edram_sample(depth.depth_base, tiles, x, y, true), count, depth_clear);
+                x += count;
             }
         }
     }

@@ -3,6 +3,8 @@ using Sample4 = float __attribute__((ext_vector_type(4)));
 struct TextureSampler {
     rex::xenos::TextureFetch fetch{};
     const u8 *bytes = nullptr;
+    const Sample4 *decoded = nullptr;
+    u32 storage_bytes = 0;
     unsigned width = 0, height = 0, pitch = 0, log_bytes = 2, block_size = 1, origin_x = 0, origin_y = 0;
 
     bool bind(unsigned slot) {
@@ -42,13 +44,54 @@ struct TextureSampler {
         unsigned rows = origin_y + (height + block_size - 1) / block_size;
         if (fetch.tiled)
             rows = (rows + 31) & ~31u;
-        bytes = gpu_memory(fetch.base_address << 12, (pitch * rows) << log_bytes);
+        storage_bytes = (pitch * rows) << log_bytes;
+        bytes = gpu_memory(fetch.base_address << 12, storage_bytes);
         return bytes != nullptr;
+    }
+
+    void prepare() {
+        decoded = nullptr;
+        // Recheck the source bytes on every draw: Xbox games may recycle an address
+        // or repopulate an existing texture without changing the fetch descriptor.
+        constexpr unsigned small = 512*512, large = 2048*1024;
+        const unsigned texels = width*height;
+        if (!bytes || texels > large || storage_bytes > large*4) return;
+        struct Cache {
+            rex::xenos::TextureFetch descriptor{};
+            u8* original;
+            Sample4* pixels;
+            bool valid{};
+        };
+        static u8 small_original[3][small*4], large_original[large*4];
+        static Sample4 small_pixels[3][small], large_pixels[large];
+        static Cache entries[]{
+            {{},small_original[0],small_pixels[0]}, {{},small_original[1],small_pixels[1]},
+            {{},small_original[2],small_pixels[2]}, {{},large_original,large_pixels}
+        };
+        static unsigned next;
+        const bool big = texels > small || storage_bytes > small*4;
+        for (unsigned i = big ? 3 : 0; i < (big ? 4u : 3u); ++i) {
+            auto& entry = entries[i];
+            if (entry.valid && !std::memcmp(&entry.descriptor,&fetch,sizeof(fetch)) &&
+                !std::memcmp(entry.original,bytes,storage_bytes)) {
+                decoded = entry.pixels;
+                return;
+            }
+        }
+        auto& entry = entries[big ? 3u : next++ % 3];
+        entry.descriptor = fetch;
+        std::memcpy(entry.original,bytes,storage_bytes);
+        for (unsigned row=0;row<height;++row)
+            for (unsigned col=0;col<width;++col)
+                entry.pixels[row*width+col] = texel(col,row);
+        entry.valid = true;
+        decoded = entry.pixels;
     }
 
     Sample4 texel(int x, int y) const {
         unsigned col = std::clamp(x, 0, int(width) - 1);
         unsigned row = std::clamp(y, 0, int(height) - 1);
+        if (decoded) return decoded[row*width+col];
         const unsigned bx = origin_x + col / block_size, by = origin_y + row / block_size;
         const unsigned offset =
             fetch.tiled ? scanout_tile_offset(bx, by, pitch, log_bytes) : ((by * pitch + bx) << log_bytes);
@@ -120,6 +163,15 @@ struct TextureSampler {
             return texel(int(s), int(t));
         const int col = int(std::floor(s - 0.5f)), row = int(std::floor(t - 0.5f));
         const float x = s - 0.5f - col, y = t - 0.5f - row;
+        if (decoded) {
+            const unsigned left = std::clamp(col,0,int(width)-1), right = std::clamp(col+1,0,int(width)-1);
+            const Sample4* top = decoded + unsigned(std::clamp(row,0,int(height)-1))*width;
+            const Sample4* bottom = decoded + unsigned(std::clamp(row+1,0,int(height)-1))*width;
+            if (x == 0 && y == 0) return top[left];
+            const auto upper = top[left] + (top[right]-top[left])*x;
+            const auto lower = bottom[left] + (bottom[right]-bottom[left])*x;
+            return upper + (lower-upper)*y;
+        }
         const auto a = texel(col, row), b = texel(col + 1, row), c = texel(col, row + 1),
                    d = texel(col + 1, row + 1);
         return (a + (b - a) * x) * (1.f - y) + (c + (d - c) * x) * y;

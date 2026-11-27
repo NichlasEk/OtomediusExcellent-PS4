@@ -149,6 +149,55 @@ bool draw_solid_rect(bool null_texture_quad = false, const TextureSampler *sampl
         } else
             return false;
     }
+    // An unbound texture supplies (0,0,0,0). Alpha blends therefore preserve
+    // every destination channel, while the unblended postprocess overwrites it.
+    const bool zero_source = null_texture_quad || (sampler && !sampler->bytes);
+    if (zero_source && !depth.z_write_enable && !depth.stencil_enable) {
+        if (control.alpha_test_enable && 0.f < reg_float(Register::RB_ALPHA_REF)) return true;
+        if (blend == 0x01060106 || blend == 0x07060706) return true;
+        if (mask == UINT32_MAX && blend == 0x10001) {
+            for (unsigned row = unsigned(y.first)*sy; row < unsigned(y.second)*sy; ++row) {
+                unsigned col = unsigned(x.first)*sx;
+                const unsigned end = unsigned(x.second)*sx;
+                while (col < end) {
+                    const unsigned length = std::min(80-col%80, end-col);
+                    std::fill_n(&edram_sample(target.color_base, tiles, col, row, false), length, 0u);
+                    col += length;
+                }
+            }
+            return true;
+        }
+    }
+    if (sampler && sx == 1 && sy == 1 && mask == UINT32_MAX && !depth.z_enable && !depth.stencil_enable &&
+        std::all_of(gradient_x,gradient_x+4,[](float d){return d==0;}) &&
+        std::all_of(gradient_y,gradient_y+4,[](float d){return d==0;})) {
+        using Channels = u8 __attribute__((ext_vector_type(4)));
+        const Sample4 tint{vertex[0][3],vertex[0][4],vertex[0][5],vertex[0][6]};
+        const float du = (uv[1][0]-uv[0][0])/(px[1]-px[0]);
+        const float dv = (uv[2][1]-uv[0][1])/(py[2]-py[0]);
+        const float ref = reg_float(Register::RB_ALPHA_REF);
+        for (int row = y.first; row < y.second; ++row) {
+            const float v = uv[0][1] + (row+center-py[0])*dv;
+            for (int col = x.first; col < x.second;) {
+                const int end = std::min(x.second,col+80-col%80);
+                u32* target_pixel = &edram_sample(target.color_base,tiles,col,row,false);
+                for (;col<end;++col,++target_pixel) {
+                    const float u = uv[0][0] + (col+center-px[0])*du;
+                    const Sample4 source = sampler->sample(u,v)*tint;
+                    const float alpha = source[3];
+                    if ((control.alpha_test_enable && alpha < ref) || (!alpha && blend != 0x10001)) continue;
+                    Sample4 out = source*255.f;
+                    if (blend != 0x10001 && (blend == 0x01060106 || alpha != 1.f)) {
+                        const Sample4 dest = __builtin_convertvector(std::bit_cast<Channels>(*target_pixel),Sample4);
+                        out = out*alpha + dest*(blend == 0x01060106 ? 1.f : 1.f-alpha);
+                    }
+                    out = (out < 255.f ? out : Sample4{255,255,255,255});
+                    *target_pixel = std::bit_cast<u32>(__builtin_convertvector(__builtin_elementwise_roundeven(out),Channels));
+                }
+            }
+        }
+        return true;
+    }
     for (int row = y.first; row < y.second; ++row) {
         for (int col = x.first; col < x.second; ++col) {
             Sample4 tex = {1.f, 1.f, 1.f, 1.f};
