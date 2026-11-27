@@ -37,7 +37,8 @@ void read_mesh_texture(const rex::xenos::ucode::TextureFetchInstruction &instr, 
     std::memcpy(out, &pixel, sizeof(pixel));
 }
 
-bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xenos::reg::VGT_DMA_SIZE dma) {
+bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xenos::reg::VGT_DMA_SIZE dma,
+               unsigned& visible) {
     using namespace rex::xenos;
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     if (!count || count % 3 || count > dma.num_words)
@@ -62,7 +63,7 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
     ps.SetShader(ShaderType::kPixel, pixel_program);
     ps.SetTextureRead(read_mesh_texture);
     vs.SetTextureRead(read_mesh_texture);
-    unsigned visible = 0;
+
     for (unsigned i = 0; i < count; i += 3) {
         MeshVertex triangle[3];
         unsigned outside = 63;
@@ -95,14 +96,33 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
             ++visible;
         }
     }
-    static bool stage_draw_logged = false;
-    if (!stage_draw_logged && xenos_shaders[1].hash == 0xfb09318d7970ff0eull) {
-        trace("OTOMEDIUS STAGE MESH indices=%u triangles=%u potentially_visible=%u textures=%08x",
-              count, count / 3, visible, mesh_textures.bound);
-        stage_draw_logged = true;
-    }
     static unsigned draws;
     if (++draws <= 3)
         trace("OTOMEDIUS MESH vertices=%u triangles=%u potentially_visible=%u", count, count / 3, visible);
     return true;
+}
+
+bool draw_indexed_material(u32 address, u32 count, rex::xenos::IndexFormat format,
+                           rex::xenos::reg::VGT_DMA_SIZE dma) {
+    struct Material { u64 vertex, pixel; bool logged; };
+    static Material materials[] = {
+        {0x9ad1b357a2eba08full, 0xfae4b99e277848deull, false},
+        {0x2f27433c74ff92aaull, 0x39f9d06bc798d164ull, false},
+        {0x8a1c9e502f5da0e5ull, 0x7e5b32412ea3cd1bull, false},
+        {0x1639c29e6440a3d3ull, 0xfb09318d7970ff0eull, false},
+        {0x50f856c61cce2fc8ull, 0xea58fc1478f6e859ull, false},
+    };
+    for (auto& material : materials) {
+        if (material.vertex != xenos_shaders[0].hash || material.pixel != xenos_shaders[1].hash) continue;
+        unsigned visible = 0;
+        if (!draw_mesh(address, count, format, dma, visible)) return false;
+        if (!material.logged) {
+            trace("OTOMEDIUS STAGE MESH vs=%016llx ps=%016llx indices=%u triangles=%u potentially_visible=%u textures=%08x",
+                  static_cast<unsigned long long>(material.vertex), static_cast<unsigned long long>(material.pixel),
+                  count, count / 3, visible, mesh_textures.bound);
+            material.logged = true;
+        }
+        return true;
+    }
+    return false;
 }

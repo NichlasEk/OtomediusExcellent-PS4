@@ -128,10 +128,13 @@ I shadPS4 öppnades 187 olika effektfiler och fiendemodeller för banan.
 I shadPS4 slutförde mesh-renderaren anropet med 3 660 index, vertexshader
 `1639c29e6440a3d3` och pixelshader `fb09318d7970ff0e`. Alla 1 220 trianglar
 låg utanför klippvolymen i det anropet. Pixelshaderutdata är därför ännu
-overifierade. Nästa stopp är ett annat anrop med 651 index, vertexshader
-`50f856c61cce2fc8` och pixelshader `ea58fc1478f6e859`. Senaste laddningsbilden
-finns i `build/otomedius-shad-first-stage-loading.png`.
-Flygning och skott återstår att verifiera. Vapenvalets 3D-scen körde i cirka 1–1,5 bilder/s.
+overifierade. Vid nästa anrop, med 651 index, körde renderaren vertexshader
+`50f856c61cce2fc8` och pixelshader `ea58fc1478f6e859`. Alla 217 trianglar
+passerade klippvolymens första test och shaderparet använde texturplats 0.
+Efter laddningsbilden visade shadPS4 Aobas HUD mot svart bakgrund
+(`build/otomedius-shad-stage-hud.png`). Mellan bild 1740 och 1800 gick
+det 133,4 sekunder, cirka 0,45 bilder/s. Flygning och skott återstår
+att verifiera. Vapenvalets 3D-scen körde i cirka 1–1,5 bilder/s.
 Skärmdumpar ligger i `build/otomedius-shad-main-menu.png`,
 `build/otomedius-shad-level-select.png` och `build/otomedius-shad-weapon-select.png`.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
