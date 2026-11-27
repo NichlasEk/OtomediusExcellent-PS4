@@ -72,7 +72,7 @@ Fysiska allokeringar får Orbis-direktminne och en separat GPU-adress
 som kommandoprocessorn översätter till samma bakomliggande minne.
 Spelet sätter upp en primärring på 32 KiB och en adress för läspekaren.
 
-Emulatorskriptet verifierar två riktiga PM4-inskickningar. Den första
+Emulatorskriptet kontrollerar de två första PM4-inskickningarna. Den första
 förbrukar 22 ringord med `ME_INIT`, en indirekt lista och en registerväntan.
 Den andra förbrukar tre ringord som pekar på flera indirekta listor.
 De laddar en 24-ords vertexshader och en 9-ords pixelshader. Kommandoprocessorn
@@ -80,11 +80,20 @@ känner igen de båda uppstartsprogrammen på kodhash och fullbordar deras 24
 punkter när färg- och djup/stencilskrivning är avstängd. Den publicerar
 sedan shaderhändelserna och ringens läspekare.
 
-En senare lista kör spelets grafikavbrott med egen gäststack och PCR för
-CPU 2. `VdSwap` skriver sedan ett 1280 × 720-paket i spelets kommandobuffert.
-Testet verifierar att spelet köar växlingen. Startens PM4-kommandon körs
-synkront på CPU:n. Orbis-rendering av synliga draw-anrop och första
-presenterade spelbilden återstår.
+Spelets grafikavbrott körs med egen gäststack och PCR för CPU 2. Porten
+levererar också VBlank-avbrott. `VdSwap` skriver ett 1280 × 720-paket i
+spelets kommandobuffert. När D3D länkar nya indirekta listor utan att
+skriva ringens skrivpekare, läser porten listornas GPU-adresser och ordantal
+från de publicerade deskriptorerna. I shadPS4 når den vägen laddningen av
+en 27-ords vertexshader, en 159-ords pixelshader och `PM4_DRAW_INDX` med
+färgskrivning aktiverad. Körningen stannar där eftersom draw-anropet
+behöver en Xenos-renderare. Första presenterade spelbilden återstår.
+
+VideoOut-vägen för `PM4_XE_SWAP` kopierar en 720p RGBA8-yta till två
+Orbis-buffertar och avkodar Xenos tiling när ytan använder det. Ett separat
+shadPS4-test matade in en egen färgyta och visade sex bildväxlingar, inklusive
+återanvändning av båda buffertarna. Skärmdumpen från testet ligger lokalt i
+`build/otomedius-videoout-test-window.png`.
 
 Spelet registrerar en XAudio-klient. En Orbis-tråd anropar spelets
 mixer och skickar PCM i block om 256 stereosampel vid 48 kHz till AudioOut.
@@ -97,7 +106,11 @@ Ange en annan ripkatalog med `OTOMEDIUS_GAME_ROOT`. Standardgränsen är
 Xbox-filvägen
 `GAME:\` öppnas och läses via den mappningen. Starttestet verifierar
 första läsningen av `BLACK.XTX`, följd av fler filer för uppstarten.
-Styrning och speltest i shadPS4 återstår före konsoltestet.
+En tidigare körning tog sig förbi en eventväntan med `WaitAll`, öppnade
+shadPS4:s virtuella handkontroll via Orbis Pad och läste ett neutralt
+tillstånd. Det separata shadPS4-testet verifierade även att tangentbordets
+`n` går via PlayStation Cross till Xbox A. Knapprespons inne i spelet och
+speltest i shadPS4 återstår före konsoltestet.
 
 ## Kodgenerering
 

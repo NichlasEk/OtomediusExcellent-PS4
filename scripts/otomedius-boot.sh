@@ -32,7 +32,7 @@ awk '
   FNR != NR && /^__imp__[a-zA-Z0-9_]+ U / && !defined[$1] {
       printf "REX_EXTERN(%s) { unbound(\"%s\", ctx); }\n", $1, $1
   }
-' <(cat "$source" titles/otomedius-excellent/orbis-{audio,files}.inc) \
+' <(cat "$source" titles/otomedius-excellent/orbis-{audio,files,pad}.inc) \
     "$obj/unresolved.txt" > "$out/unbound.inc"
 g="$(dirname "$obj")/generated"
 scripts/rex-orbis-build.sh --objects "$out" "$source" \
@@ -41,7 +41,7 @@ sed -e 's/\*(\.data)/\*(.data .data.*)/' \
     -e 's/\*(\.text \.text\.\*)/*(.text .text.* rexguest)/' "$sdk/link.x" > "$out/link.x"
 ld.lld -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
     -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
-    -lc -lkernel -lc++ -lc++abi -lm -lSceAudioOut -o "$out/app.elf"
+    -lc -lkernel -lc++ -lc++abi -lm -lSceAudioOut -lSceVideoOut -lScePad -lSceUserService -o "$out/app.elf"
 "$sdk/bin/linux/create-fself" -in="$out/app.elf" -out="$out/app.oelf" \
     --eboot "$out/app/eboot.bin" --paid 0x3800000000000011
 sha256sum "$out/app/eboot.bin"

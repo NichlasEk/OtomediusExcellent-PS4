@@ -20,6 +20,9 @@ status=0
 systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 \
     timeout -k 3s "${seconds}s" "$shad" --override-root "$out/profile" -g "$eboot" --mount "$game_root" /otodata \
     > "$out/shad.log" 2>&1 || status=$?
+rg 'OTOMEDIUS (WORKER CHECKPOINT PASS|XENOS (RING|WRITEBACK|SHADER|SUBMISSION PASS|IRQ RETURN|LINKED LIST|VBLANK PASS|SWAP|FENCE|DRAW)|VIDEOOUT FLIP|PAD (OPEN|STATE PASS)|AUDIO (CLIENT|PCM PASS)|FILE READ PASS)' \
+   "$out/shad.log" || true
+printf 'shadPS4 status %s\n' "$status"
 if ! rg -q 'OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS RING gpu=[0-9a-f]+ bytes=32768' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=0 end=22 words=22' "$out/shad.log" ||
@@ -31,9 +34,6 @@ if ! rg -q 'OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3' "$out/shad.log
     tail -25 "$out/shad.log" >&2
     exit 1
 fi
-rg 'OTOMEDIUS (WORKER CHECKPOINT PASS|XENOS (RING|WRITEBACK|SHADER|SUBMISSION PASS|IRQ RETURN|SWAP)|AUDIO (CLIENT|PCM PASS)|FILE READ PASS)' \
-   "$out/shad.log"
-printf 'shadPS4 status %s\n' "$status"
 if (( status == 133 )); then
     rg -F 'OTOMEDIUS STOP ' "$out/shad.log"
 elif (( status != 0 && status != 124 )); then
