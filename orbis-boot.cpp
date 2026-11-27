@@ -11,6 +11,7 @@
 #include <rex/xenos/format.h>
 #include <rex/xenos/packet.h>
 #include <rex/xenos/register.h>
+#include <rex/xenos/ucode.h>
 #include <orbis/AudioOut.h>
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
@@ -1764,6 +1765,37 @@ u32 xenos_constant_register(u32 type_offset) {
     return bases[type] + (type_offset & 0x7ff);
 }
 
+// A fully clipped draw can still export memory from its vertex shader.
+bool vertex_exports_only_to_rasterizer(const XenosShader& shader) {
+    using namespace rex::xenos::ucode;
+    u32 limit = shader.words / 3;
+    for (u32 i = 0; i < limit; ++i) {
+        const u8* code = shader.code + i * 12;
+        const u32 words[]{read_word(code), read_word(code + 4), read_word(code + 8)};
+        ControlFlowInstruction pair[2];
+        UnpackControlFlowInstructions(words, pair);
+        for (const auto& cf : pair) {
+            switch (cf.opcode_value) {
+            case ControlFlowOpcode::kNop:
+                break;
+            case ControlFlowOpcode::kAlloc:
+                if (cf.alloc.GetAllocType() == AllocType::kMemory) return false;
+                break;
+            case ControlFlowOpcode::kExec:
+            case ControlFlowOpcode::kExecEnd:
+                if (cf.exec.GetAddress() <= i || cf.exec.GetAddress() + cf.exec.GetCount() > shader.words / 3)
+                    return false;
+                limit = std::min(limit, cf.exec.GetAddress());
+                if (cf.opcode_value == ControlFlowOpcode::kExecEnd) return true;
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
 void finish_xenos_shader_load(u32 stage, u32 words) {
     auto& shader = xenos_shaders[stage];
     shader.words = words;
@@ -1912,7 +1944,29 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     break;
                 }
                 [[fallthrough]];
-            case PM4_DRAW_INDX:
+            case PM4_DRAW_INDX: {
+                const u32 index = opcode == PM4_DRAW_INDX ? 2 : 1;
+                if (payload < index) stop("short Xenos draw");
+                reg::VGT_DRAW_INITIATOR draw{};
+                draw.value = stream.word(index);
+                write_xenos_register(static_cast<u32>(Register::VGT_DRAW_INITIATOR), draw.value);
+                if (!draw.num_indices) break;
+                const u32 mode = xenos_registers[static_cast<u32>(Register::RB_MODECONTROL)];
+                if (!xenos_registers[static_cast<u32>(Register::PA_SC_SCREEN_SCISSOR_TL)] &&
+                    !xenos_registers[static_cast<u32>(Register::PA_SC_SCREEN_SCISSOR_BR)] &&
+                    !xenos_registers[static_cast<u32>(Register::PA_SC_VIZ_QUERY)] &&
+                    ((mode == 6 && draw.prim_type == PrimitiveType::kRectangleList) ||
+                     (mode == 4 && vertex_exports_only_to_rasterizer(xenos_shaders[0])))) {
+                    static unsigned clipped;
+                    if (++clipped <= 3) trace("OTOMEDIUS XENOS CLIPPED DRAW count=%u", clipped);
+                    break;
+                }
+                trace("OTOMEDIUS XENOS GEOMETRY primitive=%u source=%u indices=%u surface=%08x target=%08x scissor=%08x..%08x",
+                      static_cast<u32>(draw.prim_type), static_cast<u32>(draw.source_select), draw.num_indices,
+                      xenos_registers[static_cast<u32>(Register::RB_SURFACE_INFO)],
+                      xenos_registers[static_cast<u32>(Register::RB_COLOR_INFO)],
+                      xenos_registers[static_cast<u32>(Register::PA_SC_SCREEN_SCISSOR_TL)],
+                      xenos_registers[static_cast<u32>(Register::PA_SC_SCREEN_SCISSOR_BR)]);
                 trace("OTOMEDIUS XENOS DRAW opcode=%02x words=%u vs=%016llx ps=%016llx mode=%08x color=%08x depth=%08x\n",
                             opcode, payload, static_cast<unsigned long long>(xenos_shaders[0].hash),
                             static_cast<unsigned long long>(xenos_shaders[1].hash),
@@ -1920,6 +1974,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                             xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)],
                             xenos_registers[static_cast<u32>(Register::RB_DEPTHCONTROL)]);
                 stop("Xenos draw backend unavailable");
+            }
             case PM4_EVENT_WRITE:
                 if (payload != 1) stop("invalid Xenos event");
                 write_xenos_register(static_cast<u32>(Register::VGT_EVENT_INITIATOR), stream.word(1) & 63);
@@ -1944,8 +1999,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 present_xenos_scanout(stream.word(2), stream.word(3), stream.word(4));
                 break;
             }
+            case PM4_COND_WRITE:
             case PM4_WAIT_REG_MEM: {
-                if (payload != 5) stop("invalid Xenos wait packet");
+                const bool conditional = opcode == PM4_COND_WRITE;
+                if (payload != (conditional ? 6u : 5u)) stop("invalid Xenos wait packet");
                 const u32 info = stream.word(1);
                 const u32 address = stream.word(2);
                 const u32 reference = stream.word(3);
@@ -1959,7 +2016,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 } else {
                     if (address >= RegisterFile::kRegisterCount) stop("unsupported Xenos register wait");
                     // This processor executes work synchronously against the mapped backing.
-                    if (address == coher_status && (xenos_registers[address] & 0x80000000)) {
+                    if (!conditional && address == coher_status && (xenos_registers[address] & 0x80000000)) {
                         std::atomic_thread_fence(std::memory_order_seq_cst);
                         xenos_registers[address] = 0;
                     }
@@ -1968,7 +2025,19 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 value &= mask;
                 const bool matched[] = {false, value < reference, value <= reference,
                     value == reference, value != reference, value >= reference, value > reference, true};
-                if (!matched[info & 7]) {
+                if (conditional) {
+                    if (!matched[info & 7]) break;
+                    const u32 dst = stream.word(5);
+                    const u32 data = stream.word(6);
+                    if (info & 0x100) {
+                        u8* target = gpu_memory(dst & 0x1ffffffc, 4);
+                        if (!target) stop("unmapped Xenos conditional write");
+                        const u32 value = GPUSwap(data, static_cast<Endian>(dst & 3));
+                        reinterpret_cast<be_u32*>(target)->Store(__builtin_bswap32(value), std::memory_order_release);
+                    } else {
+                        write_xenos_register(dst, data);
+                    }
+                } else if (!matched[info & 7]) {
                     trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
                                 info, address, value, reference, mask);
                     stop("unsatisfied Xenos wait condition");

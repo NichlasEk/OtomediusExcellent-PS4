@@ -86,8 +86,10 @@ spelets kommandobuffert. När D3D länkar nya indirekta listor utan att
 skriva ringens skrivpekare, läser porten listornas GPU-adresser och ordantal
 från de publicerade deskriptorerna. I shadPS4 når den vägen laddningen av
 en 27-ords vertexshader, en 159-ords pixelshader och `PM4_DRAW_INDX` med
-färgskrivning aktiverad. Körningen stannar där eftersom draw-anropet
-behöver en Xenos-renderare. Första presenterade spelbilden återstår.
+färgskrivning aktiverad. Triangelremsan med fyra hörn och den följande
+rektangelkopieringen har tomt klippområde. Porten hanterar dessa kommandon
+och spelets första bildväxling når VideoOut i shadPS4. Den presenterade
+720p-bufferten innehöll noll färgade pixlar. Synligt spelinnehåll återstår.
 
 VideoOut-vägen för `PM4_XE_SWAP` kopierar en 720p RGBA8-yta till två
 Orbis-buffertar och avkodar Xenos tiling när ytan använder det. Ett separat
