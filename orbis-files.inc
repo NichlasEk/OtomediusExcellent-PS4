@@ -85,17 +85,21 @@ REX_EXTERN(__imp__NtCreateFile) {
             status = X_STATUS_NO_MEMORY;
         } else {
             const int fd = sceKernelOpen(path, O_RDONLY, 0);
+            // Keep the file length in bytes. The SDK's libc stat layout and the
+            // kernel ABI used by shadPS4 disagree on the offset of st_size.
+            // Reads use pread, so seeking does not change the guest file position.
+            const off_t end = fd >= 0 ? sceKernelLseek(fd, 0, SEEK_END) : -1;
             OrbisKernelStat stat_info{};
             if (fd < 0) {
                 trace("OTOMEDIUS FILE open error=%08x path=%s\n", static_cast<u32>(fd), path);
                 status = static_cast<u32>(fd) == ORBIS_KERNEL_ERROR_ENOENT ? X_STATUS_OBJECT_NAME_NOT_FOUND :
                                                                           X_STATUS_ACCESS_DENIED;
-            } else if (sceKernelFstat(fd, &stat_info) < 0 || !S_ISREG(stat_info.st_mode)) {
+            } else if (end < 0 || sceKernelFstat(fd, &stat_info) < 0 || !S_ISREG(stat_info.st_mode)) {
                 sceKernelClose(fd);
                 status = X_STATUS_OBJECT_NAME_INVALID;
             } else {
                 const auto* extension = std::strrchr(path, '.');
-                *slot = {next_handle, fd, static_cast<u64>(stat_info.st_size), 0,
+                *slot = {next_handle, fd, static_cast<u64>(end), 0,
                          extension && !strcasecmp(extension,".wmv"), 0};
                 next_handle += 4;
                 write_word(handle, slot->handle);
