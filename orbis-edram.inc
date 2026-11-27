@@ -76,9 +76,8 @@ bool resolve_color_surface() {
 #ifdef OTOMEDIUS_GNM
     if (gnm_scene::scene_drawn_this_frame && !is_depth && control.copy_src_select == 0 && color.color_base == 0) {
         if (!gnm_scene::scene_resolved_addr) gnm_scene::scene_resolved_addr = address;
-        return true;
     }
-    if (gnm_scene::presenting_on_gpu) return true;
+    return true;
 #endif
     u8* target = gpu_memory(address, stride * rows * 4);
     if (!target) return false;

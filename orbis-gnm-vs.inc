@@ -92,11 +92,13 @@ struct NativeVSDepth {
     VStream vf0;
     VSConsts vc;
     const float *c0, *c1, *c2, *c3, *c255;
+    int bone_stride;
 
     bool init() {
         if (!vf0.init(0)) return false;
         vc.init();
         c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3); c255 = vc.c(255);
+        bone_stride = int(std::floor(c255[3] + 0.5f));
         return true;
     }
 
@@ -114,12 +116,10 @@ struct NativeVSDepth {
 
         // w3 = 1 - w0 - w1 - w2 (via c255.y * (1 - w0 - w1 - w2))
         const float w3 = c255[1] * (c255[1] - w[0] - w[1] - w[2]);
-        const int stride = int(c255[3]);
-        const int a3 = int(std::floor(float(bi[3]) * c255[3] + 0.5f));
-        const int a2 = int(std::floor(float(bi[2]) * c255[3] + 0.5f));
-        const int a1 = int(std::floor(float(bi[1]) * c255[3] + 0.5f));
-        const int a0 = int(std::floor(float(bi[0]) * c255[3] + 0.5f));
-        (void)stride;
+        const int a3 = bi[3] * bone_stride;
+        const int a2 = bi[2] * bone_stride;
+        const int a1 = bi[1] * bone_stride;
+        const int a0 = bi[0] * bone_stride;
 
         const float* m0_3 = vc.c(4 + a3); const float* m1_3 = vc.c(5 + a3); const float* m2_3 = vc.c(6 + a3);
         const float* m0_2 = vc.c(4 + a2); const float* m1_2 = vc.c(5 + a2); const float* m2_2 = vc.c(6 + a2);
@@ -176,7 +176,7 @@ struct NativeVSColor {
         return true;
     }
 
-    inline void eval(u32 vid, float* out) const {
+    inline void eval(u32 vid, float* out, int pack_mode = 0) const {
         const u32 off = vid * 8u;
         const float px = std::bit_cast<float>(vf0.load(off + 0));
         const float py = std::bit_cast<float>(vf0.load(off + 1));
@@ -251,6 +251,7 @@ struct NativeVSUber {
     const float *c206, *c207, *c208, *c209, *c210, *c211;
     const float *c230, *c231, *c232, *c233, *c234, *c254, *c255;
     bool static_mesh, no_model_mat, has_hemi, has_fog, has_rim, normal_map_branch;
+    int bone_stride;
     u32 i0_count, i0_start, i0_step;
     u32 i1_count, i1_start, i1_step;
 
@@ -266,6 +267,7 @@ struct NativeVSUber {
         c230 = vc.c(230); c231 = vc.c(231); c232 = vc.c(232); c233 = vc.c(233);
         c234 = vc.c(234); c254 = vc.c(254); c255 = vc.c(255);
         static_mesh = (c255[3] == c197[0]);
+        bone_stride = int(std::floor(c254[3] + 0.5f));
         no_model_mat = (c255[3] != c209[0]); // instr 67/70: seq r3.w, c255.w, c209.x; setp_eq p0, r3.w -> p0 true when c255.w != c209.x!
         has_hemi = (c254[0] != c210[0]);
         has_fog = (c202[0] != 0.f);
@@ -278,7 +280,7 @@ struct NativeVSUber {
         return true;
     }
 
-    inline void eval(u32 vid, float* out) const {
+    inline void eval(u32 vid, float* out, int pack_mode = 0) const {
         const u32 off0 = vid * 8u;
         const float px = std::bit_cast<float>(vf0.load(off0 + 0));
         const float py = std::bit_cast<float>(vf0.load(off0 + 1));
@@ -303,10 +305,10 @@ struct NativeVSUber {
             int bi[4];
             unpack_u8_8_8_8_int(vf0.load(off0 + 4), bi);
             const float w3 = c255[3] - w[0] - w[1] - w[2];
-            const int a3 = int(std::floor(float(bi[3]) * c254[3] + 0.5f));
-            const int a2 = int(std::floor(float(bi[2]) * c254[3] + 0.5f));
-            const int a1 = int(std::floor(float(bi[1]) * c254[3] + 0.5f));
-            const int a0 = int(std::floor(float(bi[0]) * c254[3] + 0.5f));
+            const int a3 = bi[3] * bone_stride;
+            const int a2 = bi[2] * bone_stride;
+            const int a1 = bi[1] * bone_stride;
+            const int a0 = bi[0] * bone_stride;
             const float* b0_3 = vc.c(4 + a3); const float* b1_3 = vc.c(5 + a3); const float* b2_3 = vc.c(6 + a3);
             const float* b0_2 = vc.c(4 + a2); const float* b1_2 = vc.c(5 + a2); const float* b2_2 = vc.c(6 + a2);
             const float* b0_1 = vc.c(4 + a1); const float* b1_1 = vc.c(5 + a1); const float* b2_1 = vc.c(6 + a1);
@@ -534,7 +536,27 @@ struct NativeVSUber {
             }
         }
 
-        // Pack outputs: pos + o0..o12 (14 * 4 = 56 floats)
+        // Pack outputs: pack_mode==2 (tiny 4 vec4s=16 floats), pack_mode==1 (compact 7 vec4s=28 floats), or 0 (full 14 vec4s=56 floats).
+        if (pack_mode == 2) {
+            out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
+            out[4] = u + c198[0]; out[5] = v + c198[1]; out[6] = vcol[3]; out[7] = r12[3];
+            out[8]  = r12[0] + o8[0]; out[9]  = r12[1] + o8[1]; out[10] = r12[2] + o8[2]; out[11] = 0.f;
+            out[12] = o10[0] + r13[0]; out[13] = o10[1] + r13[1]; out[14] = o10[2] + r13[2]; out[15] = 0.f;
+            return;
+        }
+        const float inv_w = 1.f / opw;
+        const float euv_x = (opx * c254[2]) * inv_w + c254[2];
+        const float euv_y = c255[3] - ((opy * c254[2]) * inv_w + c254[2]);
+        if (pack_mode == 1) {
+            out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
+            out[4] = u + c198[0]; out[5] = v + c198[1]; out[6] = euv_x; out[7] = euv_y;
+            out[8] = r5x; out[9] = r5y; out[10] = r5z; out[11] = vcol[3];
+            out[12] = r12[0]; out[13] = r12[1]; out[14] = r12[2]; out[15] = r12[3];
+            out[16] = o8[0];  out[17] = o8[1];  out[18] = o8[2];  out[19] = 0.f;
+            out[20] = o10[0]; out[21] = o10[1]; out[22] = o10[2]; out[23] = 0.f;
+            out[24] = r13[0]; out[25] = r13[1]; out[26] = r13[2]; out[27] = 0.f;
+            return;
+        }
         std::memset(out, 0, 56 * sizeof(float));
         out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
         // o0, o1
@@ -546,9 +568,7 @@ struct NativeVSUber {
         out[16] = o3[0]; out[17] = o3[1]; out[18] = o3[2];
         out[20] = o4[0]; out[21] = o4[1]; out[22] = o4[2];
         // o5 = screen-space env uv
-        const float inv_w = 1.f / opw;
-        out[24] = (opx * c254[2]) * inv_w + c254[2];
-        out[25] = c255[3] - ((opy * c254[2]) * inv_w + c254[2]);
+        out[24] = euv_x; out[25] = euv_y;
         // o6 = world normal + vertex alpha
         out[28] = r5x; out[29] = r5y; out[30] = r5z; out[31] = vcol[3];
         // o7 = ambient + fog
@@ -581,7 +601,7 @@ struct NativeVSEnv {
         return true;
     }
 
-    inline void eval(u32 vid, float* out) const {
+    inline void eval(u32 vid, float* out, int pack_mode = 0) const {
         const u32 off0 = vid * 8u;
         const float px = std::bit_cast<float>(vf0.load(off0 + 0));
         const float py = std::bit_cast<float>(vf0.load(off0 + 1));
