@@ -2803,6 +2803,46 @@ void* run_xenos_ring(void*) {
 #include "unbound.inc"
 
 namespace rex::ppc {
+namespace {
+// Keep each host jmp_buf at a stable address for its guest thread's lifetime.
+struct JumpTarget {
+    u32 address;
+    std::jmp_buf host;
+    JumpTarget* next;
+};
+pthread_key_t jump_targets;
+pthread_once_t jump_key_once = PTHREAD_ONCE_INIT;
+void init_jump_key() {
+    if (pthread_key_create(&jump_targets, [](void* data) {
+            auto* target = static_cast<JumpTarget*>(data);
+            while (target) {
+                auto* next = target->next;
+                std::free(target);
+                target = next;
+            }
+        })) stop("jump buffer key allocation failed");
+}
+JumpTarget* find_jump(u32 address) {
+    if (pthread_once(&jump_key_once, init_jump_key)) stop("jump buffer key initialization failed");
+    auto* entry = static_cast<JumpTarget*>(pthread_getspecific(jump_targets));
+    while (entry && entry->address != address) entry = entry->next;
+    return entry;
+}
+}
+std::jmp_buf& GetJumpBuffer(u32 address) {
+    if (auto* existing = find_jump(address)) return existing->host;
+    auto* entry = static_cast<JumpTarget*>(std::calloc(1, sizeof(JumpTarget)));
+    if (!entry) stop("jump buffer allocation failed");
+    entry->address = address;
+    entry->next = static_cast<JumpTarget*>(pthread_getspecific(jump_targets));
+    if (pthread_setspecific(jump_targets, entry)) stop("jump buffer registration failed");
+    return entry->host;
+}
+[[noreturn]] void LongJump(u32 address, int value) {
+    auto* entry = find_jump(address);
+    if (!entry) stop("unknown guest jump buffer");
+    std::longjmp(entry->host, value);
+}
 namespace detail {
 MMIORecipient mmio_slots[2]{
     {nullptr, [](void*, u32 addr) { return MMIOLoad32(addr); },

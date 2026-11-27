@@ -121,10 +121,10 @@ visades Aoba Anoas laddningsbild och huvudmenyn med Game Mode markerat.
 A öppnade Game Mode och menyn Level Select med Practice, Easy, Normal och Expert.
 Efter valet av Normal gick det att välja Aoba Anoa och hennes vapen.
 När vapenvalet bekräftades sparade spelet den första upplåsningen i den lokala
-profilen och började läsa effektfilerna för första banan. Tre körningar stannade
-vid ett indirekt PPC-anrop till adress noll under laddningen. Den senaste
-körningens ELF placerar anropet i `sub_822F81A0` med PPC-returadress
-`0x822F8420`. Orsaken till den tomma funktionspekaren är fortfarande okänd.
+profilen och började läsa effektfilerna för första banan. JPEG-läsarens felväg använder Xbox-körmiljöns
+`setjmp` och `longjmp`. Manifestet identifierar båda funktionerna så att
+ReXGlue återställer PPC-register och Orbis-anropsstack tillsammans.
+I shadPS4 passerade spelet den första effektfilen och läste vidare på banan.
 Flygning och skott återstår att verifiera. Vapenvalets 3D-scen körde i cirka 1–1,5 bilder/s.
 Skärmdumpar ligger i `build/otomedius-shad-main-menu.png`,
 `build/otomedius-shad-level-select.png` och `build/otomedius-shad-weapon-select.png`.
@@ -143,7 +143,8 @@ mixer och skickar PCM i block om 256 stereosampel vid 48 kHz till AudioOut.
 Under uppstarten är de första blocken tysta. I en körning med menyval gav två
 klienter senare en mätbar signal. En separat inspelning av just den körningens
 shadPS4-ljudström gav sex sekunder ljud i `build/otomedius-shad-audio.wav`.
-Ljud under flygning och XMA-avkodning återstår att verifiera.
+Samtliga 3 054 ljudposter i rippens 51 XACT-wavebanker anger PCM, även
+de som ligger under katalogen `XMA`. Ljud under flygning återstår att verifiera.
 
 shadPS4-startskriptet monterar originalrippen under `/otodata`.
 Ange en annan ripkatalog med `OTOMEDIUS_GAME_ROOT`. Standardgränsen är

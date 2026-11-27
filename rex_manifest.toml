@@ -4,6 +4,8 @@ name = "otomedius_excellent"
 [entrypoint]
 file_path = "default.xex"
 out_directory_path = "generated"
+setjmp_address = 0x824B3170
+longjmp_address = 0x824B2D60
 
 # The byte table at 0x82079FC0 ends at the next table, 0x82079FD0.
 # ReXGlue otherwise reads 512 cases and scans through the next .pdata function.
