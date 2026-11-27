@@ -109,6 +109,9 @@ och avkodade filmens tre åttabitarsplan. Renderaren kör filmens YUV-till-RGB-
 omvandling med spelets shaderkonstanter och presenterar stjärnhimlen över
 VideoOut. En skärmdump finns i `build/otomedius-shad-intro.png`. Start under
 filmen fick uppspelningen att avslutas och filmtrådarna att stängas ned.
+shadPS4 visade spelets titellogotyp efteråt. Fönsterbilderna
+`build/otomedius-shad-film.png` och `build/otomedius-shad-title.png`
+visar en filmruta respektive titelskärmen.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
 Som referens visar ReXGlue med Vulkan på Linux spelets uppstartslogotyp
 med samma lokala rip.

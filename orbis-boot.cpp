@@ -104,9 +104,12 @@ struct PhysicalRegion {
     u32 protection;
     off_t backing;
 };
-enum PhysicalState : u8 { active_physical, retiring_physical, reusable_physical, reused_physical };
-PhysicalRegion physical_regions[1024];
-std::atomic<PhysicalState> physical_state[1024];
+enum PhysicalState : u8 { active_physical, retiring_physical, reusable_physical };
+constexpr unsigned physical_capacity = (physical_end - physical_start) / page;
+PhysicalRegion physical_regions[physical_capacity];
+std::atomic<PhysicalState> physical_state[physical_capacity];
+std::atomic<u16> physical_page_owner[physical_end / 4096];
+static_assert(physical_capacity < UINT16_MAX);
 std::atomic<unsigned> physical_count;
 u32 physical_next = physical_end;
 u32 display_record;
@@ -273,16 +276,23 @@ u32 physical_offset(const PhysicalRegion& region, u32 address) {
 }
 
 const PhysicalRegion* physical_region(u32 address, u32 size, bool gpu = false) {
-    for (unsigned i = 0, count = physical_count.load(); i < count; ++i) {
-        const auto& region = physical_regions[i];
-        const auto state = physical_state[i].load();
-        if ((state == active_physical || (gpu && state == retiring_physical)) &&
-            (contains(address, size, gpu ? region.gpu : region.cpu, region.size) ||
-             (!gpu && region.cpu - region.gpu == physical_large_window &&
-              contains(address, size, uncached_window + region.gpu, region.size))))
-            return &region;
+    u32 physical = address;
+    if (!gpu) {
+        if (address >= physical_small_window) physical = address - physical_small_window + physical_small_bias;
+        else if (address >= uncached_window) physical = address - uncached_window;
+        else if (address >= physical_large_window) physical = address - physical_large_window;
+        else return nullptr;
     }
-    return nullptr;
+    if (physical >= physical_end) return nullptr;
+    const unsigned owner = physical_page_owner[physical/4096].load();
+    if (!owner) return nullptr;
+    const auto state = physical_state[owner-1].load();
+    const auto& region = physical_regions[owner-1];
+    if (state != active_physical && !(gpu && state == retiring_physical)) return nullptr;
+    if (gpu) return contains(address,size,region.gpu,region.size) ? &region : nullptr;
+    return contains(address,size,region.cpu,region.size) ||
+           (region.cpu-region.gpu == physical_large_window &&
+            contains(address,size,uncached_window+region.gpu,region.size)) ? &region : nullptr;
 }
 
 u8* gpu_memory(u32 address, u32 size) {
@@ -632,13 +642,13 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     unsigned reuse = index;
     for (unsigned i = 0; i < index; ++i) {
         const auto& region = physical_regions[i];
-        if (physical_state[i] == reusable_physical && region.size == size &&
+        if (physical_state[i] == reusable_physical && region.size == size && region.protection == protection &&
             region.cpu - region.gpu + bias == window) {
             reuse = i;
             break;
         }
     }
-    if (index == sizeof(physical_regions) / sizeof(*physical_regions))
+    if (reuse == index && index == physical_capacity)
         unbound("diagnostic physical region table exhausted", ctx);
     if (reuse == index && u64(physical_start) + size + bias > physical_next)
         unbound("diagnostic physical arena exhausted", ctx);
@@ -667,10 +677,17 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
         }
     }
     std::memset(target, 0, size);
-    physical_regions[index] = {address, gpu, size, protection, backing};
-    if (reuse == index) physical_next = gpu;
-    else physical_state[reuse] = reused_physical;
-    physical_count = index + 1;
+    if (reuse == index) {
+        physical_regions[index] = {address,gpu,size,protection,backing};
+        physical_next = gpu;
+        for (u32 p = gpu; p < gpu + size; p += 4096) physical_page_owner[p/4096] = index+1;
+        physical_count = index+1;
+    } else {
+        // CPU/GPU addresses, size and protection stay immutable for readers.
+        // The backing handle is owned by the kernel lock.
+        physical_regions[reuse].backing = backing;
+        physical_state[reuse] = active_physical;
+    }
     ctx.r3.u64 = address;
     trace("OTOMEDIUS PHYSICAL size=%08x address=%08x gpu=%08x\n", requested, address, gpu);
     reached("MmAllocatePhysicalMemoryEx", ctx);
