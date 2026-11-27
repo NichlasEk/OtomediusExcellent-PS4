@@ -120,6 +120,12 @@ Vid omstart öppnade spelet sparfilen igen. Efter bekräftelse av offlineläget
 visades Aoba Anoas laddningsbild och huvudmenyn med Game Mode markerat.
 A öppnade Game Mode och menyn Level Select med Practice, Easy, Normal och Expert.
 Efter valet av Normal gick det att välja Aoba Anoa och hennes vapen.
+När vapenvalet bekräftades sparade spelet den första upplåsningen i den lokala
+profilen och började läsa effektfilerna för första banan. Tre körningar stannade
+vid ett indirekt PPC-anrop till adress noll under laddningen. Den senaste
+körningens ELF placerar anropet i `sub_822F81A0` med PPC-returadress
+`0x822F8420`. Orsaken till den tomma funktionspekaren är fortfarande okänd.
+Flygning och skott återstår att verifiera. Vapenvalets 3D-scen körde i cirka 1–1,5 bilder/s.
 Skärmdumpar ligger i `build/otomedius-shad-main-menu.png`,
 `build/otomedius-shad-level-select.png` och `build/otomedius-shad-weapon-select.png`.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.

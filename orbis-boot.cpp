@@ -2811,12 +2811,30 @@ MMIORecipient mmio_slots[2]{
               [](void*, u32 addr, u32 value) { MMIOStore32(addr, value); }},
 };
 }
+static void unresolved_guest_call(PPCContext& ctx, u8* base) {
+    trace("OTOMEDIUS PPC CALL lr=%08x ctr=%08x sp=%08x r3=%08x r4=%08x r11=%08x r12=%08x",
+          u32(ctx.lr),ctx.ctr.u32,ctx.r1.u32,ctx.r3.u32,ctx.r4.u32,ctx.r11.u32,ctx.r12.u32);
+    u32 frame = ctx.r1.u32;
+    for (unsigned i = 0; i < 12; ++i) {
+        if ((frame & 15) || !(in_worker(frame, 4) ||
+            contains(frame, 4, stack_low, stack_high - stack_low))) break;
+        const u32 parent = read_word(base + frame);
+        if (parent <= frame || parent - frame < 8 || !(in_worker(parent - 8, 8) ||
+            contains(parent - 8, 8, stack_low, stack_high - stack_low))) break;
+        trace("OTOMEDIUS PPC FRAME sp=%08x saved=%08x/%08x", frame,
+              read_word(base + parent - 8), read_word(base + parent - 4));
+        frame = parent;
+    }
+    stop("indirect dispatch", 1, u32(ctx.lr));
+}
 PPCFunc* ResolveFunction(u32 address) {
     if (address >= xam_thunks && !(address & 3) &&
         address - xam_thunks < sizeof(xam_exports) / sizeof(*xam_exports) * 4)
         return xam_entry;
-    trace("OTOMEDIUS unresolved indirect address=%08x\n", address);
-    stop("indirect dispatch");
+    const auto caller = reinterpret_cast<intptr_t>(__builtin_return_address(0));
+    trace("OTOMEDIUS unresolved indirect address=%08x caller_delta=%lld", address,
+          static_cast<long long>(caller - reinterpret_cast<intptr_t>(&ResolveFunction)));
+    return unresolved_guest_call;
 }
 void Trap(PPCContext& ctx, u8*, u16) { stop("guest trap", 1, u32(ctx.lr)); }
 u32 MMIOLoad32(u32 address) {
