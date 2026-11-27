@@ -44,14 +44,36 @@ shader_dir="$out/gpu/xenos/pipeline/shader"
 mkdir -p "$shader_dir"
 cp "$rex_src"/gpu/xenos/pipeline/shader/interpreter.{cpp,h} "$shader_dir/"
 patch --quiet -d "$shader_dir" -p0 < titles/otomedius-excellent/shader-memory.patch
+extra_flags=()
+extra_libs=(-lc -lkernel -lc++ -lc++abi -lm -lSceAudioOut -lSceVideoOut -lScePad -lSceUserService)
+if [[ ${OTOMEDIUS_GNM:-0} == 1 ]]; then
+    gnm_root=${OTOMEDIUS_GNM_ROOT:-/run/media/nichlas/Kingston1TB/gears-of-war-2-ps4}
+    graphics="$gnm_root/out/ps4/graphics"
+    stack="$gnm_root/out/ps4/native"
+    extra_flags+=(-DOTOMEDIUS_GNM=1 -I"$gnm_root/ps4/graphics")
+    extra_libs=(
+        "$graphics/libc_threads.o"
+        --wrap=sceVideoOutSubmitFlip --wrap=sceKernelWaitEqueue
+        --start-group
+        "$graphics/libgow2-graphics.a"
+        "$stack/vulkan-ps4/libvulkan_ps4.a"
+        "$stack/opengnm/libopengnm.a"
+        "$stack/libpsbc-private.a"
+        "$stack/glslang-orbis/libglslang-ps4.a"
+        --end-group
+        -lc -lkernel -lc++ -lc++abi -lunwind -lm
+        -lSceGnmDriver -lSceVideoOut -lSceSysmodule -lSceSystemService
+        -lSceUserService -lScePad -lSceAudioOut
+    )
+fi
 scripts/rex-orbis-build.sh --objects "$out" "$source" "$shader_dir/interpreter.cpp" "$rex_src/xenos/ucode.cpp" "$rex_src/xenos/format.cpp" \
     -DNDEBUG -I"$out" -I"$rex_src" \
-    -I"$g" -I"$out"
+    -I"$g" -I"$out" "${extra_flags[@]}"
 sed -e 's/\*(\.data)/\*(.data .data.*)/' \
     -e 's/\*(\.text \.text\.\*)/*(.text .text.* rexguest)/' "$sdk/link.x" > "$out/link.x"
 ld.lld -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
     -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$out/interpreter.cpp.o" "$out/ucode.cpp.o" "$out/format.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
-    -lc -lkernel -lc++ -lc++abi -lm -lSceAudioOut -lSceVideoOut -lScePad -lSceUserService -o "$out/app.elf"
+    "${extra_libs[@]}" -o "$out/app.elf"
 "$sdk/bin/linux/create-fself" -in="$out/app.elf" -out="$out/app.oelf" \
     --eboot "$out/app/eboot.bin" --paid 0x3800000000000011
 sha256sum "$out/app/eboot.bin"

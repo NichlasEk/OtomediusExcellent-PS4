@@ -71,21 +71,29 @@ struct TextureSampler {
             Sample4* pixels;
             bool valid{};
         };
-        static u8 small_original[4][small*4], medium_original[6][medium*4], large_original[large*4];
-        static Sample4 small_pixels[4][small], medium_pixels[6][medium], large_pixels[large];
+#ifdef OTOMEDIUS_GNM
+        constexpr unsigned kMediumSlots = 1;
+#else
+        constexpr unsigned kMediumSlots = 6;
+#endif
+        static u8 small_original[4][small*4], medium_original[kMediumSlots][medium*4], large_original[large*4];
+        static Sample4 small_pixels[4][small], medium_pixels[kMediumSlots][medium], large_pixels[large];
         static Cache entries[]{
             {{},small_original[0],small_pixels[0]}, {{},small_original[1],small_pixels[1]},
             {{},small_original[2],small_pixels[2]}, {{},small_original[3],small_pixels[3]},
-            {{},medium_original[0],medium_pixels[0]}, {{},medium_original[1],medium_pixels[1]},
+            {{},medium_original[0],medium_pixels[0]},
+#ifndef OTOMEDIUS_GNM
+            {{},medium_original[1],medium_pixels[1]},
             {{},medium_original[2],medium_pixels[2]}, {{},medium_original[3],medium_pixels[3]},
             {{},medium_original[4],medium_pixels[4]}, {{},medium_original[5],medium_pixels[5]},
+#endif
             {{},large_original,large_pixels}
         };
         static unsigned next_small, next_medium;
         const bool is_large = texels > medium || storage_bytes > medium*4;
         const bool is_medium = !is_large && (texels > small || storage_bytes > small*4);
-        const unsigned begin = is_large ? 10u : is_medium ? 4u : 0u;
-        const unsigned end = is_large ? 11u : is_medium ? 10u : 4u;
+        const unsigned begin = is_large ? 4u + kMediumSlots : is_medium ? 4u : 0u;
+        const unsigned end = is_large ? 5u + kMediumSlots : is_medium ? 4u + kMediumSlots : 4u;
         for (unsigned i = begin; i < end; ++i) {
             auto& entry = entries[i];
             if (entry.valid && !std::memcmp(&entry.descriptor,&fetch,sizeof(fetch)) &&
@@ -94,7 +102,7 @@ struct TextureSampler {
                 return;
             }
         }
-        const unsigned slot = is_large ? 10u : is_medium ? 4u + (next_medium++ % 6u) : (next_small++ % 4u);
+        const unsigned slot = is_large ? 4u + kMediumSlots : is_medium ? 4u + (next_medium++ % kMediumSlots) : (next_small++ % 4u);
         auto& entry = entries[slot];
         entry.descriptor = fetch;
         std::memcpy(entry.original,bytes,storage_bytes);

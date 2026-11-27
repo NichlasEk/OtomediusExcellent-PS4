@@ -2289,10 +2289,14 @@ void dispatch_xenos_interrupt(u32 mask, u32 source, KernelLock& guard) {
 
 
 void* run_vblank(void*) {
-    constexpr u32 interval = 1'000'000 / 60;
+    constexpr u64 interval = 16667;
     unsigned observed_swaps = 0;
+    u64 next_tick = sceKernelGetProcessTime();
     for (;;) {
-        sceKernelUsleep(interval);
+        next_tick += interval;
+        const u64 now = sceKernelGetProcessTime();
+        if (next_tick > now) sceKernelUsleep(static_cast<u32>(next_tick - now));
+        else next_tick = now;
         KernelLock guard;
         if (xenos_display_enabled) {
             const u32 pending = xenos_pending_interrupts;
@@ -2550,7 +2554,12 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 if (mode == 6) {
                     auto reg = [](Register r) { return xenos_registers[static_cast<u32>(r)]; };
                     if (draw.prim_type == PrimitiveType::kRectangleList && draw.num_indices == 3 &&
-                        draw.source_select == SourceSelect::kAutoIndex && resolve_color_surface()) break;
+                        draw.source_select == SourceSelect::kAutoIndex) {
+                        guard.release();
+                        const bool resolved = resolve_color_surface();
+                        guard.acquire();
+                        if (resolved) break;
+                    }
                     trace("OTOMEDIUS RESOLVE control=%08x dest=%08x info=%08x pitch=%08x clear=%08x depth=%08x window=%08x..%08x offset=%08x",
                           reg(Register::RB_COPY_CONTROL), reg(Register::RB_COPY_DEST_BASE), reg(Register::RB_COPY_DEST_INFO),
                           reg(Register::RB_COPY_DEST_PITCH), reg(Register::RB_COLOR_CLEAR), reg(Register::RB_DEPTH_INFO),
@@ -2558,7 +2567,16 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 }
                 if ((mode == 4 || mode == 5) && draw.prim_type == PrimitiveType::kRectangleList && draw.num_indices == 3 &&
                     draw.source_select == SourceSelect::kAutoIndex && xenos_shaders[0].hash == 0x539ea9e08aa83f0cull &&
-                    xenos_shaders[1].hash == 0x438c2af84c78a133ull && draw_solid_rect()) break;
+                    xenos_shaders[1].hash == 0x438c2af84c78a133ull) {
+                    guard.release();
+                    bool ok = false;
+#ifdef OTOMEDIUS_GNM
+                    ok = gnm_scene::clear_backbuffer_gpu(false);
+#endif
+                    if (!ok) ok = draw_solid_rect();
+                    guard.acquire();
+                    if (ok) break;
+                }
                 {
                     const bool textured = xenos_shaders[0].hash != 0x539ea9e08aa83f0cull;
                     TextureFetch tf{};
@@ -2571,13 +2589,33 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         draw.source_select == SourceSelect::kAutoIndex &&
                         xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
                         if (scene_filter && tf.base_address && tf.pitch) {
-                            TextureSampler scene;
-                            // Present the shader's center sample. The edge-directed
-                            // antialiasing branch still needs a native implementation.
-                            if (scene.bind(0, true) && scene.bytes && draw_solid_rect(false,&scene,0,false)) break;
+                            const u32 scene_addr = tf.base_address << 12;
+                            guard.release();
+                            bool ok = false;
+#ifdef OTOMEDIUS_GNM
+                            ok = gnm_scene::present_scene_filter_gpu(scene_addr) ||
+                                 gnm_scene::clear_backbuffer_gpu(true);
+#endif
+                            if (!ok) {
+                                TextureSampler scene;
+                                // Present the shader's center sample. The edge-directed
+                                // antialiasing branch still needs a native implementation.
+                                ok = scene.bind(0, true) && scene.bytes && draw_solid_rect(false,&scene,0,false);
+                            }
+                            guard.acquire();
+                            if (ok) break;
                         }
                         if ((bloom_filter || (scene_filter && !tf.base_address)) &&
-                            tf.type == FetchConstantType::kInvalidTexture && draw_solid_rect(true)) break;
+                            tf.type == FetchConstantType::kInvalidTexture) {
+                            guard.release();
+                            bool ok = false;
+#ifdef OTOMEDIUS_GNM
+                            ok = gnm_scene::clear_backbuffer_gpu(true);
+#endif
+                            if (!ok) ok = draw_solid_rect(true);
+                            guard.acquire();
+                            if (ok) break;
+                        }
                     }
                     if (mode == 4 && xenos_shaders[0].hash == 0x2ea75db71d86aca8ull &&
                         xenos_shaders[1].hash == 0xe5fdb6117ef9aeeeull &&
@@ -2597,8 +2635,18 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         draw.source_select == SourceSelect::kAutoIndex && draw.num_indices == 6 &&
                         xenos_shaders[0].hash == 0xfda03f2287ec351cull &&
                         xenos_shaders[1].hash == 0xc1849d826b3bdeb5ull) {
-                        MovieSampler movie;
-                        if (movie.bind() && draw_solid_rect(false,&movie)) break;
+                        guard.release();
+                        bool ok = false;
+#ifdef OTOMEDIUS_GNM
+                        ok = gnm_scene::draw_movie_gpu();
+                        if (!ok) gnm_scene::presenting_on_gpu = false;
+#endif
+                        if (!ok) {
+                            MovieSampler movie;
+                            ok = movie.bind() && draw_solid_rect(false, &movie);
+                        }
+                        guard.acquire();
+                        if (ok) break;
                     }
                     const bool sprite_strip = draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
                                               draw.source_select == SourceSelect::kAutoIndex;
@@ -2607,21 +2655,34 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     if (mode == 4 && (sprite_strip || sprite_list) && xenos_shaders[1].hash == 0x53b38b50a59b6c3cull &&
                         (xenos_shaders[0].hash == 0xfd61825076b3f98aull || xenos_shaders[0].hash == 0x2ea75db71d86aca8ull) &&
                         xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
-                        TextureSampler sampler;
-                        if (sampler.bind(0)) {
-                            sampler.prepare();
-                            if (sprite_strip && draw_solid_rect(false,&sampler)) break;
-                            if (sprite_list) {
-                                reg::VGT_DMA_SIZE dma{};
-                                dma.value = stream.word(index+2);
-                                if (draw_indexed_sprites(stream.word(index+1),draw.num_indices,draw.index_size,dma,sampler)) break;
+                        const u32 idx_addr = sprite_list ? stream.word(index+1) : 0;
+                        reg::VGT_DMA_SIZE dma{};
+                        if (sprite_list) dma.value = stream.word(index+2);
+                        guard.release();
+                        bool ok = false;
+#ifdef OTOMEDIUS_GNM
+                        if (sprite_strip) ok = gnm_scene::draw_sprite_quad_gpu(0);
+                        else ok = gnm_scene::draw_indexed_sprites_gpu(idx_addr, draw.num_indices, draw.index_size, dma);
+#endif
+                        if (!ok) {
+                            TextureSampler sampler;
+                            if (sampler.bind(0)) {
+                                sampler.prepare();
+                                if (sprite_strip) ok = draw_solid_rect(false, &sampler);
+                                else ok = draw_indexed_sprites(idx_addr, draw.num_indices, draw.index_size, dma, sampler);
                             }
                         }
+                        guard.acquire();
+                        if (ok) break;
                     }
                     if (sprite_list && mode == 4) {
                         reg::VGT_DMA_SIZE dma{};
                         dma.value = stream.word(index+2);
-                        if (draw_indexed_material(stream.word(index+1),draw.num_indices,draw.index_size,dma)) break;
+                        const u32 idx_addr = stream.word(index+1);
+                        guard.release();
+                        const bool drawn = draw_indexed_material(idx_addr,draw.num_indices,draw.index_size,dma);
+                        guard.acquire();
+                        if (drawn) break;
                     }
                     if (sprite_list) {
                         TextureSampler check;
@@ -2698,7 +2759,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     stop("invalid Xenos swap packet");
                 if (scanout.frame < 3) trace("OTOMEDIUS XENOS SWAP RECEIVED %ux%u gpu=%08x\n",
                             stream.word(3), stream.word(4), stream.word(2));
-                present_xenos_scanout(stream.word(2), stream.word(3), stream.word(4));
+                const u32 addr = stream.word(2), w = stream.word(3), h = stream.word(4);
+                guard.release();
+                present_xenos_scanout(addr, w, h);
+                guard.acquire();
                 break;
             }
             case PM4_COND_WRITE:
@@ -2744,7 +2808,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     } else if (!matched[info & 7]) {
                         if (xenos_display_enabled && sceKernelGetProcessTime() < deadline) {
                             guard.release();
-                            sceKernelUsleep(16667);
+                            sceKernelUsleep(250);
                             guard.acquire();
                             continue;
                         }
@@ -2884,7 +2948,7 @@ PPCFunc* ResolveFunction(u32 address) {
 void Trap(PPCContext& ctx, u8*, u16) { stop("guest trap", 1, u32(ctx.lr)); }
 u32 MMIOLoad32(u32 address) {
     if (MMIOBlockOf(address) == MMIOBlock::kAPU) {
-        KernelLock guard;
+        AudioLock guard;
         if (const u32* value = xma_control_register(address)) return *value;
     }
     if (MMIOBlockOf(address) != MMIOBlock::kGPU || (address & 3)) {
@@ -2898,7 +2962,7 @@ u32 MMIOLoad32(u32 address) {
 }
 void MMIOStore32(u32 address, u32 value) {
     if (MMIOBlockOf(address) == MMIOBlock::kAPU) {
-        KernelLock guard;
+        AudioLock guard;
         if (u32* reg = xma_control_register(address)) {
             *reg = value;
             return;

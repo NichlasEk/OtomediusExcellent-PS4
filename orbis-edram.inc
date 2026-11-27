@@ -73,6 +73,14 @@ bool resolve_color_surface() {
         rect.right > surface.surface_pitch) return false;
     const u32 rows = (rect.bottom + 31u) & ~31u;
     const u32 address = xenos_registers[static_cast<u32>(Register::RB_COPY_DEST_BASE)];
+#ifdef OTOMEDIUS_GNM
+    if (gnm_scene::scene_drawn_this_frame && !is_depth && control.copy_src_select == 0 && color.color_base == 0 &&
+        !gnm_scene::presenting_on_gpu) {
+        if (!gnm_scene::scene_resolved_addr) gnm_scene::scene_resolved_addr = address;
+        return true;
+    }
+    if (gnm_scene::presenting_on_gpu) return true;
+#endif
     u8* target = gpu_memory(address, stride * rows * 4);
     if (!target) return false;
     const u32 color_clear = xenos_registers[static_cast<u32>(Register::RB_COLOR_CLEAR)];

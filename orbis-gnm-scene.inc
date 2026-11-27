@@ -1,0 +1,1015 @@
+#ifdef OTOMEDIUS_GNM
+// Hardware-accelerated OpenGNM/GLES2 stage 3D mesh, scene resolve, and HUD sprite path.
+// Reuses the existing gl_bridge/Vulkan-PS4/OpenGNM stack to move pixel shading, rasterization,
+// depth testing, blending, and texture sampling off the CPU onto the PS4 GPU.
+
+namespace gnm_scene {
+
+static bool initialized = false;
+static GLuint scene_fbo = 0;
+static GLuint scene_color_tex = 0;
+static GLuint zero_tex = 0;
+static GLuint mesh_vbo = 0;
+static GLuint mesh_ibo = 0;
+static GLuint sprite_vbo = 0;
+static GLuint sprite_ibo = 0;
+
+static GLuint prog_depth = 0;
+static GLuint prog_diffuse = 0;
+static GLuint prog_uber = 0;
+static GLuint prog_env = 0;
+static GLuint prog_sprite = 0;
+static GLuint prog_movie = 0;
+static GLuint movie_tex[3]{};
+static u32 movie_w[3]{}, movie_h[3]{};
+
+// Per-frame state tracking for seamless transition between CPU menus and GPU Stage 1.
+static bool scene_cleared_this_frame = false;
+bool scene_drawn_this_frame = false;
+bool presenting_on_gpu = false;
+u32 scene_resolved_addr = 0;
+static unsigned gpu_mesh_draws = 0;
+
+struct TexCacheEntry {
+    rex::xenos::TextureFetch desc{};
+    u64 hash{};
+    u32 bytes{};
+    GLuint gl_tex{};
+    bool valid{};
+};
+static constexpr unsigned kTexCacheSlots = 256;
+static TexCacheEntry tex_cache[kTexCacheSlots]{};
+static unsigned tex_cache_next = 0;
+static u32 rgba_upload_buf[1024 * 1024];
+
+static u64 fast_hash_bytes(const u8* data, u32 len) {
+    // Sample up to 64 evenly-spaced 64-bit words plus length so static 1024x1024
+    // textures validate in ~200 ns instead of memcmp'ing 1 MiB per draw.
+    u64 h = 14695981039346656037ull ^ len;
+    if (!data || !len) return h;
+    const u32 step = std::max(8u, (len / 64u) & ~7u);
+    for (u32 off = 0; off + 8 <= len; off += step) {
+        u64 w;
+        std::memcpy(&w, data + off, 8);
+        h ^= w;
+        h *= 1099511628211ull;
+    }
+    u64 tail = 0;
+    const u32 rem = std::min(len, 8u);
+    std::memcpy(&tail, data + len - rem, rem);
+    h ^= tail;
+    h *= 1099511628211ull;
+    return h;
+}
+
+static GLuint compile_program(const char* vs_src, const char* fs_src,
+                              const char* const* attribs, unsigned num_attribs) {
+    GLuint prog = glCreateProgram();
+    const char* srcs[2]{vs_src, fs_src};
+    for (unsigned i = 0; i < 2; ++i) {
+        GLuint sh = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(sh, 1, &srcs[i], nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char info[512]{};
+            GLsizei len = 0;
+            glGetShaderInfoLog(sh, sizeof(info) - 1, &len, info);
+            trace("OTOMEDIUS GNM SHADER LOG (%s): %s", i ? "FS" : "VS", info);
+            stop(i ? "GNM scene FS compile failed" : "GNM scene VS compile failed");
+        }
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    for (unsigned i = 0; i < num_attribs; ++i)
+        glBindAttribLocation(prog, i, attribs[i]);
+    glLinkProgram(prog);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) stop("GNM scene program link failed");
+    return prog;
+}
+
+static void ensure_init() {
+    if (initialized) return;
+    if (!scanout.frame && !scanout.program) open_scanout(1280, 720);
+
+    glGenTextures(1, &scene_color_tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, scene_color_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1280, 720, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    glGenFramebuffers(1, &scene_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scene_color_tex, 0);
+    auto attach_ds = reinterpret_cast<void (*)()>(cordial_gl_proc("ps4glFramebufferDepthStencil"));
+    if (!attach_ds) stop("missing ps4glFramebufferDepthStencil");
+    attach_ds();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    glGenTextures(1, &zero_tex);
+    glBindTexture(GL_TEXTURE_2D, zero_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const u32 zero_px = 0;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &zero_px);
+
+    glGenBuffers(1, &mesh_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
+    glBufferData(GL_ARRAY_BUFFER, 16384 * 14 * 4 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glGenBuffers(1, &mesh_ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 32768 * sizeof(u16), nullptr, GL_DYNAMIC_DRAW);
+    glGenBuffers(1, &sprite_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
+    glBufferData(GL_ARRAY_BUFFER, 8192 * 8 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glGenBuffers(1, &sprite_ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sprite_ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 12288 * sizeof(u16), nullptr, GL_DYNAMIC_DRAW);
+
+    // 1. Depth pre-pass (7e5b32412ea3cd1b)
+    {
+        const char* attribs[]{"a_pos"};
+        prog_depth = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos;\n"
+            "void main(){ gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w); }\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "uniform vec4 u_c0;\n"
+            "void main(){ gl_FragColor = u_c0; }\n",
+            attribs, 1);
+    }
+
+    // 2. Stage diffuse (ea58fc1478f6e859)
+    {
+        const char* attribs[]{"a_pos", "a_v0", "a_v1"};
+        prog_diffuse = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos; attribute vec4 a_v0; attribute vec4 a_v1;\n"
+            "varying vec4 v_v0; varying vec4 v_v1;\n"
+            "void main(){ v_v0 = a_v0; v_v1 = a_v1; gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w); }\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_v0; varying vec4 v_v1;\n"
+            "uniform sampler2D u_tex0;\n"
+            "uniform vec4 u_tint; uniform vec4 u_params;\n" // x=opacity, y=atest, z=aref
+            "void main(){\n"
+            "  vec4 texel = texture2D(u_tex0, v_v0.xy);\n"
+            "  vec4 out_c = (texel * u_tint) * v_v1 * u_params.x;\n"
+            "  if (u_params.y > 0.5 && out_c.a < u_params.z) discard;\n"
+            "  gl_FragColor = clamp(out_c, 0.0, 1.0);\n"
+            "}\n",
+            attribs, 3);
+        glUseProgram(prog_diffuse);
+        glUniform1i(glGetUniformLocation(prog_diffuse, "u_tex0"), 0);
+    }
+
+    // 3. Stage uber (fae4b99e277848de)
+    {
+        const char* attribs[]{
+            "a_pos", "a_v0", "a_v1", "a_v2", "a_v3", "a_v4", "a_v5",
+            "a_v6", "a_v7", "a_v8", "a_v9", "a_v10", "a_v11", "a_v12"
+        };
+        prog_uber = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos;\n"
+            "attribute vec4 a_v0; attribute vec4 a_v1; attribute vec4 a_v2; attribute vec4 a_v3;\n"
+            "attribute vec4 a_v4; attribute vec4 a_v5; attribute vec4 a_v6; attribute vec4 a_v7;\n"
+            "attribute vec4 a_v8; attribute vec4 a_v9; attribute vec4 a_v10; attribute vec4 a_v11; attribute vec4 a_v12;\n"
+            "varying vec4 v0; varying vec4 v1; varying vec4 v2; varying vec4 v3;\n"
+            "varying vec4 v4; varying vec4 v5; varying vec4 v6; varying vec4 v7;\n"
+            "varying vec4 v8; varying vec4 v9; varying vec4 v10; varying vec4 v11; varying vec4 v12;\n"
+            "void main(){\n"
+            "  v0=a_v0; v1=a_v1; v2=a_v2; v3=a_v3; v4=a_v4; v5=a_v5; v6=a_v6;\n"
+            "  v7=a_v7; v8=a_v8; v9=a_v9; v10=a_v10; v11=a_v11; v12=a_v12;\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v0; varying vec4 v1; varying vec4 v2; varying vec4 v3;\n"
+            "varying vec4 v4; varying vec4 v5; varying vec4 v6; varying vec4 v7;\n"
+            "varying vec4 v8; varying vec4 v9; varying vec4 v10; varying vec4 v11; varying vec4 v12;\n"
+            "uniform sampler2D u_tex0; uniform sampler2D u_tex1; uniform sampler2D u_tex2; uniform sampler2D u_tex5;\n"
+            "uniform vec4 u_bools;\n"
+            "uniform vec4 u_c0; uniform vec4 u_c2; uniform vec4 u_c3; uniform vec4 u_c4567;\n"
+            "uniform vec4 u_c8a; uniform vec4 u_c254; uniform vec4 u_c255;\n"
+            "void main(){\n"
+            "  vec4 r0=v0, r6=v6, r7=v7, r8=v8, r9=v9, r10=v10;\n"
+            "  r0.z = r6.w * u_c4567.x;\n"
+            "  if (u_bools.y > 0.5) {\n"
+            "    vec2 nxy = texture2D(u_tex2, v1.xy).xy * u_c254.w + u_c255.z;\n"
+            "    float nz = sqrt(clamp(u_c254.y - dot(nxy, nxy), 0.0, 1.0));\n"
+            "    vec3 N = vec3(nxy, nz);\n"
+            "    vec3 H1 = normalize(v3.xyz + v2.xyz);\n"
+            "    vec3 H2 = normalize(v4.xyz + v2.xyz);\n"
+            "    float nl1 = max(dot(N, v3.xyz), u_c254.z);\n"
+            "    float nl2 = max(dot(N, v4.xyz), u_c254.z);\n"
+            "    float nh1 = max(dot(N, H1), u_c254.z);\n"
+            "    float nh2 = max(dot(N, H2), u_c254.z);\n"
+            "    r8.xyz = nl1 * r8.xyz + nl2 * r9.xyz;\n"
+            "    float s1 = nh1 > 0.0 ? pow(nh1, u_c4567.y) : 0.0;\n"
+            "    float s2 = nh2 > 0.0 ? pow(nh2, u_c4567.y) : 0.0;\n"
+            "    r10.xyz = s1 * r10.xyz + s2 * v11.xyz;\n"
+            "    r6.xyz = N;\n"
+            "  }\n"
+            "  if (u_bools.x > 0.5) {\n"
+            "    vec4 dif = texture2D(u_tex0, r0.xy);\n"
+            "    r7.xyz *= dif.xyz;\n"
+            "    r8.xyz *= dif.xyz;\n"
+            "    r0.z *= dif.w;\n"
+            "  }\n"
+            "  if (u_bools.z > 0.5) {\n"
+            "    r10.xyz *= texture2D(u_tex1, r0.xy).xyz;\n"
+            "  }\n"
+            "  vec3 col = r7.xyz + v12.xyz + r8.xyz + r10.xyz;\n"
+            "  if (u_bools.w > 0.5 && u_c254.z != u_c8a.x) {\n"
+            "    vec2 euv = r6.xy * u_c255.xy + v5.xy;\n"
+            "    col += (texture2D(u_tex5, euv).xyz * 2.0) * u_c0.y;\n"
+            "  }\n"
+            "  vec3 lit = (u_c4567.w * u_c3.xyz) * col - u_c2.xyz;\n"
+            "  vec3 out_rgb = lit * r7.w + u_c2.xyz;\n"
+            "  if (u_c254.z != u_c4567.z) out_rgb *= u_c254.x;\n"
+            "  float out_a = u_c3.w * r0.z;\n"
+            "  if (u_c8a.y > 0.5) {\n"
+            "    if (u_c8a.w < 5.5 && out_a <= u_c8a.z) discard;\n"
+            "    if (u_c8a.w >= 5.5 && out_a < u_c8a.z) discard;\n"
+            "  }\n"
+            "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 14);
+        glUseProgram(prog_uber);
+        glUniform1i(glGetUniformLocation(prog_uber, "u_tex0"), 0);
+        glUniform1i(glGetUniformLocation(prog_uber, "u_tex1"), 1);
+        glUniform1i(glGetUniformLocation(prog_uber, "u_tex2"), 2);
+        glUniform1i(glGetUniformLocation(prog_uber, "u_tex5"), 3);
+    }
+
+    // 4. Stage environment (fb09318d7970ff0e)
+    {
+        const char* attribs[]{"a_pos", "a_v0", "a_v1", "a_v2", "a_v3", "a_v4", "a_v5"};
+        prog_env = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos;\n"
+            "attribute vec4 a_v0; attribute vec4 a_v1; attribute vec4 a_v2;\n"
+            "attribute vec4 a_v3; attribute vec4 a_v4; attribute vec4 a_v5;\n"
+            "varying vec4 v0; varying vec4 v1; varying vec4 v2;\n"
+            "varying vec4 v3; varying vec4 v4; varying vec4 v5;\n"
+            "void main(){\n"
+            "  v0=a_v0; v1=a_v1; v2=a_v2; v3=a_v3; v4=a_v4; v5=a_v5;\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v0; varying vec4 v1; varying vec4 v2;\n"
+            "varying vec4 v3; varying vec4 v4; varying vec4 v5;\n"
+            "uniform sampler2D u_tex0; uniform sampler2D u_tex1; uniform sampler2D u_tex2; uniform sampler2D u_tex5;\n"
+            "uniform vec4 u_c0; uniform vec4 u_c1; uniform vec4 u_c2345; uniform vec4 u_c6a; uniform vec4 u_c254; uniform vec4 u_c255;\n"
+            "void main(){\n"
+            "  float h = texture2D(u_tex0, v0.xy).w;\n"
+            "  vec2 uv0 = v0.xy + (v4.xy * u_c6a.x) * h;\n"
+            "  vec4 r6 = texture2D(u_tex2, v1.xy);\n"
+            "  vec3 r4t = texture2D(u_tex0, uv0).xyz;\n"
+            "  vec4 r7 = texture2D(u_tex5, v3.xy);\n"
+            "  float ao = texture2D(u_tex1, v2.xy).w;\n"
+            "  vec3 base = mix(r4t, r6.xyz, r6.w) * u_c255.x + r7.xyz * r7.w + vec3((u_c254.z - ao) * u_c2345.y);\n"
+            "  vec3 lit = (u_c1.xyz * u_c2345.w) * base - u_c0.xyz;\n"
+            "  vec3 out_rgb = lit * v5.w + u_c0.xyz;\n"
+            "  if (u_c254.y != u_c2345.z) out_rgb *= u_c254.x;\n"
+            "  float out_a = u_c1.w * u_c2345.x;\n"
+            "  if (u_c6a.y > 0.5 && out_a < u_c6a.z) discard;\n"
+            "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 7);
+        glUseProgram(prog_env);
+        glUniform1i(glGetUniformLocation(prog_env, "u_tex0"), 0);
+        glUniform1i(glGetUniformLocation(prog_env, "u_tex1"), 1);
+        glUniform1i(glGetUniformLocation(prog_env, "u_tex2"), 2);
+        glUniform1i(glGetUniformLocation(prog_env, "u_tex5"), 3);
+    }
+
+    // 5. 2D HUD Sprite (53b38b50a59b6c3c)
+    {
+        const char* attribs[]{"a_pos", "a_col", "a_uv"};
+        prog_sprite = compile_program(
+            "#version 100\n"
+            "attribute vec2 a_pos; attribute vec4 a_col; attribute vec2 a_uv;\n"
+            "varying vec4 v_col; varying vec2 v_uv;\n"
+            "void main(){\n"
+            "  v_col = a_col; v_uv = a_uv;\n"
+            "  gl_Position = vec4(a_pos.x / 640.0 - 1.0, 1.0 - a_pos.y / 360.0, 0.0, 1.0);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_col; varying vec2 v_uv;\n"
+            "uniform sampler2D u_tex0; uniform vec4 u_alpha;\n" // x=atest, y=aref, z=use_tex
+            "void main(){\n"
+            "  vec4 c = u_alpha.z > 0.5 ? texture2D(u_tex0, v_uv) * v_col : v_col;\n"
+            "  if (u_alpha.x > 0.5 && c.a < u_alpha.y) discard;\n"
+            "  gl_FragColor = c;\n"
+            "}\n",
+            attribs, 3);
+        glUseProgram(prog_sprite);
+        glUniform1i(glGetUniformLocation(prog_sprite, "u_tex0"), 0);
+    }
+
+    // 6. YUV->RGB movie quad shader (c1849d826b3bdeb5)
+    {
+        const char* attribs[]{"a_pos", "a_uv"};
+        prog_movie = compile_program(
+            "#version 100\n"
+            "attribute vec2 a_pos; attribute vec2 a_uv;\n"
+            "varying vec2 v_uv;\n"
+            "void main(){\n"
+            "  v_uv = a_uv;\n"
+            "  gl_Position = vec4(a_pos.x / 640.0 - 1.0, 1.0 - a_pos.y / 360.0, 0.0, 1.0);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec2 v_uv;\n"
+            "uniform sampler2D u_tex_y; uniform sampler2D u_tex_u; uniform sampler2D u_tex_v;\n"
+            "uniform vec4 u_c0; uniform vec4 u_c1; uniform vec4 u_c2;\n"
+            "void main(){\n"
+            "  float y = texture2D(u_tex_y, v_uv).r * u_c1.x;\n"
+            "  float u = texture2D(u_tex_u, v_uv).r;\n"
+            "  float v = texture2D(u_tex_v, v_uv).r;\n"
+            "  float r = clamp(y + u_c0.x + v * u_c1.y, 0.0, 1.0);\n"
+            "  float g = clamp(y + u_c0.z + u * u_c2.x + v * u_c2.y + u_c1.w + u_c0.w, 0.0, 1.0);\n"
+            "  float b = clamp(y + u_c0.y + u * u_c1.z, 0.0, 1.0);\n"
+            "  gl_FragColor = vec4(r, g, b, 1.0);\n"
+            "}\n",
+            attribs, 2);
+        glUseProgram(prog_movie);
+        glUniform1i(glGetUniformLocation(prog_movie, "u_tex_y"), 0);
+        glUniform1i(glGetUniformLocation(prog_movie, "u_tex_u"), 1);
+        glUniform1i(glGetUniformLocation(prog_movie, "u_tex_v"), 2);
+    }
+
+    initialized = true;
+    trace("OTOMEDIUS GNM SCENE INIT PASS");
+}
+
+static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid) {
+    using namespace rex::xenos;
+    TextureSampler sampler;
+    if (!sampler.bind(xenos_slot, allow_invalid) || !sampler.bytes ||
+        sampler.width * sampler.height > 1024u * 1024u) {
+        glActiveTexture(GL_TEXTURE0 + gl_unit);
+        glBindTexture(GL_TEXTURE_2D, zero_tex);
+        return zero_tex;
+    }
+    const u64 h = fast_hash_bytes(sampler.bytes, sampler.storage_bytes);
+    GLuint tex = 0;
+    for (unsigned i = 0; i < kTexCacheSlots; ++i) {
+        auto& e = tex_cache[i];
+        if (e.valid && e.hash == h && e.bytes == sampler.storage_bytes &&
+            !std::memcmp(&e.desc, &sampler.fetch, sizeof(e.desc))) {
+            tex = e.gl_tex;
+            break;
+        }
+    }
+    if (!tex) {
+        auto& e = tex_cache[tex_cache_next++ % kTexCacheSlots];
+        if (!e.gl_tex) glGenTextures(1, &e.gl_tex);
+        tex = e.gl_tex;
+        e.desc = sampler.fetch;
+        e.hash = h;
+        e.bytes = sampler.storage_bytes;
+        e.valid = true;
+        for (unsigned y = 0; y < sampler.height; ++y) {
+            for (unsigned x = 0; x < sampler.width; ++x) {
+                const Sample4 px = sampler.texel(int(x), int(y));
+                const u32 r = u32(std::clamp(px[0], 0.f, 1.f) * 255.f + 0.5f);
+                const u32 g = u32(std::clamp(px[1], 0.f, 1.f) * 255.f + 0.5f);
+                const u32 b = u32(std::clamp(px[2], 0.f, 1.f) * 255.f + 0.5f);
+                const u32 a = u32(std::clamp(px[3], 0.f, 1.f) * 255.f + 0.5f);
+                rgba_upload_buf[y * sampler.width + x] = r | (g << 8) | (b << 16) | (a << 24);
+            }
+        }
+        glActiveTexture(GL_TEXTURE0 + gl_unit);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        const GLint filt = sampler.fetch.mag_filter == TextureFilter::kPoint ? GL_NEAREST : GL_LINEAR;
+        const GLint wrap_s = sampler.fetch.clamp_x == ClampMode::kRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        const GLint wrap_t = sampler.fetch.clamp_y == ClampMode::kRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sampler.width, sampler.height, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
+    } else {
+        glActiveTexture(GL_TEXTURE0 + gl_unit);
+        glBindTexture(GL_TEXTURE_2D, tex);
+    }
+    return tex;
+}
+
+static GLenum map_compare(unsigned fn) {
+    switch (fn & 7u) {
+    case 0: return GL_NEVER;
+    case 1: return GL_LESS;
+    case 2: return GL_EQUAL;
+    case 3: return GL_LEQUAL;
+    case 4: return GL_GREATER;
+    case 5: return GL_NOTEQUAL;
+    case 6: return GL_GEQUAL;
+    default: return GL_ALWAYS;
+    }
+}
+
+static void load_ps_const(unsigned i, float* dst, unsigned n = 4) {
+    const auto range = xenos_reg<rex::xenos::reg::SQ_PS_CONST>();
+    std::fill_n(dst, n, 0.f);
+    if (i <= range.size && range.base + i < 512)
+        std::memcpy(dst, xenos_registers + unsigned(rex::xenos::Register::SHADER_CONSTANT_000_X) +
+                    4 * (range.base + i), n * sizeof(float));
+}
+
+static void begin_scene_if_needed() {
+    ensure_init();
+    glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
+    glViewport(0, 0, 1280, 720);
+    glDisable(GL_SCISSOR_TEST);
+    if (!scene_cleared_this_frame) {
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glClearColor(0.55f, 0.55f, 0.55f, 1.0f);
+        auto clear_depth = reinterpret_cast<void (*)(double)>(cordial_gl_proc("glClearDepth"));
+        if (clear_depth) clear_depth(0.0); // Reverse-Z clear
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        scene_cleared_this_frame = true;
+    }
+    scene_drawn_this_frame = true;
+}
+
+static void apply_mesh_state() {
+    using namespace rex::xenos;
+    const auto depth = xenos_reg<reg::RB_DEPTHCONTROL>();
+    const auto mode = xenos_reg<reg::PA_SU_SC_MODE_CNTL>();
+    const u32 mask = xenos_registers[unsigned(Register::RB_COLOR_MASK)];
+    const u32 blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
+
+    glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
+    if (depth.z_enable) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(map_compare(unsigned(depth.zfunc)));
+        glDepthMask(depth.z_write_enable ? GL_TRUE : GL_FALSE);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+    }
+    glDisable(GL_STENCIL_TEST);
+    if (blend0 == 0x07060706) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    } else if (blend0 == 0x01060106) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    if (mode.cull_front && mode.cull_back) {
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_FRONT_AND_BACK);
+    } else if (mode.cull_front || mode.cull_back) {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(mode.face ? GL_CW : GL_CCW);
+        glCullFace(mode.cull_front ? GL_FRONT : GL_BACK);
+    } else {
+        glDisable(GL_CULL_FACE);
+    }
+}
+
+static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
+                          rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
+                          bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env) {
+    using namespace rex::xenos;
+    // Skip Tile 1 (window_y_offset < 0) of Xenos predicated tiling: our 1280x720 GPU FBO
+    // already renders the entire screen on Tile 0 (window_y_offset == 0).
+    const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
+    if (win_off.window_y_offset < 0) {
+        visible = count / 3;
+        return true;
+    }
+
+    const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
+    if (!count || count % 3 || count > dma.num_words) return false;
+    const unsigned bytes = ((address & 3) + count * width + 3) & ~3u;
+    const auto* indices = gpu_memory(address & ~3u, bytes);
+    if (!indices) return false;
+
+    static u32 program[65536];
+    for (u32 w = 0; w < xenos_shaders[0].words; ++w)
+        program[w] = read_word(xenos_shaders[0].code + 4 * w);
+    rex::gpu::ShaderInterpreter vs(register_file,
+                                   [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
+    vs.SetShader(ShaderType::kVertex, program);
+    vs.SetTextureRead(read_mesh_texture);
+
+    const unsigned n_varyings = stage_depth ? 0u : stage_diffuse ? 2u : stage_env ? 6u : 13u;
+    const unsigned stride_floats = (1u + n_varyings) * 4u;
+
+    // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
+    static float gpu_vtx_buf[16384 * 14 * 4];
+    static u16 gpu_idx_buf[32768];
+    constexpr unsigned kMapSize = 4096; // power of 2
+    static u32 map_vid[kMapSize];
+    static u16 map_idx[kMapSize];
+    std::fill_n(map_vid, kMapSize, UINT32_MAX);
+
+    const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+    const auto clip = xenos_reg<reg::PA_CL_CLIP_CNTL>();
+    unsigned unique_count = 0;
+    unsigned out_indices = 0;
+    if (count > 32768) return false;
+
+    for (unsigned i = 0; i < count; i += 3) {
+        u16 tri_idx[3];
+        unsigned outside = 63;
+        for (unsigned corner = 0; corner < 3; ++corner) {
+            const unsigned offset = (address & 3) + (i + corner) * width;
+            u32 raw;
+            std::memcpy(&raw, indices + (offset & ~3u), 4);
+            u32 id = GPUSwap(raw, dma.swap_mode);
+            if (width == 2) id = (id >> (8 * (offset & 2))) & 65535;
+            const u32 vid = (id + indx_offset) & 0xffffffu;
+
+            unsigned slot = vid & (kMapSize - 1);
+            u16 vidx = 0;
+            if (map_vid[slot] == vid) {
+                vidx = map_idx[slot];
+                const float* p = gpu_vtx_buf + size_t(vidx) * stride_floats;
+                unsigned flags =
+                    (p[0] < -p[3]) | ((p[0] > p[3]) << 1) | ((p[1] < -p[3]) << 2) | ((p[1] > p[3]) << 3);
+                if (!clip.clip_disable)
+                    flags |= ((p[2] < (clip.dx_clip_space_def ? 0.f : -p[3])) << 4) | ((p[2] > p[3]) << 5);
+                outside &= flags;
+            } else {
+                if (unique_count >= 16384) return false;
+                MeshVertex v{};
+                vs.SetExportSink(&v);
+                std::fill_n(vs.GetTempRegisters(), kMaxShaderTempRegisters * 4, 0.f);
+                vs.GetTempRegisters()[0] = float(vid);
+                vs.Execute();
+                const auto& p = v.position;
+                for (float c : p) if (!std::isfinite(c)) return false;
+                unsigned flags =
+                    (p[0] < -p[3]) | ((p[0] > p[3]) << 1) | ((p[1] < -p[3]) << 2) | ((p[1] > p[3]) << 3);
+                if (!clip.clip_disable)
+                    flags |= ((p[2] < (clip.dx_clip_space_def ? 0.f : -p[3])) << 4) | ((p[2] > p[3]) << 5);
+                outside &= flags;
+                vidx = u16(unique_count++);
+                float* dst = gpu_vtx_buf + size_t(vidx) * stride_floats;
+                std::memcpy(dst, v.position, 16);
+                if (n_varyings)
+                    std::memcpy(dst + 4, v.varyings, n_varyings * 16);
+                map_vid[slot] = vid;
+                map_idx[slot] = vidx;
+            }
+            tri_idx[corner] = vidx;
+        }
+        if (!outside) {
+            gpu_idx_buf[out_indices++] = tri_idx[0];
+            gpu_idx_buf[out_indices++] = tri_idx[1];
+            gpu_idx_buf[out_indices++] = tri_idx[2];
+            ++visible;
+        }
+    }
+    if (!out_indices) return true;
+
+    begin_scene_if_needed();
+    apply_mesh_state();
+
+    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+    const float atest = cc.alpha_test_enable ? 1.f : 0.f;
+    const float afunc = float(unsigned(cc.alpha_func));
+
+    GLuint prog = 0;
+    if (stage_depth) {
+        prog = prog_depth;
+        glUseProgram(prog);
+        float c0[4]; load_ps_const(0, c0);
+        glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
+    } else if (stage_diffuse) {
+        prog = prog_diffuse;
+        glUseProgram(prog);
+        bind_xenos_texture(0, 0, true);
+        float c0[4], c2[4], c255[4];
+        load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(255, c255);
+        glUniform4fv(glGetUniformLocation(prog, "u_tint"), 1, c0);
+        const float params[4]{c255[0] - c2[0], atest, aref, afunc};
+        glUniform4fv(glGetUniformLocation(prog, "u_params"), 1, params);
+    } else if (stage_uber) {
+        prog = prog_uber;
+        glUseProgram(prog);
+        const u32 b = xenos_registers[unsigned(Register::SHADER_CONSTANT_BOOL_128_159)];
+        if (b & 1u) bind_xenos_texture(0, 0, true); else { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+        if (b & 4u) bind_xenos_texture(1, 1, true); else { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+        if (b & 2u) bind_xenos_texture(2, 2, true); else { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+        if (b & 8u) bind_xenos_texture(5, 3, false); else { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+        const float bools[4]{(b & 1u) ? 1.f : 0.f, (b & 2u) ? 1.f : 0.f, (b & 4u) ? 1.f : 0.f, (b & 8u) ? 1.f : 0.f};
+        float c0[4], c2[4], c3[4], c4[4], c5[4], c6[4], c7[4], c8[4], c254[4], c255[4];
+        load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(3, c3);
+        load_ps_const(4, c4); load_ps_const(5, c5); load_ps_const(6, c6);
+        load_ps_const(7, c7); load_ps_const(8, c8); load_ps_const(254, c254); load_ps_const(255, c255);
+        const float c4567[4]{c4[3], c5[3], c6[0], c7[0]};
+        const float c8a[4]{c8[0], atest, aref, afunc};
+        glUniform4fv(glGetUniformLocation(prog, "u_bools"), 1, bools);
+        glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
+        glUniform4fv(glGetUniformLocation(prog, "u_c2"), 1, c2);
+        glUniform4fv(glGetUniformLocation(prog, "u_c3"), 1, c3);
+        glUniform4fv(glGetUniformLocation(prog, "u_c4567"), 1, c4567);
+        glUniform4fv(glGetUniformLocation(prog, "u_c8a"), 1, c8a);
+        glUniform4fv(glGetUniformLocation(prog, "u_c254"), 1, c254);
+        glUniform4fv(glGetUniformLocation(prog, "u_c255"), 1, c255);
+    } else if (stage_env) {
+        prog = prog_env;
+        glUseProgram(prog);
+        bind_xenos_texture(0, 0, false);
+        bind_xenos_texture(1, 1, false);
+        bind_xenos_texture(2, 2, false);
+        bind_xenos_texture(5, 3, false);
+        float c0[4], c1[4], c2[4], c3[4], c4[4], c5[4], c6[4], c254[4], c255[4];
+        load_ps_const(0, c0); load_ps_const(1, c1); load_ps_const(2, c2);
+        load_ps_const(3, c3); load_ps_const(4, c4); load_ps_const(5, c5);
+        load_ps_const(6, c6); load_ps_const(254, c254); load_ps_const(255, c255);
+        const float c2345[4]{c2[3], c3[3], c4[0], c5[0]};
+        const float c6a[4]{c6[2], atest, aref, afunc};
+        glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
+        glUniform4fv(glGetUniformLocation(prog, "u_c1"), 1, c1);
+        glUniform4fv(glGetUniformLocation(prog, "u_c2345"), 1, c2345);
+        glUniform4fv(glGetUniformLocation(prog, "u_c6a"), 1, c6a);
+        glUniform4fv(glGetUniformLocation(prog, "u_c254"), 1, c254);
+        glUniform4fv(glGetUniformLocation(prog, "u_c255"), 1, c255);
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(size_t(unique_count) * stride_floats * sizeof(float)),
+                    gpu_vtx_buf);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(out_indices * sizeof(u16)),
+                    gpu_idx_buf);
+
+    const GLsizei stride_bytes = GLsizei(stride_floats * sizeof(float));
+    for (unsigned a = 0; a < 1u + n_varyings; ++a) {
+        glEnableVertexAttribArray(a);
+        glVertexAttribPointer(a, 4, GL_FLOAT, GL_FALSE, stride_bytes,
+                              reinterpret_cast<const void*>(uintptr_t(a * 16)));
+    }
+    for (unsigned a = 1u + n_varyings; a < 14u; ++a)
+        glDisableVertexAttribArray(a);
+
+    glDrawElements(GL_TRIANGLES, GLsizei(out_indices), GL_UNSIGNED_SHORT, nullptr);
+    if (++gpu_mesh_draws <= 3)
+        trace("OTOMEDIUS GNM MESH DRAW #%u unique=%u indices=%u ps=%016llx",
+              gpu_mesh_draws, unique_count, out_indices,
+              static_cast<unsigned long long>(xenos_shaders[1].hash));
+    return true;
+}
+
+static bool present_scene_filter_gpu(u32 tex_addr) {
+    if (!scene_drawn_this_frame || !tex_addr || tex_addr != scene_resolved_addr)
+        return false;
+    int gw = 0, gh = 0;
+    if (cordial_gl_geometry(&gw, &gh)) stop("GNM scene_filter geometry failed");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, gw, gh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(scanout.program);
+    glBindBuffer(GL_ARRAY_BUFFER, scanout.vbo);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+    for (unsigned a = 1; a < 14; ++a) glDisableVertexAttribArray(a);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, scene_color_tex);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    presenting_on_gpu = true;
+    return true;
+}
+
+static bool clear_backbuffer_gpu(bool force_black = false) {
+    using namespace rex::xenos;
+    const auto target = xenos_reg<reg::RB_COLOR_INFO>();
+    if (target.color_base != 0) return true; // Offscreen EDRAM clears (e.g. bloom tiles) are unused in GNM mode.
+    ensure_init();
+    float r = 0.f, g = 0.f, b = 0.f, a = 1.f;
+    if (!force_black) {
+        VertexFetch fetch{};
+        std::memcpy(&fetch, xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_00_0), sizeof(fetch));
+        const u64 first = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+        if (fetch.type == FetchConstantType::kVertex && (first + 3) * 7 <= fetch.size) {
+            if (const u8* data = gpu_memory(fetch.address * 4 + first * 28, 28)) {
+                auto wf = [&](unsigned c) {
+                    u32 raw;
+                    std::memcpy(&raw, data + c * 4, 4);
+                    return std::bit_cast<float>(GPUSwap(raw, fetch.endian));
+                };
+                r = std::clamp(wf(3), 0.f, 1.f);
+                g = std::clamp(wf(4), 0.f, 1.f);
+                b = std::clamp(wf(5), 0.f, 1.f);
+                a = std::clamp(wf(6), 0.f, 1.f);
+            }
+        }
+    }
+    int gw = 0, gh = 0;
+    cordial_gl_geometry(&gw, &gh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, gw, gh);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(r, g, b, a);
+    glClear(GL_COLOR_BUFFER_BIT);
+    presenting_on_gpu = true;
+    return true;
+}
+
+static bool draw_sprite_quad_gpu(u32 vertex_offset) {
+    using namespace rex::xenos;
+    if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0) return false;
+    ensure_init();
+    presenting_on_gpu = true;
+    VertexFetch fetch{};
+    std::memcpy(&fetch, xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_31_4), sizeof(fetch));
+    const u64 first = u64(xenos_registers[unsigned(Register::VGT_INDX_OFFSET)]) + vertex_offset;
+    if (fetch.type != FetchConstantType::kVertex || (first + 4) * 7 > fetch.size) return false;
+    const u8* data = gpu_memory(fetch.address * 4 + first * 28, 4 * 28);
+    if (!data) return false;
+
+    float vbuf[4 * 8]; // x, y, r, g, b, a, u, v
+    for (unsigned i = 0; i < 4; ++i) {
+        auto w = [&](unsigned c) {
+            u32 raw;
+            std::memcpy(&raw, data + (i * 7 + c) * 4, 4);
+            return GPUSwap(raw, fetch.endian);
+        };
+        vbuf[i * 8 + 0] = std::bit_cast<float>(w(0));
+        vbuf[i * 8 + 1] = std::bit_cast<float>(w(1));
+        const u32 argb = w(4);
+        vbuf[i * 8 + 2] = float((argb >> 16) & 255) / 255.f;
+        vbuf[i * 8 + 3] = float((argb >> 8) & 255) / 255.f;
+        vbuf[i * 8 + 4] = float(argb & 255) / 255.f;
+        vbuf[i * 8 + 5] = float((argb >> 24) & 255) / 255.f;
+        vbuf[i * 8 + 6] = std::bit_cast<float>(w(5));
+        vbuf[i * 8 + 7] = std::bit_cast<float>(w(6));
+    }
+
+    int gw = 0, gh = 0;
+    cordial_gl_geometry(&gw, &gh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, gw, gh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    const u32 blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
+    if (blend0 == 0x07060706) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    } else if (blend0 == 0x01060106) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    glUseProgram(prog_sprite);
+    const GLuint t = bind_xenos_texture(0, 0, false);
+    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+    const float alpha_params[4]{cc.alpha_test_enable ? 1.f : 0.f, aref, t != zero_tex ? 1.f : 0.f, 0.f};
+    glUniform4fv(glGetUniformLocation(prog_sprite, "u_alpha"), 1, alpha_params);
+
+    glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vbuf), vbuf);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(8));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(24));
+    for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    return true;
+}
+
+static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
+                                     rex::xenos::reg::VGT_DMA_SIZE dma) {
+    using namespace rex::xenos;
+    if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0 || !count || count % 3 || count > dma.num_words) return false;
+    const unsigned n_quads = count / 6;
+    if (count % 6 || n_quads == 0 || n_quads > 2048) return false;
+    ensure_init();
+    presenting_on_gpu = true;
+
+    const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
+    const unsigned bytes = ((address & 3) + count * width + 3) & ~3u;
+    const u8* indices = gpu_memory(address & ~3u, bytes);
+    if (!indices) return false;
+
+    VertexFetch fetch{};
+    std::memcpy(&fetch, xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_31_4), sizeof(fetch));
+    const u64 indx_off = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+    if (fetch.type != FetchConstantType::kVertex) return false;
+
+    static float batch_vbuf[8192 * 8];
+    static u16 batch_ibuf[12288];
+    unsigned v_out = 0, i_out = 0;
+
+    for (unsigned q = 0; q < n_quads; ++q) {
+        u32 quad[6];
+        for (unsigned j = 0; j < 6; ++j) {
+            const unsigned off = (address & 3) + (q * 6 + j) * width;
+            u32 raw;
+            std::memcpy(&raw, indices + (off & ~3u), 4);
+            u32 id = GPUSwap(raw, dma.swap_mode);
+            if (width == 2) id = (id >> (8 * (off & 2))) & 65535;
+            quad[j] = id;
+        }
+        const u32 base = std::min({quad[0], quad[1], quad[2], quad[3], quad[4], quad[5]});
+        const u64 first = indx_off + base;
+        if ((first + 4) * 7 > fetch.size) return false;
+        const u8* data = gpu_memory(fetch.address * 4 + first * 28, 4 * 28);
+        if (!data) return false;
+        const u16 vbase = u16(v_out);
+        for (unsigned i = 0; i < 4; ++i) {
+            auto w = [&](unsigned c) {
+                u32 raw;
+                std::memcpy(&raw, data + (i * 7 + c) * 4, 4);
+                return GPUSwap(raw, fetch.endian);
+            };
+            float* dst = batch_vbuf + v_out * 8;
+            dst[0] = std::bit_cast<float>(w(0));
+            dst[1] = std::bit_cast<float>(w(1));
+            const u32 argb = w(4);
+            dst[2] = float((argb >> 16) & 255) / 255.f;
+            dst[3] = float((argb >> 8) & 255) / 255.f;
+            dst[4] = float(argb & 255) / 255.f;
+            dst[5] = float((argb >> 24) & 255) / 255.f;
+            dst[6] = std::bit_cast<float>(w(5));
+            dst[7] = std::bit_cast<float>(w(6));
+            ++v_out;
+        }
+        for (unsigned j = 0; j < 6; ++j)
+            batch_ibuf[i_out++] = u16(vbase + std::min(quad[j] - base, 3u));
+    }
+
+    int gw = 0, gh = 0;
+    cordial_gl_geometry(&gw, &gh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, gw, gh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    const u32 blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
+    if (blend0 == 0x07060706) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    } else if (blend0 == 0x01060106) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    glUseProgram(prog_sprite);
+    const GLuint t = bind_xenos_texture(0, 0, false);
+    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+    const float alpha_params[4]{cc.alpha_test_enable ? 1.f : 0.f, aref, t != zero_tex ? 1.f : 0.f, 0.f};
+    glUniform4fv(glGetUniformLocation(prog_sprite, "u_alpha"), 1, alpha_params);
+
+    glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(v_out * 8 * sizeof(float)), batch_vbuf);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sprite_ibo);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(i_out * sizeof(u16)), batch_ibuf);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(8));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(24));
+    for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
+    glDrawElements(GL_TRIANGLES, GLsizei(i_out), GL_UNSIGNED_SHORT, nullptr);
+    return true;
+}
+
+static bool draw_movie_gpu() {
+    using namespace rex::xenos;
+    if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0) return false;
+    MovieSampler movie;
+    if (!movie.bind() || !movie.linear_planes) return false;
+    VertexFetch fetch{};
+    std::memcpy(&fetch, xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_31_4), sizeof(fetch));
+    const u64 first = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+    if (fetch.type != FetchConstantType::kVertex || (first + 6) * 5 > fetch.size) return false;
+    const u8* data = gpu_memory(fetch.address * 4 + first * 20, 6 * 20);
+    if (!data) return false;
+
+    const auto viewport = xenos_reg<reg::PA_CL_VTE_CNTL>();
+    const auto offset = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
+    const bool offset_enabled = xenos_reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
+    auto reg_float = [](Register reg) { return std::bit_cast<float>(xenos_registers[unsigned(reg)]); };
+    const float scale_x = viewport.vport_x_scale_ena ? reg_float(Register::PA_CL_VPORT_XSCALE) : 1.f;
+    const float scale_y = viewport.vport_y_scale_ena ? reg_float(Register::PA_CL_VPORT_YSCALE) : 1.f;
+    const float bias_x = (viewport.vport_x_offset_ena ? reg_float(Register::PA_CL_VPORT_XOFFSET) : 0.f) +
+                         (offset_enabled ? offset.window_x_offset : 0);
+    const float bias_y = (viewport.vport_y_offset_ena ? reg_float(Register::PA_CL_VPORT_YOFFSET) : 0.f) +
+                         (offset_enabled ? offset.window_y_offset : 0);
+
+    float vbuf[6 * 4];
+    for (unsigned i = 0; i < 6; ++i) {
+        auto w = [&](unsigned c) {
+            u32 raw;
+            std::memcpy(&raw, data + (i * 5 + c) * 4, 4);
+            return GPUSwap(raw, fetch.endian);
+        };
+        vbuf[i * 4 + 0] = std::bit_cast<float>(w(0)) * scale_x + bias_x;
+        vbuf[i * 4 + 1] = std::bit_cast<float>(w(1)) * scale_y + bias_y;
+        vbuf[i * 4 + 2] = std::bit_cast<float>(w(3));
+        vbuf[i * 4 + 3] = std::bit_cast<float>(w(4));
+    }
+
+    ensure_init();
+    presenting_on_gpu = true;
+
+    for (unsigned p = 0; p < 3; ++p) {
+        const auto& pl = movie.planes[p];
+        if (pl.width * pl.height > sizeof(rgba_upload_buf)) return false;
+        glActiveTexture(GL_TEXTURE0 + p);
+        if (!movie_tex[p]) {
+            glGenTextures(1, &movie_tex[p]);
+            glBindTexture(GL_TEXTURE_2D, movie_tex[p]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, movie_tex[p]);
+        }
+        const u8* src = pl.bytes;
+        if (pl.pitch != pl.width) {
+            auto* dst = reinterpret_cast<u8*>(rgba_upload_buf);
+            for (u32 y = 0; y < pl.height; ++y)
+                std::memcpy(dst + y * pl.width, pl.bytes + y * pl.pitch, pl.width);
+            src = dst;
+        }
+        if (movie_w[p] != pl.width || movie_h[p] != pl.height) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, GLsizei(pl.width), GLsizei(pl.height),
+                         0, GL_LUMINANCE, GL_UNSIGNED_BYTE, src);
+            movie_w[p] = pl.width;
+            movie_h[p] = pl.height;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(pl.width), GLsizei(pl.height),
+                            GL_LUMINANCE, GL_UNSIGNED_BYTE, src);
+        }
+    }
+
+    int gw = 0, gh = 0;
+    cordial_gl_geometry(&gw, &gh);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, gw, gh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(prog_movie);
+    glUniform4fv(glGetUniformLocation(prog_movie, "u_c0"), 1, movie.constants[0]);
+    glUniform4fv(glGetUniformLocation(prog_movie, "u_c1"), 1, movie.constants[1]);
+    glUniform4fv(glGetUniformLocation(prog_movie, "u_c2"), 1, movie.constants[2]);
+
+    glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vbuf), vbuf);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(8));
+    for (unsigned a = 2; a < 14; ++a) glDisableVertexAttribArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    return true;
+}
+
+void end_frame() {
+    scene_cleared_this_frame = false;
+    scene_drawn_this_frame = false;
+    presenting_on_gpu = false;
+    scene_resolved_addr = 0;
+}
+
+} // namespace gnm_scene
+#endif

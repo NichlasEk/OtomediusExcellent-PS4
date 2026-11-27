@@ -210,7 +210,10 @@ REX_EXTERN(__imp__NtReadFile) {
         status = X_STATUS_END_OF_FILE;
     } else if (length) {
         u8* target = checked(ctx.r8.u32, length);
-        const auto result = static_cast<ssize_t>(sceKernelPread(file->fd, target, length, offset));
+        const int fd = file->fd;
+        guard.release();
+        const auto result = static_cast<ssize_t>(sceKernelPread(fd, target, length, offset));
+        guard.acquire();
         if (result < 0) {
             status = X_STATUS_UNSUCCESSFUL;
         } else {
@@ -252,7 +255,14 @@ REX_EXTERN(__imp__NtWriteFile) {
                 else if (requested != UINT64_MAX-1) offset = requested;
             }
             const u32 length = ctx.r9.u32;
-            const auto n = length ? static_cast<ssize_t>(sceKernelPwrite(file->fd,checked(ctx.r8.u32,length),length,offset)) : 0;
+            ssize_t n = 0;
+            if (length) {
+                const u8* src = checked(ctx.r8.u32, length);
+                const int fd = file->fd;
+                guard.release();
+                n = static_cast<ssize_t>(sceKernelPwrite(fd, src, length, offset));
+                guard.acquire();
+            }
             status = n < 0 ? X_STATUS_UNSUCCESSFUL : X_STATUS_SUCCESS;
             if (n >= 0) {
                 bytes = u32(n);

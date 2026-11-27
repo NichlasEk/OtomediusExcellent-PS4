@@ -1,10 +1,75 @@
+#ifdef OTOMEDIUS_GNM
+#include <GLES2/gl2.h>
+#include "gl_bridge.h"
+namespace gnm_scene {
+extern bool scene_drawn_this_frame;
+extern bool presenting_on_gpu;
+extern u32 scene_resolved_addr;
+void end_frame();
+} // namespace gnm_scene
+#endif
+
 struct Scanout {
     int port;
     unsigned frame;
     void* buffers[2];
+#ifdef OTOMEDIUS_GNM
+    GLuint program;
+    GLuint texture;
+    GLuint vbo;
+#endif
 };
 Scanout scanout{};
+extern "C" u32 otomedius_video_frame_count() { return scanout.frame; }
 
+#ifdef OTOMEDIUS_GNM
+static u32 gnm_scanout_pixels[1280 * 720];
+
+void open_scanout(u32 width, u32 height) {
+    if (cordial_gl_start(stdout)) stop("Orbis GNM/GL startup failed");
+    cordial_gl_pipeline(1);
+    cordial_gl_defer_flip(1);
+    int gw = 0, gh = 0;
+    if (cordial_gl_geometry(&gw, &gh)) stop("Orbis GNM/GL geometry failed");
+    const char* sources[]{
+        "#version 100\nattribute vec2 position;varying vec2 uv;void main(){"
+        "uv=position*vec2(0.5,-0.5)+0.5;gl_Position=vec4(position,0.0,1.0);}",
+        "#version 100\nprecision mediump float;varying vec2 uv;uniform sampler2D image;"
+        "void main(){gl_FragColor=vec4(texture2D(image,uv).rgb,1.0);}"
+    };
+    scanout.program = glCreateProgram();
+    for (unsigned i = 0; i < 2; ++i) {
+        GLuint sh = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(sh, 1, &sources[i], nullptr);
+        glCompileShader(sh);
+        GLint ok = 0;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) stop("GNM scanout shader compile failed");
+        glAttachShader(scanout.program, sh);
+        glDeleteShader(sh);
+    }
+    glBindAttribLocation(scanout.program, 0, "position");
+    glLinkProgram(scanout.program);
+    GLint ok = 0;
+    glGetProgramiv(scanout.program, GL_LINK_STATUS, &ok);
+    if (!ok) stop("GNM scanout shader link failed");
+    glUseProgram(scanout.program);
+    glUniform1i(glGetUniformLocation(scanout.program, "image"), 0);
+    glGenBuffers(1, &scanout.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, scanout.vbo);
+    constexpr float strip[]{-1.f, 1.f, 1.f, 1.f, -1.f, -1.f, 1.f, -1.f};
+    glBufferData(GL_ARRAY_BUFFER, sizeof(strip), strip, GL_STATIC_DRAW);
+    glGenTextures(1, &scanout.texture);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, scanout.texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    trace("OTOMEDIUS GNM INIT PASS %dx%d", gw, gh);
+}
+#else
 void open_scanout(u32 width, u32 height) {
     const u32 bytes = width * height * 4;
     if (bytes & (page - 1)) stop("unaligned Orbis scanout");
@@ -38,6 +103,7 @@ void open_scanout(u32 width, u32 height) {
         stop("Orbis scanout registration failed");
     }
 }
+#endif
 
 #include "orbis-texture-layout.inc"
 
@@ -54,8 +120,27 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
         stop("unsupported Xenos scanout layout");
     const u8* source = gpu_memory(address, pitch * rows * 4);
     if (!source) stop("unmapped Xenos scanout surface");
+#ifdef OTOMEDIUS_GNM
+    if (!scanout.program) open_scanout(width, height);
+#else
     if (!scanout.frame) open_scanout(width, height);
+#endif
 
+#ifdef OTOMEDIUS_GNM
+    if (gnm_scene::presenting_on_gpu) {
+        if (cordial_gl_present()) stop("Orbis GNM/GL GPU scene present failed");
+        gnm_scene::end_frame();
+        ++scanout.frame;
+        if (scanout.frame <= 3 || !(scanout.frame % 60)) {
+            trace("OTOMEDIUS VIDEOOUT FLIP frame=%u %ux%u nonblack=921600 swizzle=%03x time_us=%llu",
+                  scanout.frame, width, height, fetch.swizzle,
+                  static_cast<unsigned long long>(sceKernelGetProcessTime()));
+        }
+        return;
+    }
+    gnm_scene::end_frame();
+    auto* output = gnm_scanout_pixels;
+#else
     const unsigned index = scanout.frame & 1;
     if (scanout.frame >= 2) {
         const u64 deadline = sceKernelGetProcessTime() + 50'000;
@@ -68,6 +153,7 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
         }
     }
     auto* output = static_cast<u32*>(scanout.buffers[index]);
+#endif
     unsigned colored = 0;
     const unsigned swizzle = fetch.swizzle & 0x1ff;
     const unsigned rgb = REXGPU_SWIZZLE_RGBA & 0x1ff;
@@ -86,11 +172,39 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
                         (components[(swizzle >> 6) & 7] << 16);
             }
             colored += value != 0;
+#ifdef OTOMEDIUS_GNM
+            // GL_RGBA expects R in byte 0, G in byte 1, B in byte 2 (swap R/B from XRGB).
+            output[y * width + x] = ((value & 255u) << 16) | (value & 0xff00u) | ((value >> 16) & 255u) | 0xff000000u;
+#else
             output[y * width + x] = value | 0xff000000;
+#endif
         }
     }
+#ifdef OTOMEDIUS_GNM
+    int gw = 0, gh = 0;
+    if (cordial_gl_geometry(&gw, &gh)) stop("Orbis GNM/GL present geometry failed");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, gw, gh);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(scanout.program);
+    glBindBuffer(GL_ARRAY_BUFFER, scanout.vbo);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, scanout.texture);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, output);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (cordial_gl_present()) stop("Orbis GNM/GL present failed");
+    ++scanout.frame;
+#else
     if (sceVideoOutSubmitFlip(scanout.port, index, ORBIS_VIDEO_OUT_FLIP_VSYNC, ++scanout.frame) < 0)
         stop("Orbis VideoOut flip failed");
+#endif
     static bool seen_color;
     if (scanout.frame <= 3 || (colored && !seen_color) || !(scanout.frame % 60)) {
         trace("OTOMEDIUS VIDEOOUT FLIP frame=%u %ux%u nonblack=%u swizzle=%03x time_us=%llu", scanout.frame, width, height, colored, fetch.swizzle, static_cast<unsigned long long>(sceKernelGetProcessTime()));

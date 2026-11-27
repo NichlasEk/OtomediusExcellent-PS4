@@ -18,6 +18,15 @@ bool audio_initialized;
 u32 xma_control;
 u32 xma_context_locks[10];
 
+pthread_mutex_t audio_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t audio_cond = PTHREAD_COND_INITIALIZER;
+struct AudioLock {
+    AudioLock() { pthread_mutex_lock(&audio_mutex); }
+    ~AudioLock() { pthread_mutex_unlock(&audio_mutex); }
+    void wait() { pthread_cond_wait(&audio_cond, &audio_mutex); }
+    void notify() { pthread_cond_broadcast(&audio_cond); }
+};
+
 u32* xma_control_register(u32 address) {
     constexpr u32 context_lock_base = 0x7fea1a40;
     if (address == 0x7fea1804) return &xma_control;
@@ -47,7 +56,7 @@ void* run_audio(void* argument) {
     for (;;) {
         bool request_frame;
         {
-            KernelLock guard;
+            AudioLock guard;
             while (!client.closing && !client.queued && client.outstanding == audio_queue_depth)
                 guard.wait();
             if (client.closing) break;
@@ -84,7 +93,7 @@ void* run_audio(void* argument) {
         }
     }
     if (sceAudioOutClose(client.port) < 0) stop("Orbis AudioOut close failed");
-    KernelLock guard;
+    AudioLock guard;
     client = {};
     return nullptr;
 }
@@ -92,7 +101,7 @@ void* run_audio(void* argument) {
 
 REX_EXTERN(__imp__XAudioRegisterRenderDriverClient) {
     using namespace rex::kernel;
-    KernelLock guard;
+    AudioLock guard;
     if (!ctx.r3.u32 || !ctx.r4.u32) {
         ctx.r3.u64 = X_E_INVALIDARG;
         return;
@@ -166,7 +175,7 @@ REX_EXTERN(__imp__XAudioRegisterRenderDriverClient) {
 }
 
 REX_EXTERN(__imp__XAudioSubmitRenderDriverFrame) {
-    KernelLock guard;
+    AudioLock guard;
     auto* client = audio_client(ctx.r3.u32);
     if (!client || !ctx.r4.u32) {
         ctx.r3.u64 = rex::kernel::X_E_INVALIDARG;
@@ -193,7 +202,7 @@ REX_EXTERN(__imp__XAudioSubmitRenderDriverFrame) {
 }
 
 REX_EXTERN(__imp__XAudioUnregisterRenderDriverClient) {
-    KernelLock guard;
+    AudioLock guard;
     if (auto* client = audio_client(ctx.r3.u32)) {
         client->closing = true;
         guard.notify();

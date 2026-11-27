@@ -60,13 +60,27 @@ rex::xam::X_INPUT_GAMEPAD encode_pad(const OrbisPadData& state) {
 }
 } // namespace
 
+extern "C" u32 otomedius_video_frame_count();
+
 REX_EXTERN(__imp__XamInputGetState) {
     KernelLock guard;
     OrbisPadData pad{};
     const u32 output = ctx.r5.u32;
     ctx.r3.u64 = read_pad(ctx.r3.u32, ctx.r4.u32, pad) ? 0 : rex::kernel::X_ERROR_DEVICE_NOT_CONNECTED;
     if (ctx.r3.u64) return;
-    const auto state = encode_pad(pad);
+    auto state = encode_pad(pad);
+    // Optional deterministic menu autopilot for unfocused benchmark runs (only active if /otosave/.autopad exists).
+    static int autopad_checked = 0;
+    if (!autopad_checked) {
+        FILE* f = std::fopen("/otosave/.autopad", "rb");
+        autopad_checked = f ? 1 : -1;
+        if (f) std::fclose(f);
+    }
+    if (autopad_checked > 0 && !state.buttons) {
+        const u32 f = otomedius_video_frame_count();
+        if (f >= 120 && f < 720 && (f % 30) < 4) state.buttons = 0x0010;      // Start
+        else if (f >= 740 && f < 2400 && (f % 30) < 4) state.buttons = 0x1000; // A
+    }
     if (!pad_connected || std::memcmp(&last_pad, &state, sizeof(state))) {
         ++pad_packet;
         if (!pad_connected || last_pad.buttons != state.buttons) {
