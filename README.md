@@ -131,10 +131,18 @@ låg utanför klippvolymen i det anropet. Pixelshaderutdata är därför ännu
 overifierade. Vid nästa anrop, med 651 index, körde renderaren vertexshader
 `50f856c61cce2fc8` och pixelshader `ea58fc1478f6e859`. Alla 217 trianglar
 passerade klippvolymens första test och shaderparet använde texturplats 0.
-Efter laddningsbilden visade shadPS4 Aobas HUD mot svart bakgrund
-(`build/otomedius-shad-stage-hud.png`). Mellan bild 1740 och 1800 gick
-det 133,4 sekunder, cirka 0,45 bilder/s. Flygning och skott återstår
-att verifiera. Vapenvalets 3D-scen körde i cirka 1–1,5 bilder/s.
+Den första versionen visade enbart Aobas HUD efter laddningsbilden. En GPU-spårning
+visade att huvudscenen redan hade kopierats från EDRAM till en 1280×720-textur.
+Det efterföljande helskärmspasset behandlade texturdeskriptorn som tom trots
+att den pekade på den kopierade bilden. Porten läser nu den ytan och texturen
+för det diffusa banmaterialet. I shadPS4 syns en animerad, delvis texturerad
+figur mot en grå bakgrund bakom HUD:en. Delar av modellen och miljön saknas.
+Helskärmspasset använder mittprovet. Kantutjämning och bloom återstår.
+
+Skärmdumpen ligger lokalt i `build/otomedius-shad-stage-small.png`. Mellan
+bild 1740 och 1800 gick det 126,2 sekunder (0,48 bilder/s). Det tidigare
+HUD-testet tog 133,4 sekunder för samma bildnummer. Flygning och skott
+återstår att verifiera. Vapenvalets tidigare 3D-test gav cirka 1–1,5 bilder/s.
 Skärmdumpar ligger i `build/otomedius-shad-main-menu.png`,
 `build/otomedius-shad-level-select.png` och `build/otomedius-shad-weapon-select.png`.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
