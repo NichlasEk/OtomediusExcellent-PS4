@@ -1,0 +1,166 @@
+#include <rex/xenos/register.h>
+#include <cmath>
+#include <cassert>
+#include <cstdio>
+using namespace rex::xenos;
+u32 xenos_registers[RegisterFile::kRegisterCount]{};
+u8 memory[200000]{};
+u8 *gpu_memory(u32 addr, u32 bytes) { return u64(addr) + bytes <= sizeof(memory) ? memory + addr : nullptr; }
+void stop(const char *s) {
+    puts(s);
+    abort();
+}
+void trace(const char *, ...) {}
+#include "orbis-texture-layout.inc"
+#include "orbis-edram.inc"
+#include "orbis-texture.inc"
+#include "orbis-solid-rect.inc"
+int main() {
+    auto set = [](Register name, u32 val) { xenos_registers[static_cast<u32>(name)] = val; };
+    set(Register::RB_COPY_CONTROL, 0x00100300);
+    set(Register::RB_COPY_DEST_INFO, 0x01000300);
+    set(Register::RB_COPY_DEST_PITCH, 0x00200060);
+    set(Register::RB_COPY_DEST_BASE, 0x4000);
+    set(Register::RB_SURFACE_INFO, 96);
+    set(Register::RB_DEPTH_INFO, 128);
+    set(Register::RB_COLOR_CLEAR, 0x12345678);
+    set(Register::RB_DEPTH_CLEAR, 0x98765432);
+    set(Register::PA_SC_WINDOW_SCISSOR_BR, 0x00200060);
+    set(Register::PA_SC_SCREEN_SCISSOR_BR, 0x20002000);
+    VertexFetch f{};
+    f.type = FetchConstantType::kVertex;
+    f.size = 6;
+    f.address = 16;
+    memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0), &f, sizeof(f));
+    float verts[]{7.5f, 7.5f, 87.5f, 7.5f, 87.5f, 23.5f};
+    memcpy(memory + 64, verts, sizeof(verts));
+    for (unsigned y = 8; y < 24; y++)
+        for (unsigned x = 8; x < 88; x++)
+            edram_sample(0, 2, x, y, false) = 0xaa110000 | x;
+    assert(resolve_color_surface());
+    for (unsigned y = 0; y < 32; y++)
+        for (unsigned x = 0; x < 96; x++) {
+            u32 value;
+            memcpy(&value, memory + 0x4000 + scanout_tile_offset(x, y, 96), 4);
+            bool inside = x >= 8 && x < 88 && y >= 8 && y < 24;
+            assert(value == (inside ? (0xaa000011 | (x << 16)) : 0));
+            assert(edram_sample(0, 2, x, y, false) == (inside ? 0x12345678u : 0));
+            assert(edram_sample(128, 2, x, y, true) == (inside ? 0x98765432u : 0));
+        }
+    puts("EDRAM copy, channel swap, clipping, color and depth clears passed");
+
+    set(Register::RB_BLENDCONTROL0, 0x10001);
+    set(Register::RB_COLOR_MASK, 15);
+    set(Register::RB_COLOR_INFO, 20);
+    VertexFetch color{};
+    color.type = FetchConstantType::kVertex;
+    color.size = 21;
+    color.address = 128;
+    memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0), &color, sizeof(color));
+    float tri[3][7] = {{6, 7, 0, 1, 0.5f, 0, 1}, {16, 7, 0, 1, 0.5f, 0, 1}, {6, 20, 0, 1, 0.5f, 0, 1}};
+    memcpy(memory + 512, tri, sizeof(tri));
+    assert(draw_solid_rect());
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 40; x++)
+            assert(edram_sample(20, 2, x, y, false) ==
+                   (x >= 6 && x < 16 && y >= 7 && y < 20 ? 0xff0080ffu : 0));
+    tri[1][3] = 0;
+    tri[2][4] = 1;
+    memcpy(memory + 512, tri, sizeof(tri));
+    assert(draw_solid_rect());
+    assert((edram_sample(20, 2, 11, 7, false) & 255) == 128);
+    assert(((edram_sample(20, 2, 6, 19, false) >> 8) & 255) > 230);
+    set(Register::RB_DEPTH_INFO, 128);
+    set(Register::RB_DEPTHCONTROL, 0x8777);
+    set(Register::RB_STENCILREFMASK, 0x00ff003c);
+    set(Register::RB_SURFACE_INFO, 0x20000 | 96);
+    set(Register::RB_MODECONTROL, 5);
+    tri[0][2] = tri[1][2] = tri[2][2] = 1;
+    memcpy(memory + 512, tri, sizeof(tri));
+    assert(draw_solid_rect());
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 2; i++)
+            assert(edram_sample(128, 3, 12 + i, 14 + j, true) == 0xffffff3c);
+    set(Register::RB_SURFACE_INFO, 96);
+    set(Register::RB_COPY_CONTROL, 4);
+    set(Register::RB_COPY_DEST_INFO, 0x4302);
+    f.size = 6;
+    memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0), &f, sizeof(f));
+    edram_sample(128, 2, 8, 9, true) = 0xabcdef12;
+    assert(resolve_color_surface());
+    u32 depth;
+    memcpy(&depth, memory + 0x4000 + scanout_tile_offset(8, 9, 96), 4);
+    assert(depth == 0x12efcdab);
+    puts("color interpolation, four-sample depth/stencil writes and tiled depth copy passed");
+
+    set(Register::RB_MODECONTROL, 4);
+    set(Register::RB_DEPTHCONTROL, 0);
+    TextureFetch texture{};
+    texture.type = FetchConstantType::kTexture;
+    texture.format = TextureFormat::k_8_8_8_8;
+    texture.base_address = 8;
+    texture.pitch = 1;
+    texture.size_2d.width = 1;
+    texture.size_2d.height = 1;
+    texture.swizzle = REXGPU_SWIZZLE_RGBA;
+    texture.clamp_x = texture.clamp_y = ClampMode::kClampToEdge;
+    texture.mag_filter = texture.min_filter = TextureFilter::kLinear;
+    memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0), &texture,
+           sizeof(texture));
+    u32 texels[2] = {0xff0000ff, 0xff00ff00};
+    memcpy(memory + 32768, texels, 8);
+    memcpy(memory + 32768 + 128, texels, 8);
+    TextureSampler sampler;
+    assert(sampler.bind(0));
+    Sample4 mix = sampler.sample(0.5f, 0.5f);
+    assert(mix[0] == 0.5f && mix[1] == 0.5f && mix[2] == 0 && mix[3] == 1);
+    color.size = 28;
+    memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_31_4), &color, sizeof(color));
+    float sprite[4][7] = {
+        {0, 0, 0, 1, 0, 0, 0}, {8, 0, 0, 1, 0, 1, 0}, {0, 8, 0, 1, 0, 0, 1}, {8, 8, 0, 1, 0, 1, 1}};
+    for (auto &v : sprite)
+        v[4] = std::bit_cast<float>(0xffffffffu);
+    memcpy(memory + 512, sprite, sizeof(sprite));
+    assert(draw_solid_rect(false, &sampler));
+    assert(edram_sample(20, 2, 0, 3, false) == 0xff0000ff && edram_sample(20, 2, 7, 3, false) == 0xff00ff00);
+    puts("bilinear sampling, vertex color and textured rectangle passed");
+
+    texture.format = TextureFormat::k_DXT1;
+    texture.tiled = 1;
+    texture.packed_mips = 1;
+    texture.size_2d.width = texture.size_2d.height = 7;
+    texture.mag_filter = texture.min_filter = TextureFilter::kPoint;
+    texture.endianness = Endian::k8in16;
+    auto bind_format = [&] {
+        memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0), &texture,
+               sizeof(texture));
+        TextureSampler result;
+        assert(result.bind(0));
+        return result;
+    };
+    auto bc = bind_format();
+    auto put = [&](unsigned n, u32 value) {
+        const unsigned addr = 32768 + scanout_tile_offset(4, 0, 32, bc.log_bytes) + n * 4;
+        value = GPUSwap(value, texture.endianness);
+        memcpy(memory + addr, &value, 4);
+    };
+    put(0, 0x001ff800);
+    put(1, 0xe4);
+    assert(bc.texel(0, 0)[0] == 1 && bc.texel(1, 0)[2] == 1);
+    assert(std::fabs(bc.texel(2, 0)[0] - 2.f / 3.f) < 0.00001f);
+    texture.format = TextureFormat::k_DXT4_5;
+    bc = bind_format();
+    put(0, 0x0007ff00);
+    put(1, 0);
+    put(2, 0x001ff800);
+    put(3, 0);
+    assert(bc.texel(0, 0)[3] == 1 && bc.texel(1, 0)[3] == 0);
+    texture.format = TextureFormat::k_DXT2_3;
+    bc = bind_format();
+    put(0, 0x0f);
+    put(1, 0);
+    put(2, 0x001ff800);
+    put(3, 0);
+    assert(bc.texel(0, 0)[3] == 1 && bc.texel(1, 0)[3] == 0);
+    puts("packed tiled BC1, BC2 and BC3 sampling passed");
+}

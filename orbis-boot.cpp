@@ -608,6 +608,31 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     reached("MmAllocatePhysicalMemoryEx", ctx);
 }
 
+REX_EXTERN(__imp__MmQueryStatistics) {
+    KernelLock guard;
+    const u32 size = read_word(checked(ctx.r3.u32,4));
+    if (size < 104) { ctx.r3.u64 = rex::kernel::X_STATUS_BUFFER_TOO_SMALL; return; }
+    constexpr u32 xenon_page = 4096, total = 0x20000, kernel = 0x2000;
+    u32 physical = 0, heap = 0, pool = 0, reserved = 0;
+    for (unsigned i=0; i<physical_count; ++i)
+        if (physical_state[i] == active_physical || physical_state[i] == retiring_physical)
+            physical += physical_regions[i].size / xenon_page;
+    for (const auto& state : heap_pages)
+        if (state == committed_page) heap += heap_granularity / xenon_page;
+    for (const auto& owner : pool_owner) if (owner) pool += page / xenon_page;
+    for (unsigned i=0; i<heap_count; ++i) reserved += heap_regions[i].size;
+    const u32 stacks = (stack_high-stack_low + worker_count*worker_stack_size)/xenon_page;
+    const u32 image = (REX_IMAGE_SIZE+xenon_page-1)/xenon_page;
+    const u32 used = physical+heap+pool+stacks+image;
+    const u32 values[26]{size,total,kernel, total-kernel-std::min(total-kernel,used),
+                         heap_limit,reserved,physical,pool,stacks,image,heap,0,0,0,
+                         0,0,0,0,0,0,0,0,0,0,0,total-1};
+    u8* out = checked(ctx.r3.u32,sizeof(values));
+    for (unsigned i=0; i<std::size(values); ++i) write_word(out+i*4,values[i]);
+    ctx.r3.u64 = 0;
+    reached("MmQueryStatistics", ctx);
+}
+
 REX_EXTERN(__imp__MmQueryAddressProtect) {
     using namespace rex::kernel;
     const u32 address = ctx.r3.u32;
@@ -2038,6 +2063,7 @@ void* run_vblank(void*) {
 
 #include "orbis-video.inc"
 #include "orbis-edram.inc"
+#include "orbis-texture.inc"
 #include "orbis-solid-rect.inc"
 
 void write_xenos_register(u32 reg, u32 value) {
@@ -2306,6 +2332,33 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         }
                         // A weighted sum of zero samples contributes zero to the additive blend.
                         if (all_null) break;
+                    }
+                    bool sprite_quad = draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
+                                       draw.source_select == SourceSelect::kAutoIndex;
+                    if (draw.prim_type == PrimitiveType::kTriangleList && draw.num_indices == 6 &&
+                        draw.source_select == SourceSelect::kDMA && draw.index_size == IndexFormat::kInt32 && payload == index+2) {
+                        reg::VGT_DMA_SIZE dma{};
+                        dma.value = stream.word(index+2);
+                        const u8* indices = gpu_memory(stream.word(index+1) & ~3u,24);
+                        unsigned masks[2]{};
+                        if (indices && dma.num_words >= 6) {
+                            for (unsigned i=0;i<6;++i) {
+                                u32 raw;
+                                std::memcpy(&raw,indices+i*4,4);
+                                const u32 v=GPUSwap(raw,dma.swap_mode);
+                                if (v>=4) break;
+                                masks[i/3] |= 1u << v;
+                            }
+                            const unsigned shared = masks[0]&masks[1];
+                            sprite_quad = std::popcount(masks[0])==3 && std::popcount(masks[1])==3 &&
+                                          (shared==6 || shared==9);
+                        }
+                    }
+                    if (mode == 4 && sprite_quad && xenos_shaders[1].hash == 0x53b38b50a59b6c3cull &&
+                        (xenos_shaders[0].hash == 0xfd61825076b3f98aull || xenos_shaders[0].hash == 0x2ea75db71d86aca8ull) &&
+                        xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
+                        TextureSampler sampler;
+                        if (sampler.bind(0) && draw_solid_rect(false, &sampler)) break;
                     }
                     trace("OTOMEDIUS TEX bool=%08x fetch=%08x,%08x,%08x,%08x,%08x,%08x first=%u",
                         xenos_registers[static_cast<u32>(Register::SHADER_CONSTANT_BOOL_128_159)],tf.dword_0,tf.dword_1,tf.dword_2,tf.dword_3,tf.dword_4,tf.dword_5,

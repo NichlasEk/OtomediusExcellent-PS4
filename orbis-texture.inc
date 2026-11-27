@@ -1,0 +1,127 @@
+// Return normalized channels in the order requested by a Xenos texture fetch.
+using Sample4 = float __attribute__((ext_vector_type(4)));
+struct TextureSampler {
+    rex::xenos::TextureFetch fetch{};
+    const u8 *bytes = nullptr;
+    unsigned width = 0, height = 0, pitch = 0, log_bytes = 2, block_size = 1, origin_x = 0, origin_y = 0;
+
+    bool bind(unsigned slot) {
+        using namespace rex::xenos;
+        std::memcpy(&fetch,
+                    xenos_registers + static_cast<unsigned>(Register::SHADER_CONSTANT_FETCH_00_0) + slot * 6,
+                    sizeof(fetch));
+        if (fetch.type == FetchConstantType::kInvalidTexture)
+            return true;
+        if (fetch.type != FetchConstantType::kTexture ||
+            (fetch.format != TextureFormat::k_8_8_8_8 && fetch.format != TextureFormat::k_DXT1 &&
+             fetch.format != TextureFormat::k_DXT2_3 && fetch.format != TextureFormat::k_DXT4_5) ||
+            fetch.stacked || fetch.exp_adjust || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
+            fetch.sign_y != TextureSign::kUnsigned || fetch.sign_z != TextureSign::kUnsigned ||
+            fetch.sign_w != TextureSign::kUnsigned || fetch.mag_filter != fetch.min_filter ||
+            unsigned(fetch.mag_filter) > 1 || fetch.clamp_x != ClampMode::kClampToEdge ||
+            fetch.clamp_y != ClampMode::kClampToEdge)
+            return false;
+        width = fetch.size_2d.width + 1;
+        height = fetch.size_2d.height + 1;
+        pitch = fetch.pitch << 5;
+        if (pitch < width)
+            return false;
+        if (fetch.format != TextureFormat::k_8_8_8_8) {
+            block_size = 4;
+            log_bytes = fetch.format == TextureFormat::k_DXT1 ? 3 : 4;
+        }
+        if (fetch.packed_mips && std::min(width, height) <= 16) {
+            if (std::bit_width(width - 1) > std::bit_width(height - 1))
+                origin_y = 16 / block_size;
+            else
+                origin_x = 16 / block_size;
+        }
+        pitch /= block_size;
+        if (fetch.tiled)
+            pitch = (pitch + 31) & ~31u;
+        unsigned rows = origin_y + (height + block_size - 1) / block_size;
+        if (fetch.tiled)
+            rows = (rows + 31) & ~31u;
+        bytes = gpu_memory(fetch.base_address << 12, (pitch * rows) << log_bytes);
+        return bytes != nullptr;
+    }
+
+    Sample4 texel(int x, int y) const {
+        unsigned col = std::clamp(x, 0, int(width) - 1);
+        unsigned row = std::clamp(y, 0, int(height) - 1);
+        const unsigned bx = origin_x + col / block_size, by = origin_y + row / block_size;
+        const unsigned offset =
+            fetch.tiled ? scanout_tile_offset(bx, by, pitch, log_bytes) : ((by * pitch + bx) << log_bytes);
+        auto load = [&](unsigned n) {
+            u32 raw;
+            std::memcpy(&raw, bytes + offset + n * 4, 4);
+            return rex::xenos::GPUSwap(raw, fetch.endianness);
+        };
+        u32 word = load(0);
+        if (block_size == 4) {
+            using namespace rex::xenos;
+            const unsigned index = 4 * (row & 3) + (col & 3);
+            const bool dxt1 = fetch.format == TextureFormat::k_DXT1;
+            const u32 endpoints = dxt1 ? word : load(2);
+            const unsigned a = endpoints & 65535, b = endpoints >> 16;
+            unsigned select = (load(dxt1 ? 1 : 3) >> (2 * index)) & 3;
+            unsigned alpha = 255;
+            if (dxt1 && a <= b && select == 3)
+                alpha = 0;
+            if (fetch.format == TextureFormat::k_DXT2_3)
+                alpha = ((load(index / 8) >> (4 * (index % 8))) & 15) * 17;
+            if (fetch.format == TextureFormat::k_DXT4_5) {
+                const unsigned a0 = word & 255, a1 = (word >> 8) & 255;
+                const u64 selectors = (u64(load(1)) << 16) | (word >> 16);
+                const unsigned s = (selectors >> (index * 3)) & 7;
+                if (s < 2)
+                    alpha = s ? a1 : a0;
+                else if (a0 > a1)
+                    alpha = ((8 - s) * a0 + (s - 1) * a1) / 7;
+                else if (s < 6)
+                    alpha = ((6 - s) * a0 + (s - 1) * a1) / 5;
+                else
+                    alpha = s == 7 ? 255 : 0;
+            }
+            word = alpha << 24;
+            for (unsigned c = 0; c < 3; ++c) {
+                const unsigned shift = c == 0 ? 11 : c == 1 ? 5 : 0;
+                const unsigned bits = c == 1 ? 6 : 5;
+                auto expand = [&](unsigned v) {
+                    v = (v >> shift) & ((1u << bits) - 1);
+                    return (v << (8 - bits)) | (v >> (2 * bits - 8));
+                };
+                const unsigned v0 = expand(a), v1 = expand(b);
+                unsigned v = select == 0 ? v0 : v1;
+                if (select >= 2) {
+                    if (dxt1 && a <= b)
+                        v = select == 2 ? (v0 + v1) / 2 : 0;
+                    else
+                        v = select == 2 ? (2 * v0 + v1) / 3 : (v0 + 2 * v1) / 3;
+                }
+                word |= v << (8 * c);
+            }
+        }
+        Sample4 output{};
+        for (unsigned c = 0; c < 4; ++c) {
+            const unsigned swizzle = (fetch.swizzle >> (3 * c)) & 7;
+            output[c] =
+                swizzle < 4 ? float((word >> (swizzle * 8)) & 255) * (1.f / 255.f) : float(swizzle == 5);
+        }
+        return output;
+    }
+
+    Sample4 sample(float u, float v) const {
+        if (!bytes)
+            return {};
+        const float s = std::clamp(u, 0.f, 1.f) * width;
+        const float t = std::clamp(v, 0.f, 1.f) * height;
+        if (fetch.mag_filter == rex::xenos::TextureFilter::kPoint)
+            return texel(int(s), int(t));
+        const int col = int(std::floor(s - 0.5f)), row = int(std::floor(t - 0.5f));
+        const float x = s - 0.5f - col, y = t - 0.5f - row;
+        const auto a = texel(col, row), b = texel(col + 1, row), c = texel(col, row + 1),
+                   d = texel(col + 1, row + 1);
+        return (a + (b - a) * x) * (1.f - y) + (c + (d - c) * x) * y;
+    }
+};
