@@ -7,7 +7,7 @@ fi
 host=$(realpath -e -- "$1")
 obj=$(realpath -e -- "$2")
 root=$(realpath -e -- "${3:-/run/media/nichlas/Titan/XBOX360/Otomedius/Otumedius/Otomedius}")
-cd "$(dirname "$0")/.."
+cd "$(dirname "$(realpath "$0")")/../../.."
 workspace=$PWD
 capture="$workspace/titles/otomedius-excellent/capture-boot.gdb"
 expected=8c219e3f5ce77a0efdee8c51f53f40fc33946f48367628ccd77e3c28e7dc3fda

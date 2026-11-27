@@ -1,5 +1,7 @@
 # Otomedius Excellent
 
+Porten byggs i [XenonReComp](https://github.com/NichlasEk/XenonReComp). Klona huvudrepot med `--recurse-submodules` och kör kommandona nedan från dess rot.
+
 Första titelprofilen använder USA-rippen på Titan.
 
 | Fält | Värde |

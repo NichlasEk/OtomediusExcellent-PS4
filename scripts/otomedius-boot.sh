@@ -6,7 +6,7 @@ if (( $# != 2 )); then
 fi
 obj=$(realpath -e -- "$1")
 input=$(realpath -e -- "$2")
-cd "$(dirname "$0")/.."
+cd "$(dirname "$(realpath "$0")")/../../.."
 sdk=${OO_PS4_TOOLCHAIN:-/opt/openorbis/OpenOrbis/PS4Toolchain}
 export OO_PS4_TOOLCHAIN="$sdk"
 out=$(mktemp -d "$(dirname "$obj")/boot.XXXXXXXX")

@@ -1,0 +1,27 @@
+# Local dependencies, generated recompilation output and private title data.
+/.deps/
+/build/
+/private/
+
+# Retail disc images, executables and title updates copied outside private/.
+*.[iI][sS][oO]
+*.[xX][iI][sS][oO]
+*.[xX][eE][xX]
+*.[xX][eE][xX][pP]
+
+# Build products may contain retail code or a snapshot of the XEX.
+*.[pP][kK][gG]
+[eE][bB][oO][oO][tT].[bB][iI][nN]
+*.[eE][lL][fF]
+*.[oO][eE][lL][fF]
+*.[sS][eE][lL][fF]
+*.[pP][rR][xX]
+*.[sS][pP][rR][xX]
+*.o
+*.obj
+
+# Local runtime diagnostics and caches.
+*.log
+core
+core.[0-9]*
+__pycache__/

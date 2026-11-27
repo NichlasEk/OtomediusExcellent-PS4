@@ -5,7 +5,7 @@ if (( $# != 1 )); then
     exit 2
 fi
 run=$(realpath -e -- "$1")
-cd "$(dirname "$0")/.."
+cd "$(dirname "$(realpath "$0")")/../../.."
 g="$run/generated"
 compilation="$g/otomedius_excellent_register.cpp"
 [[ -r "$compilation" && -r "$g/otomedius_excellent_init.cpp" ]] ||

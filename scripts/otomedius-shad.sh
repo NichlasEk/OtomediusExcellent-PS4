@@ -9,7 +9,7 @@ shad=${SHADPS4:-/home/nichlas/shadPS4/build-validation/shadps4}
 game_root=${OTOMEDIUS_GAME_ROOT:-/run/media/nichlas/Titan/XBOX360/Otomedius/Otumedius/Otomedius}
 game_root=$(realpath -e -- "$game_root")
 [[ -f "$game_root/default.xex" ]] || { echo "Missing default.xex in game root" >&2; exit 1; }
-save_root=${OTOMEDIUS_SAVE_ROOT:-"$(dirname "$(realpath "$0")")/../private/otomedius-excellent/shad-saves"}
+save_root=${OTOMEDIUS_SAVE_ROOT:-"$(dirname "$(realpath "$0")")/../../../private/otomedius-excellent/shad-saves"}
 save_root=$(realpath -m -- "$save_root")
 if [[ "$save_root/" == "$game_root/"* || "$game_root/" == "$save_root/"* ]]; then
     echo "Choose a save directory separate from the game source" >&2

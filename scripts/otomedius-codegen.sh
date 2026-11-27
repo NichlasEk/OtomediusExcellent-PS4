@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$(realpath "$0")")/../../.."
 
 backend=${1:-rex}
 xex=${2:-'/run/media/nichlas/Titan/XBOX360/Otomedius/Otumedius/Otomedius/default.xex'}
