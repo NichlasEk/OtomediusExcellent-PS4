@@ -12,6 +12,7 @@
 #include <rex/xenos/packet.h>
 #include <rex/xenos/register.h>
 #include <rex/xenos/ucode.h>
+#include "gpu/xenos/pipeline/shader/interpreter.h"
 #include <rex/math.h>
 #include "ntstatus.inc"
 #include <orbis/AudioOut.h>
@@ -182,7 +183,8 @@ struct XenosShader {
     u8 code[0xffff * 4];
 };
 XenosShader xenos_shaders[2];
-u32 xenos_registers[rex::xenos::RegisterFile::kRegisterCount];
+rex::xenos::RegisterFile register_file;
+auto& xenos_registers = register_file.values;
 u32 graphics_interrupt;
 u32 graphics_interrupt_data;
 u32 title_terminate_registrations[8];
@@ -2316,6 +2318,7 @@ void* run_vblank(void*) {
 #include "orbis-edram.inc"
 #include "orbis-texture.inc"
 #include "orbis-solid-rect.inc"
+#include "orbis-mesh.inc"
 
 void write_xenos_register(u32 reg, u32 value) {
     using rex::xenos::Register;
@@ -2609,6 +2612,12 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                             }
                         }
                     }
+                    if (sprite_list && mode == 4 && xenos_shaders[0].hash == 0x9ad1b357a2eba08full &&
+                        xenos_shaders[1].hash == 0xfae4b99e277848deull) {
+                        reg::VGT_DMA_SIZE dma{};
+                        dma.value = stream.word(index+2);
+                        if (draw_mesh(stream.word(index+1),draw.num_indices,draw.index_size,dma)) break;
+                    }
                     if (sprite_list) {
                         TextureSampler check;
                         const bool bound = check.bind(0);
@@ -2652,6 +2661,21 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 if (payload != 1) stop("invalid Xenos event");
                 write_xenos_register(static_cast<u32>(Register::VGT_EVENT_INITIATOR), stream.word(1) & 63);
                 break;
+            case PM4_EVENT_WRITE_EXT: {
+                if (payload != 2) stop("invalid Xenos screen extent event");
+                const u32 address = stream.word(2);
+                auto* target = gpu_memory(address & 0x1ffffffc, 12);
+                if (!target) stop("unmapped Xenos screen extent event");
+                // The SDK returns conservative XY extents in eight-pixel units.
+                constexpr u32 extent = kTexture2DCubeMaxWidthHeight >> 3;
+                const u32 bounds[]{extent << 16, extent << 16, 1u << 16};
+                for (unsigned i = 0; i < 3; ++i) {
+                    const u32 word = GPUSwap(bounds[i], static_cast<Endian>(address & 3));
+                    std::memcpy(target + 4*i, &word, sizeof(word));
+                }
+                write_xenos_register(static_cast<u32>(Register::VGT_EVENT_INITIATOR),stream.word(1) & 63);
+                break;
+            }
             case PM4_EVENT_WRITE_SHD: {
                 if (payload != 3) stop("invalid Xenos shader event");
                 const u32 initiator = stream.word(1);

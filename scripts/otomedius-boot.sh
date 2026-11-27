@@ -39,12 +39,18 @@ awk '
 sed -n '/^namespace rex::kernel::xboxkrnl {$/,$p' .deps/rexglue-sdk/src/base/status.cpp > "$out/ntstatus.inc"
 grep -q '^u32 RtlNtStatusToDosError(' "$out/ntstatus.inc"
 g="$(dirname "$obj")/generated"
-scripts/rex-orbis-build.sh --objects "$out" "$source" \
+rex_src=.deps/rexglue-sdk/src
+shader_dir="$out/gpu/xenos/pipeline/shader"
+mkdir -p "$shader_dir"
+cp "$rex_src"/gpu/xenos/pipeline/shader/interpreter.{cpp,h} "$shader_dir/"
+patch --quiet -d "$shader_dir" -p0 < titles/otomedius-excellent/shader-memory.patch
+scripts/rex-orbis-build.sh --objects "$out" "$source" "$shader_dir/interpreter.cpp" "$rex_src/xenos/ucode.cpp" "$rex_src/xenos/format.cpp" \
+    -DNDEBUG -I"$out" -I"$rex_src" \
     -I"$g" -I"$out"
 sed -e 's/\*(\.data)/\*(.data .data.*)/' \
     -e 's/\*(\.text \.text\.\*)/*(.text .text.* rexguest)/' "$sdk/link.x" > "$out/link.x"
 ld.lld -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
-    -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
+    -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$out/interpreter.cpp.o" "$out/ucode.cpp.o" "$out/format.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
     -lc -lkernel -lc++ -lc++abi -lm -lSceAudioOut -lSceVideoOut -lScePad -lSceUserService -o "$out/app.elf"
 "$sdk/bin/linux/create-fself" -in="$out/app.elf" -out="$out/app.oelf" \
     --eboot "$out/app/eboot.bin" --paid 0x3800000000000011

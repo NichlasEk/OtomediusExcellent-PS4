@@ -1,0 +1,24 @@
+--- interpreter.h
++++ interpreter.h
+@@ -32 +32 @@
+-  ShaderInterpreter(const xenos::RegisterFile& register_file, IPhysicalMemory& memory)
++  ShaderInterpreter(const xenos::RegisterFile& register_file, const u8* (*memory)(u32,u32))
+@@ -128 +128 @@
+-  IPhysicalMemory& physical_memory_;
++  const u8* (*physical_memory_)(u32,u32);
+--- interpreter.cpp
++++ interpreter.cpp
+@@ -939,4 +938,0 @@
+-    const u32* memory_dwords = GetPhysicalToEndForRead<u32>(physical_memory_, 0);
+-    if (!memory_dwords) {
+-      return;
+-    }
+@@ -954 +950,4 @@
+-        dword_value = xenos::GPUSwap(memory_dwords[dword_address_dwords], fetch_constant.endian);
++        if (const auto* data = physical_memory_(dword_address_dwords * 4, sizeof(dword_value))) {
++          std::memcpy(&dword_value, data, sizeof(dword_value));
++          dword_value = xenos::GPUSwap(dword_value, fetch_constant.endian);
++        }
+@@ -960 +959 @@
+-    u32 packed_widths[4], packed_offsets[4];
++    u32 packed_widths[4], packed_offsets[4]{};
