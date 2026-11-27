@@ -2684,6 +2684,15 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         guard.acquire();
                         if (drawn) break;
                     }
+#ifdef OTOMEDIUS_GNM
+                    if (mode == 4 && draw.prim_type == PrimitiveType::kQuadList &&
+                        draw.source_select == SourceSelect::kAutoIndex && (draw.num_indices & 3u) == 0) {
+                        guard.release();
+                        const bool drawn = gnm_scene::draw_quad_list_gpu(draw.num_indices);
+                        guard.acquire();
+                        if (drawn) break;
+                    }
+#endif
                     if (sprite_list) {
                         TextureSampler check;
                         const bool bound = check.bind(0);

@@ -633,9 +633,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     } else if (stage_env) {
         prog = prog_env;
         glUseProgram(prog);
-        bind_xenos_texture(0, 0, false);
-        bind_xenos_texture(1, 1, false);
-        bind_xenos_texture(2, 2, false);
+        bind_xenos_texture(0, 0, true);
+        bind_xenos_texture(1, 1, true);
+        bind_xenos_texture(2, 2, true);
         bind_xenos_texture(5, 3, false);
         float c0[4], c1[4], c2[4], c3[4], c4[4], c5[4], c6[4], c254[4], c255[4];
         load_ps_const(0, c0); load_ps_const(1, c1); load_ps_const(2, c2);
@@ -688,15 +688,32 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(scanout.program);
-    glBindBuffer(GL_ARRAY_BUFFER, scanout.vbo);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    glEnableVertexAttribArray(0);
-    for (unsigned a = 1; a < 14; ++a) glDisableVertexAttribArray(a);
+    glUseProgram(prog_sprite);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, scene_color_tex);
+    const float alpha_params[4]{0.f, 0.f, 1.f, 0.f};
+    glUniform4fv(glGetUniformLocation(prog_sprite, "u_alpha"), 1, alpha_params);
+    // FBO texture v=1 is top (NDC +y), v=0 is bottom (NDC -y).
+    const float vbuf[4 * 8]{
+           0.f,   0.f, 1.f, 1.f, 1.f, 1.f, 0.f, 1.f,
+        1280.f,   0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f,
+           0.f, 720.f, 1.f, 1.f, 1.f, 1.f, 0.f, 0.f,
+        1280.f, 720.f, 1.f, 1.f, 1.f, 1.f, 1.f, 0.f,
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vbuf), vbuf);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(8));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(24));
+    for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     presenting_on_gpu = true;
+    static unsigned scene_presents = 0;
+    if (++scene_presents <= 3)
+        trace("OTOMEDIUS GNM SCENE PRESENT #%u tex_addr=%08x", scene_presents, tex_addr);
     return true;
 }
 
@@ -1001,6 +1018,94 @@ static bool draw_movie_gpu() {
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(8));
     for (unsigned a = 2; a < 14; ++a) glDisableVertexAttribArray(a);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    return true;
+}
+
+static bool draw_quad_list_gpu(u32 count) {
+    using namespace rex::xenos;
+    if (!count || (count & 3u) || count > 16384u) return false;
+    const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
+    if (win_off.window_y_offset < 0) return true;
+
+    static u32 program[65536];
+    for (u32 w = 0; w < xenos_shaders[0].words; ++w)
+        program[w] = read_word(xenos_shaders[0].code + 4 * w);
+    rex::gpu::ShaderInterpreter vs(register_file,
+                                   [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
+    vs.SetShader(ShaderType::kVertex, program);
+    vs.SetTextureRead(read_mesh_texture);
+
+    const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+    static float quad_vbuf[16384 * 12]; // pos(4) + v0(4) + v1(4)
+    static u16 quad_ibuf[24576];
+    unsigned out_idx = 0;
+
+    for (u32 i = 0; i < count; ++i) {
+        MeshVertex v{};
+        vs.SetExportSink(&v);
+        std::fill_n(vs.GetTempRegisters(), kMaxShaderTempRegisters * 4, 0.f);
+        vs.GetTempRegisters()[0] = float((i + indx_offset) & 0xffffffu);
+        vs.Execute();
+        for (float c : v.position) if (!std::isfinite(c)) return false;
+        float* dst = quad_vbuf + i * 12;
+        std::memcpy(dst, v.position, 16);
+        std::memcpy(dst + 4, v.varyings[0], 16);
+        // If VS didn't export a color in v1, default to white.
+        const float v1_sum = std::fabs(v.varyings[1][0]) + std::fabs(v.varyings[1][1]) +
+                             std::fabs(v.varyings[1][2]) + std::fabs(v.varyings[1][3]);
+        if (v1_sum > 0.0001f) {
+            std::memcpy(dst + 8, v.varyings[1], 16);
+        } else {
+            dst[8] = dst[9] = dst[10] = dst[11] = 1.f;
+        }
+    }
+    for (u32 q = 0; q < count; q += 4) {
+        quad_ibuf[out_idx++] = u16(q + 0);
+        quad_ibuf[out_idx++] = u16(q + 1);
+        quad_ibuf[out_idx++] = u16(q + 2);
+        quad_ibuf[out_idx++] = u16(q + 0);
+        quad_ibuf[out_idx++] = u16(q + 2);
+        quad_ibuf[out_idx++] = u16(q + 3);
+    }
+
+    begin_scene_if_needed();
+    apply_mesh_state();
+    glDisable(GL_CULL_FACE);
+
+    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+    const float atest = cc.alpha_test_enable ? 1.f : 0.f;
+    const float afunc = float(unsigned(cc.alpha_func));
+
+    glUseProgram(prog_diffuse);
+    bind_xenos_texture(0, 0, true);
+    float c0[4];
+    load_ps_const(0, c0);
+    const float c0_sum = std::fabs(c0[0]) + std::fabs(c0[1]) + std::fabs(c0[2]) + std::fabs(c0[3]);
+    if (c0_sum < 0.0001f) { c0[0] = c0[1] = c0[2] = c0[3] = 1.f; }
+    glUniform4fv(glGetUniformLocation(prog_diffuse, "u_tint"), 1, c0);
+    const float params[4]{1.f, atest, aref, afunc};
+    glUniform4fv(glGetUniformLocation(prog_diffuse, "u_params"), 1, params);
+
+    glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(count * 12 * sizeof(float)), quad_vbuf);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(out_idx * sizeof(u16)), quad_ibuf);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 48, reinterpret_cast<const void*>(0));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 48, reinterpret_cast<const void*>(16));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 48, reinterpret_cast<const void*>(32));
+    for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
+    glDrawElements(GL_TRIANGLES, GLsizei(out_idx), GL_UNSIGNED_SHORT, nullptr);
+
+    static unsigned quad_draws = 0;
+    if (++quad_draws <= 3)
+        trace("OTOMEDIUS GNM QUAD DRAW #%u count=%u vs=%016llx ps=%016llx",
+              quad_draws, count,
+              static_cast<unsigned long long>(xenos_shaders[0].hash),
+              static_cast<unsigned long long>(xenos_shaders[1].hash));
     return true;
 }
 
