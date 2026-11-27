@@ -101,7 +101,7 @@ struct PhysicalRegion {
     u32 protection;
     off_t backing;
 };
-enum PhysicalState : u8 { active_physical, reusable_physical, reused_physical };
+enum PhysicalState : u8 { active_physical, retiring_physical, reusable_physical, reused_physical };
 PhysicalRegion physical_regions[1024];
 std::atomic<PhysicalState> physical_state[1024];
 std::atomic<unsigned> physical_count;
@@ -258,7 +258,8 @@ bool in_heap(u32 address, u32 size) {
 const PhysicalRegion* physical_region(u32 address, u32 size, bool gpu = false) {
     for (unsigned i = 0, count = physical_count.load(); i < count; ++i) {
         const auto& region = physical_regions[i];
-        if (physical_state[i].load() == active_physical &&
+        const auto state = physical_state[i].load();
+        if ((state == active_physical || (gpu && state == retiring_physical)) &&
             contains(address, size, gpu ? region.gpu : region.cpu, region.size))
             return &region;
     }
@@ -605,20 +606,36 @@ REX_EXTERN(__imp__VdPersistDisplay) {
     reached("VdPersistDisplay", ctx);
 }
 
+namespace {
+void release_physical_region(const PhysicalRegion& region) {
+    if (sceKernelReleaseDirectMemory(region.backing, region.size))
+        stop("Orbis direct release failed");
+    physical_state[&region - physical_regions] = reusable_physical;
+}
+
+void finish_xenos_submission() {
+    xenos_executing = false;
+    if (xenos_linked_read != xenos_linked_write) return;
+    for (unsigned i = 0; i < physical_count; ++i)
+        if (physical_state[i] == retiring_physical) release_physical_region(physical_regions[i]);
+}
+} // namespace
+
 REX_EXTERN(__imp__MmFreePhysicalMemory) {
     KernelLock guard;
     const u32 address = ctx.r4.u32;
     const auto* region = physical_region(address, 1);
     const bool display = ctx.r3.u32 == 1 && address == display_record;
-    if ((ctx.r3.u32 && !display) || !region || region->cpu != address || xenos_executing)
+    if ((ctx.r3.u32 && !display) || !region || region->cpu != address)
         unbound("unsupported Xenos physical release", ctx);
     for (const u8* pinned : {xenos_ring.data, xenos_ring.writeback}) {
         if (pinned && contains(static_cast<u32>(pinned - guest_base), 1, address, region->size))
             unbound("attempt to release active Xenos ring storage", ctx);
     }
-    if (sceKernelReleaseDirectMemory(region->backing, region->size))
-        unbound("Orbis direct release failed", ctx);
-    physical_state[region - physical_regions] = reusable_physical;
+    if (xenos_executing || xenos_linked_read != xenos_linked_write)
+        physical_state[region - physical_regions] = retiring_physical;
+    else
+        release_physical_region(*region);
     if (display) display_record = 0;
     reached("MmFreePhysicalMemory", ctx);
 }
@@ -2007,40 +2024,52 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 const u32 address = stream.word(2);
                 const u32 reference = stream.word(3);
                 const u32 mask = stream.word(4);
-                u32 value;
-                if (info & 0x10) {
-                    const u8* target = gpu_memory(address & 0x1ffffffc, 4);
-                    if (!target) stop("unmapped Xenos memory wait");
-                    const u32 stored = reinterpret_cast<const be_u32*>(target)->Load(std::memory_order_acquire);
-                    value = GPUSwap(__builtin_bswap32(stored), static_cast<Endian>(address & 3));
-                } else {
-                    if (address >= RegisterFile::kRegisterCount) stop("unsupported Xenos register wait");
-                    // This processor executes work synchronously against the mapped backing.
-                    if (!conditional && address == coher_status && (xenos_registers[address] & 0x80000000)) {
-                        std::atomic_thread_fence(std::memory_order_seq_cst);
-                        xenos_registers[address] = 0;
-                    }
-                    value = xenos_registers[address];
-                }
-                value &= mask;
-                const bool matched[] = {false, value < reference, value <= reference,
-                    value == reference, value != reference, value >= reference, value > reference, true};
-                if (conditional) {
-                    if (!matched[info & 7]) break;
-                    const u32 dst = stream.word(5);
-                    const u32 data = stream.word(6);
-                    if (info & 0x100) {
-                        u8* target = gpu_memory(dst & 0x1ffffffc, 4);
-                        if (!target) stop("unmapped Xenos conditional write");
-                        const u32 value = GPUSwap(data, static_cast<Endian>(dst & 3));
-                        reinterpret_cast<be_u32*>(target)->Store(__builtin_bswap32(value), std::memory_order_release);
+                const u64 deadline = sceKernelGetProcessTime() + 2'000'000;
+                for (;;) {
+                    u32 value;
+                    if (info & 0x10) {
+                        const u8* target = gpu_memory(address & 0x1ffffffc, 4);
+                        if (!target) stop("unmapped Xenos memory wait");
+                        const u32 stored = reinterpret_cast<const be_u32*>(target)->Load(std::memory_order_acquire);
+                        value = GPUSwap(__builtin_bswap32(stored), static_cast<Endian>(address & 3));
                     } else {
-                        write_xenos_register(dst, data);
+                        if (address >= RegisterFile::kRegisterCount) stop("unsupported Xenos register wait");
+                        // This processor executes work synchronously against the mapped backing.
+                        if (!conditional && address == coher_status && (xenos_registers[address] & 0x80000000)) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            xenos_registers[address] = 0;
+                        }
+                        value = xenos_registers[address];
                     }
-                } else if (!matched[info & 7]) {
-                    trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
-                                info, address, value, reference, mask);
-                    stop("unsatisfied Xenos wait condition");
+                    value &= mask;
+                    const bool matched[] = {false, value < reference, value <= reference,
+                        value == reference, value != reference, value >= reference, value > reference, true};
+                    if (conditional) {
+                        if (!matched[info & 7]) break;
+                        const u32 dst = stream.word(5);
+                        const u32 data = stream.word(6);
+                        if (info & 0x100) {
+                            u8* target = gpu_memory(dst & 0x1ffffffc, 4);
+                            if (!target) stop("unmapped Xenos conditional write");
+                            const u32 value = GPUSwap(data, static_cast<Endian>(dst & 3));
+                            reinterpret_cast<be_u32*>(target)->Store(__builtin_bswap32(value), std::memory_order_release);
+                        } else {
+                            write_xenos_register(dst, data);
+                        }
+                    } else if (!matched[info & 7]) {
+                        if (xenos_display_enabled && xenos_linked_read && sceKernelGetProcessTime() < deadline) {
+                            guard.release();
+                            sceKernelUsleep(16667);
+                            guard.acquire();
+                            ++xenos_vblanks;
+                            dispatch_xenos_interrupt(1u << 2, 0, guard);
+                            continue;
+                        }
+                        trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
+                                    info, address, value, reference, mask);
+                        stop("unsatisfied Xenos wait condition");
+                    }
+                    break;
                 }
                 break;
             }
@@ -2082,7 +2111,7 @@ void execute_linked_xenos_lists(KernelLock& guard) {
         }
         execute_xenos_stream({data, 0, UINT32_MAX, list.words}, 0, budget, guard);
     }
-    xenos_executing = false;
+    finish_xenos_submission();
 }
 } // namespace
 
@@ -2149,7 +2178,7 @@ void MMIOStore32(u32 address, u32 value) {
     if (xenos_ring.writeback) {
         reinterpret_cast<be_u32*>(xenos_ring.writeback)->Store(value, std::memory_order_release);
     }
-    xenos_executing = false;
+    finish_xenos_submission();
     if (++xenos_ring.submissions <= 8) {
         trace("OTOMEDIUS XENOS SUBMISSION PASS start=%u end=%u words=%u me_words=%u me_flags=%08x masked_points=%u\n",
                     start, value, pending, xenos_micro_engine_size, xenos_micro_engine[0], xenos_masked_points);
