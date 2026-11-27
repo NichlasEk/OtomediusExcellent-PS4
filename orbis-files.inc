@@ -69,7 +69,7 @@ void file_result(u32 address, u32 status, u32 value) {
 REX_EXTERN(__imp__NtCreateFile) {
     using namespace rex::kernel;
     KernelLock guard;
-    const u32 disposition = ctx.r9.u32;
+    const u32 disposition = ctx.r10.u32;
     const u32 access = ctx.r4.u32;
     u8* handle = checked(ctx.r3.u32, 4);
     const u32 iosb = ctx.r6.u32;
