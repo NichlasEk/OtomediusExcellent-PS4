@@ -18,11 +18,23 @@ static GLuint sprite_ibo = 0;
 static GLuint prog_depth = 0;
 static GLuint prog_diffuse = 0;
 static GLuint prog_uber = 0;
+static GLuint prog_uber_simple = 0;
 static GLuint prog_env = 0;
 static GLuint prog_sprite = 0;
 static GLuint prog_movie = 0;
 static GLuint movie_tex[3]{};
 static u32 movie_w[3]{}, movie_h[3]{};
+
+// Cached uniform locations (avoids ~500 glGetUniformLocation string lookups per frame).
+static GLint u_depth_c0 = -1;
+static GLint u_diff_tint = -1, u_diff_params = -1;
+static GLint u_uber_bools = -1, u_uber_c0 = -1, u_uber_c2 = -1, u_uber_c3 = -1;
+static GLint u_uber_c4567 = -1, u_uber_c8a = -1, u_uber_c254 = -1, u_uber_c255 = -1;
+static GLint u_ubers_bools = -1, u_ubers_c0 = -1, u_ubers_c2 = -1, u_ubers_c3 = -1;
+static GLint u_ubers_c4567 = -1, u_ubers_c8a = -1, u_ubers_c254 = -1, u_ubers_c255 = -1;
+static GLint u_env_c0 = -1, u_env_c1 = -1, u_env_c2345 = -1, u_env_c6a = -1, u_env_c254 = -1, u_env_c255 = -1;
+static GLint u_sprite_alpha = -1;
+static GLint u_movie_c0 = -1, u_movie_c1 = -1, u_movie_c2 = -1;
 
 // Per-frame state tracking for seamless transition between CPU menus and GPU Stage 1.
 static bool scene_cleared_this_frame = false;
@@ -253,6 +265,61 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_uber, "u_tex5"), 3);
     }
 
+    // 3b. Stage uber compact (when normal map bool bit 1 is off: 7 vec4s instead of 14 = 2x less vertex bandwidth)
+    {
+        const char* attribs[]{"a_pos", "a_uv", "a_v6", "a_v7", "a_v8", "a_v10", "a_v12"};
+        prog_uber_simple = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos; attribute vec4 a_uv; attribute vec4 a_v6;\n"
+            "attribute vec4 a_v7; attribute vec4 a_v8; attribute vec4 a_v10; attribute vec4 a_v12;\n"
+            "varying vec4 v_uv; varying vec4 v6; varying vec4 v7;\n"
+            "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
+            "void main(){\n"
+            "  v_uv=a_uv; v6=a_v6; v7=a_v7; v8=a_v8; v10=a_v10; v12=a_v12;\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_uv; varying vec4 v6; varying vec4 v7;\n"
+            "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
+            "uniform sampler2D u_tex0; uniform sampler2D u_tex1; uniform sampler2D u_tex5;\n"
+            "uniform vec4 u_bools;\n"
+            "uniform vec4 u_c0; uniform vec4 u_c2; uniform vec4 u_c3; uniform vec4 u_c4567;\n"
+            "uniform vec4 u_c8a; uniform vec4 u_c254; uniform vec4 u_c255;\n"
+            "void main(){\n"
+            "  vec4 r7=v7, r8=v8, r10=v10;\n"
+            "  float a_val = v6.w * u_c4567.x;\n"
+            "  if (u_bools.x > 0.5) {\n"
+            "    vec4 dif = texture2D(u_tex0, v_uv.xy);\n"
+            "    r7.xyz *= dif.xyz;\n"
+            "    r8.xyz *= dif.xyz;\n"
+            "    a_val *= dif.w;\n"
+            "  }\n"
+            "  if (u_bools.z > 0.5) {\n"
+            "    r10.xyz *= texture2D(u_tex1, v_uv.xy).xyz;\n"
+            "  }\n"
+            "  vec3 col = r7.xyz + v12.xyz + r8.xyz + r10.xyz;\n"
+            "  if (u_bools.w > 0.5 && u_c254.z != u_c8a.x) {\n"
+            "    vec2 euv = v6.xy * u_c255.xy + v_uv.zw;\n"
+            "    col += (texture2D(u_tex5, euv).xyz * 2.0) * u_c0.y;\n"
+            "  }\n"
+            "  vec3 lit = (u_c4567.w * u_c3.xyz) * col - u_c2.xyz;\n"
+            "  vec3 out_rgb = lit * r7.w + u_c2.xyz;\n"
+            "  if (u_c254.z != u_c4567.z) out_rgb *= u_c254.x;\n"
+            "  float out_a = u_c3.w * a_val;\n"
+            "  if (u_c8a.y > 0.5) {\n"
+            "    if (u_c8a.w < 5.5 && out_a <= u_c8a.z) discard;\n"
+            "    if (u_c8a.w >= 5.5 && out_a < u_c8a.z) discard;\n"
+            "  }\n"
+            "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 7);
+        glUseProgram(prog_uber_simple);
+        glUniform1i(glGetUniformLocation(prog_uber_simple, "u_tex0"), 0);
+        glUniform1i(glGetUniformLocation(prog_uber_simple, "u_tex1"), 1);
+        glUniform1i(glGetUniformLocation(prog_uber_simple, "u_tex5"), 3);
+    }
+
     // 4. Stage environment (fb09318d7970ff0e)
     {
         const char* attribs[]{"a_pos", "a_v0", "a_v1", "a_v2", "a_v3", "a_v4", "a_v5"};
@@ -353,6 +420,36 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_movie, "u_tex_v"), 2);
     }
 
+    u_depth_c0 = glGetUniformLocation(prog_depth, "u_c0");
+    u_diff_tint = glGetUniformLocation(prog_diffuse, "u_tint");
+    u_diff_params = glGetUniformLocation(prog_diffuse, "u_params");
+    u_uber_bools = glGetUniformLocation(prog_uber, "u_bools");
+    u_uber_c0 = glGetUniformLocation(prog_uber, "u_c0");
+    u_uber_c2 = glGetUniformLocation(prog_uber, "u_c2");
+    u_uber_c3 = glGetUniformLocation(prog_uber, "u_c3");
+    u_uber_c4567 = glGetUniformLocation(prog_uber, "u_c4567");
+    u_uber_c8a = glGetUniformLocation(prog_uber, "u_c8a");
+    u_uber_c254 = glGetUniformLocation(prog_uber, "u_c254");
+    u_uber_c255 = glGetUniformLocation(prog_uber, "u_c255");
+    u_ubers_bools = glGetUniformLocation(prog_uber_simple, "u_bools");
+    u_ubers_c0 = glGetUniformLocation(prog_uber_simple, "u_c0");
+    u_ubers_c2 = glGetUniformLocation(prog_uber_simple, "u_c2");
+    u_ubers_c3 = glGetUniformLocation(prog_uber_simple, "u_c3");
+    u_ubers_c4567 = glGetUniformLocation(prog_uber_simple, "u_c4567");
+    u_ubers_c8a = glGetUniformLocation(prog_uber_simple, "u_c8a");
+    u_ubers_c254 = glGetUniformLocation(prog_uber_simple, "u_c254");
+    u_ubers_c255 = glGetUniformLocation(prog_uber_simple, "u_c255");
+    u_env_c0 = glGetUniformLocation(prog_env, "u_c0");
+    u_env_c1 = glGetUniformLocation(prog_env, "u_c1");
+    u_env_c2345 = glGetUniformLocation(prog_env, "u_c2345");
+    u_env_c6a = glGetUniformLocation(prog_env, "u_c6a");
+    u_env_c254 = glGetUniformLocation(prog_env, "u_c254");
+    u_env_c255 = glGetUniformLocation(prog_env, "u_c255");
+    u_sprite_alpha = glGetUniformLocation(prog_sprite, "u_alpha");
+    u_movie_c0 = glGetUniformLocation(prog_movie, "u_c0");
+    u_movie_c1 = glGetUniformLocation(prog_movie, "u_c1");
+    u_movie_c2 = glGetUniformLocation(prog_movie, "u_c2");
+
     initialized = true;
     trace("OTOMEDIUS GNM SCENE INIT PASS");
 }
@@ -367,9 +464,11 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         return zero_tex;
     }
     const u64 h = fast_hash_bytes(sampler.bytes, sampler.storage_bytes);
+    // 4-way set-associative lookup across 64 sets (256 total slots) instead of linear 256-slot scan.
+    const unsigned set_base = unsigned((h ^ (u64(sampler.fetch.base_address) << 7)) & 63u) * 4u;
     GLuint tex = 0;
-    for (unsigned i = 0; i < kTexCacheSlots; ++i) {
-        auto& e = tex_cache[i];
+    for (unsigned k = 0; k < 4u; ++k) {
+        auto& e = tex_cache[set_base + k];
         if (e.valid && e.hash == h && e.bytes == sampler.storage_bytes &&
             !std::memcmp(&e.desc, &sampler.fetch, sizeof(e.desc))) {
             tex = e.gl_tex;
@@ -377,7 +476,11 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         }
     }
     if (!tex) {
-        auto& e = tex_cache[tex_cache_next++ % kTexCacheSlots];
+        unsigned victim = set_base + (tex_cache_next++ & 3u);
+        for (unsigned k = 0; k < 4u; ++k) {
+            if (!tex_cache[set_base + k].valid) { victim = set_base + k; break; }
+        }
+        auto& e = tex_cache[victim];
         if (!e.gl_tex) glGenTextures(1, &e.gl_tex);
         tex = e.gl_tex;
         e.desc = sampler.fetch;
@@ -511,10 +614,12 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     gnm_vs::NativeVSDepth nvs_depth{};
     gnm_vs::NativeVSColor nvs_color{};
     gnm_vs::NativeVSUber  nvs_uber{};
-    enum class NativeVS { None, Depth, Color, Uber } native_vs = NativeVS::None;
+    gnm_vs::NativeVSEnv   nvs_env{};
+    enum class NativeVS { None, Depth, Color, Uber, Env } native_vs = NativeVS::None;
     if (vs_hash == 0x8a1c9e502f5da0e5ull && stage_depth && nvs_depth.init()) native_vs = NativeVS::Depth;
-    else if (vs_hash == 0x2f27433c74ff92aaull && (stage_color || stage_diffuse) && nvs_color.init()) native_vs = NativeVS::Color;
+    else if ((vs_hash == 0x2f27433c74ff92aaull || vs_hash == 0x50f856c61cce2fc8ull) && (stage_color || stage_diffuse) && nvs_color.init()) native_vs = NativeVS::Color;
     else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
+    else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
     {
         static unsigned logged_mask = 0;
         const unsigned bit = 1u << unsigned(native_vs);
@@ -536,7 +641,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         vs_interp->SetTextureRead(read_mesh_texture);
     }
 
-    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color) ? 2u : stage_env ? 6u : 13u;
+    const u32 uber_bools = stage_uber ? xenos_registers[unsigned(Register::SHADER_CONSTANT_BOOL_128_159)] : 0u;
+    const bool uber_compact = stage_uber && !(uber_bools & 2u);
+    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color) ? 2u : stage_env ? 6u : uber_compact ? 6u : 13u;
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
@@ -583,7 +690,22 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 } else if (native_vs == NativeVS::Color) {
                     nvs_color.eval(vid, dst);
                 } else if (native_vs == NativeVS::Uber) {
-                    nvs_uber.eval(vid, dst);
+                    if (uber_compact) {
+                        float full[56];
+                        nvs_uber.eval(vid, full);
+                        // Pack 7 vec4s: pos, (v0.xy, v5.xy), v6, v7, v8, v10, v12
+                        std::memcpy(dst + 0, full + 0, 16);
+                        dst[4] = full[4]; dst[5] = full[5]; dst[6] = full[24]; dst[7] = full[25];
+                        std::memcpy(dst + 8,  full + 28, 16); // v6
+                        std::memcpy(dst + 12, full + 32, 16); // v7
+                        std::memcpy(dst + 16, full + 36, 16); // v8
+                        std::memcpy(dst + 20, full + 44, 16); // v10
+                        std::memcpy(dst + 24, full + 52, 16); // v12
+                    } else {
+                        nvs_uber.eval(vid, dst);
+                    }
+                } else if (native_vs == NativeVS::Env) {
+                    nvs_env.eval(vid, dst);
                 } else {
                     MeshVertex v{};
                     vs_interp->SetExportSink(&v);
@@ -626,7 +748,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         prog = prog_depth;
         glUseProgram(prog);
         float c0[4]; load_ps_const(0, c0);
-        glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
+        glUniform4fv(u_depth_c0, 1, c0);
     } else if (stage_diffuse || stage_color) {
         prog = prog_diffuse;
         glUseProgram(prog);
@@ -634,16 +756,18 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         else { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, zero_tex); }
         float c0[4], c2[4], c255[4];
         load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(255, c255);
-        glUniform4fv(glGetUniformLocation(prog, "u_tint"), 1, c0);
+        glUniform4fv(u_diff_tint, 1, c0);
         const float params[4]{c255[0] - c2[0], atest, aref, stage_color ? 1.f : 0.f};
-        glUniform4fv(glGetUniformLocation(prog, "u_params"), 1, params);
+        glUniform4fv(u_diff_params, 1, params);
     } else if (stage_uber) {
-        prog = prog_uber;
+        prog = uber_compact ? prog_uber_simple : prog_uber;
         glUseProgram(prog);
-        const u32 b = xenos_registers[unsigned(Register::SHADER_CONSTANT_BOOL_128_159)];
+        const u32 b = uber_bools;
         if (b & 1u) bind_xenos_texture(0, 0, true); else { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, zero_tex); }
         if (b & 4u) bind_xenos_texture(1, 1, true); else { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, zero_tex); }
-        if (b & 2u) bind_xenos_texture(2, 2, true); else { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+        if (!uber_compact) {
+            if (b & 2u) bind_xenos_texture(2, 2, true); else { glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+        }
         if (b & 8u) bind_xenos_texture(5, 3, false); else { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, zero_tex); }
         const float bools[4]{(b & 1u) ? 1.f : 0.f, (b & 2u) ? 1.f : 0.f, (b & 4u) ? 1.f : 0.f, (b & 8u) ? 1.f : 0.f};
         float c0[4], c2[4], c3[4], c4[4], c5[4], c6[4], c7[4], c8[4], c254[4], c255[4];
@@ -652,14 +776,25 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         load_ps_const(7, c7); load_ps_const(8, c8); load_ps_const(254, c254); load_ps_const(255, c255);
         const float c4567[4]{c4[3], c5[3], c6[0], c7[0]};
         const float c8a[4]{c8[0], atest, aref, afunc};
-        glUniform4fv(glGetUniformLocation(prog, "u_bools"), 1, bools);
-        glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
-        glUniform4fv(glGetUniformLocation(prog, "u_c2"), 1, c2);
-        glUniform4fv(glGetUniformLocation(prog, "u_c3"), 1, c3);
-        glUniform4fv(glGetUniformLocation(prog, "u_c4567"), 1, c4567);
-        glUniform4fv(glGetUniformLocation(prog, "u_c8a"), 1, c8a);
-        glUniform4fv(glGetUniformLocation(prog, "u_c254"), 1, c254);
-        glUniform4fv(glGetUniformLocation(prog, "u_c255"), 1, c255);
+        if (uber_compact) {
+            glUniform4fv(u_ubers_bools, 1, bools);
+            glUniform4fv(u_ubers_c0, 1, c0);
+            glUniform4fv(u_ubers_c2, 1, c2);
+            glUniform4fv(u_ubers_c3, 1, c3);
+            glUniform4fv(u_ubers_c4567, 1, c4567);
+            glUniform4fv(u_ubers_c8a, 1, c8a);
+            glUniform4fv(u_ubers_c254, 1, c254);
+            glUniform4fv(u_ubers_c255, 1, c255);
+        } else {
+            glUniform4fv(u_uber_bools, 1, bools);
+            glUniform4fv(u_uber_c0, 1, c0);
+            glUniform4fv(u_uber_c2, 1, c2);
+            glUniform4fv(u_uber_c3, 1, c3);
+            glUniform4fv(u_uber_c4567, 1, c4567);
+            glUniform4fv(u_uber_c8a, 1, c8a);
+            glUniform4fv(u_uber_c254, 1, c254);
+            glUniform4fv(u_uber_c255, 1, c255);
+        }
     } else if (stage_env) {
         prog = prog_env;
         glUseProgram(prog);
@@ -673,12 +808,12 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         load_ps_const(6, c6); load_ps_const(254, c254); load_ps_const(255, c255);
         const float c2345[4]{c2[3], c3[3], c4[0], c5[0]};
         const float c6a[4]{c6[2], atest, aref, afunc};
-        glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
-        glUniform4fv(glGetUniformLocation(prog, "u_c1"), 1, c1);
-        glUniform4fv(glGetUniformLocation(prog, "u_c2345"), 1, c2345);
-        glUniform4fv(glGetUniformLocation(prog, "u_c6a"), 1, c6a);
-        glUniform4fv(glGetUniformLocation(prog, "u_c254"), 1, c254);
-        glUniform4fv(glGetUniformLocation(prog, "u_c255"), 1, c255);
+        glUniform4fv(u_env_c0, 1, c0);
+        glUniform4fv(u_env_c1, 1, c1);
+        glUniform4fv(u_env_c2345, 1, c2345);
+        glUniform4fv(u_env_c6a, 1, c6a);
+        glUniform4fv(u_env_c254, 1, c254);
+        glUniform4fv(u_env_c255, 1, c255);
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
@@ -1115,7 +1250,7 @@ static bool draw_quad_list_gpu(u32 count) {
     if (c0_sum < 0.0001f) { c0[0] = c0[1] = c0[2] = c0[3] = 1.f; }
     glUniform4fv(glGetUniformLocation(prog_diffuse, "u_tint"), 1, c0);
     const float params[4]{1.f, atest, aref, 0.f};
-    glUniform4fv(glGetUniformLocation(prog_diffuse, "u_params"), 1, params);
+    glUniform4fv(u_diff_params, 1, params);
 
     glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(count * 12 * sizeof(float)), quad_vbuf);

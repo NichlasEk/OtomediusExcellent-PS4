@@ -2881,6 +2881,11 @@ void* run_xenos_ring(void*) {
                       start, end, pending, xenos_micro_engine_size, xenos_micro_engine[0], xenos_masked_points);
         }
         finish_xenos_submission();
+        if (xenos_pending_interrupts) {
+            const u32 pending = xenos_pending_interrupts;
+            xenos_pending_interrupts = 0;
+            dispatch_xenos_interrupt(pending, 1, guard);
+        }
     }
 }
 } // namespace

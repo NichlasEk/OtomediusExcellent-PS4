@@ -18,6 +18,7 @@ struct VStream {
     const u32* base_words;
     u32 size_words;
     rex::xenos::Endian endian;
+    bool is_bswap32;
 
     bool init(unsigned vf_slot) {
         using namespace rex::xenos;
@@ -28,14 +29,14 @@ struct VStream {
         base_words = reinterpret_cast<const u32*>(mem);
         size_words = f.size;
         endian = f.endian;
+        is_bswap32 = (endian == Endian::k8in32);
         return true;
     }
 
     inline u32 load(u32 word_idx) const {
         if (word_idx >= size_words) return 0;
-        u32 raw;
-        std::memcpy(&raw, base_words + word_idx, 4);
-        return rex::xenos::GPUSwap(raw, endian);
+        const u32 raw = base_words[word_idx];
+        return is_bswap32 ? __builtin_bswap32(raw) : rex::xenos::GPUSwap(raw, endian);
     }
 };
 
@@ -290,11 +291,6 @@ struct NativeVSUber {
         const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
         const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
 
-        const u32 off1 = vid * 2u;
-        float tan_in[3], bin_in[3];
-        unpack_s2_10_10_10(vf1.load(off1 + 0), tan_in);
-        unpack_s2_10_10_10(vf1.load(off1 + 1), bin_in);
-
         // Skinning matrix rows m0 (r8), m1 (r1), m2 (r0 in xyzw = c6)
         float m0[4], m1[4], m2[4];
         if (static_mesh) {
@@ -374,19 +370,21 @@ struct NativeVSUber {
             r13[2] = rim * c233[2];
         }
 
-        // Tangent r11.xyz, binormal r4.xyz
-        const float tx = m0[0] * tan_in[0] + m0[1] * tan_in[1] + m0[2] * tan_in[2];
-        const float ty = m1[0] * tan_in[0] + m1[1] * tan_in[1] + m1[2] * tan_in[2];
-        const float tz = m2[0] * tan_in[0] + m2[1] * tan_in[1] + m2[2] * tan_in[2];
-        const float bx = m0[0] * bin_in[0] + m0[1] * bin_in[1] + m0[2] * bin_in[2];
-        const float by = m1[0] * bin_in[0] + m1[1] * bin_in[1] + m1[2] * bin_in[2];
-        const float bz = m2[0] * bin_in[0] + m2[1] * bin_in[1] + m2[2] * bin_in[2];
-
         float o3[3]{0.f, 0.f, 0.f}, o4[3]{0.f, 0.f, 0.f};
         float o8[3]{0.f, 0.f, 0.f}, o9[3]{0.f, 0.f, 0.f};
         float o10[3]{0.f, 0.f, 0.f}, o11[3]{0.f, 0.f, 0.f};
 
         if (normal_map_branch) {
+            const u32 off1 = vid * 2u;
+            float tan_in[3], bin_in[3];
+            unpack_s2_10_10_10(vf1.load(off1 + 0), tan_in);
+            unpack_s2_10_10_10(vf1.load(off1 + 1), bin_in);
+            const float tx = m0[0] * tan_in[0] + m0[1] * tan_in[1] + m0[2] * tan_in[2];
+            const float ty = m1[0] * tan_in[0] + m1[1] * tan_in[1] + m1[2] * tan_in[2];
+            const float tz = m2[0] * tan_in[0] + m2[1] * tan_in[1] + m2[2] * tan_in[2];
+            const float bx = m0[0] * bin_in[0] + m0[1] * bin_in[1] + m0[2] * bin_in[2];
+            const float by = m1[0] * bin_in[0] + m1[1] * bin_in[1] + m1[2] * bin_in[2];
+            const float bz = m2[0] * bin_in[0] + m2[1] * bin_in[1] + m2[2] * bin_in[2];
             // b0 == true: accumulate 2 dominant hemisphere lights + tangent-space transform
             float up_dir[3]{0.f, 0.f, 0.f}, dn_dir[3]{0.f, 0.f, 0.f};
             float up_w = 0.f, dn_w = 0.f;
@@ -561,6 +559,123 @@ struct NativeVSUber {
         out[44] = o10[0]; out[45] = o10[1]; out[46] = o10[2];
         out[48] = o11[0]; out[49] = o11[1]; out[50] = o11[2];
         out[52] = r13[0]; out[53] = r13[1]; out[54] = r13[2];
+    }
+};
+
+// 4. vs=1639c29e6440a3d3 (Stage 1 environment/background shader, 52 ucode instrs, no skinning)
+struct NativeVSEnv {
+    VStream vf0, vf1;
+    VSConsts vc;
+    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c7, *c8, *c9, *c10, *c11, *c12, *c13, *c14, *c15, *c255;
+    bool has_fog;
+
+    bool init() {
+        if (!vf0.init(0) || !vf1.init(1)) return false;
+        vc.init();
+        c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3);
+        c4 = vc.c(4); c5 = vc.c(5); c6 = vc.c(6); c7 = vc.c(7);
+        c8 = vc.c(8); c9 = vc.c(9); c10 = vc.c(10); c11 = vc.c(11);
+        c12 = vc.c(12); c13 = vc.c(13); c14 = vc.c(14); c15 = vc.c(15);
+        c255 = vc.c(255);
+        has_fog = (c11[0] != 0.f);
+        return true;
+    }
+
+    inline void eval(u32 vid, float* out) const {
+        const u32 off0 = vid * 8u;
+        const float px = std::bit_cast<float>(vf0.load(off0 + 0));
+        const float py = std::bit_cast<float>(vf0.load(off0 + 1));
+        const float pz = std::bit_cast<float>(vf0.load(off0 + 2));
+        float nrm[3];
+        unpack_s2_10_10_10(vf0.load(off0 + 5), nrm);
+        const u32 uv_raw = vf0.load(off0 + 7);
+        // vfetch_mini r0._yx_: r0.y = comp1 (high16), r0.z = comp0 (low16)
+        const float r0y = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
+        const float r0z = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
+
+        const u32 off1 = vid * 2u;
+        float tan_in[3], bin_in[3];
+        unpack_s2_10_10_10(vf1.load(off1 + 0), tan_in);
+        unpack_s2_10_10_10(vf1.load(off1 + 1), bin_in);
+
+        // World pos (wx, wy, wz) = c4..c6 * pos
+        const float wx = c4[0]*px + c4[1]*py + c4[2]*pz + c4[3];
+        const float wy = c5[0]*px + c5[1]*py + c5[2]*pz + c5[3];
+        const float wz = c6[0]*px + c6[1]*py + c6[2]*pz + c6[3];
+
+        // World normal, binormal, tangent
+        const float wnx = c4[0]*nrm[0] + c4[1]*nrm[1] + c4[2]*nrm[2];
+        const float wny = c5[0]*nrm[0] + c5[1]*nrm[1] + c5[2]*nrm[2];
+        const float wnz = c6[0]*nrm[0] + c6[1]*nrm[1] + c6[2]*nrm[2];
+
+        const float wbx = c4[0]*bin_in[0] + c4[1]*bin_in[1] + c4[2]*bin_in[2];
+        const float wby = c5[0]*bin_in[0] + c5[1]*bin_in[1] + c5[2]*bin_in[2];
+        const float wbz = c6[0]*bin_in[0] + c6[1]*bin_in[1] + c6[2]*bin_in[2];
+
+        const float wtx = c4[0]*tan_in[0] + c4[1]*tan_in[1] + c4[2]*tan_in[2];
+        const float wty = c5[0]*tan_in[0] + c5[1]*tan_in[1] + c5[2]*tan_in[2];
+        const float wtz = c6[0]*tan_in[0] + c6[1]*tan_in[1] + c6[2]*tan_in[2];
+
+        // View-space tangent (r5), binormal (r6), normal (r2) via c12..c14
+        const float vtx = c12[0]*wtx + c12[1]*wty + c12[2]*wtz;
+        const float vty = c13[0]*wtx + c13[1]*wty + c13[2]*wtz;
+        const float vtz = c14[0]*wtx + c14[1]*wty + c14[2]*wtz;
+
+        const float vbx = c12[0]*wbx + c12[1]*wby + c12[2]*wbz;
+        const float vby = c13[0]*wbx + c13[1]*wby + c13[2]*wbz;
+        const float vbz = c14[0]*wbx + c14[1]*wby + c14[2]*wbz;
+
+        const float vnx = c12[0]*wnx + c12[1]*wny + c12[2]*wnz;
+        const float vny = c13[0]*wnx + c13[1]*wny + c13[2]*wnz;
+        const float vnz = c14[0]*wnx + c14[1]*wny + c14[2]*wnz;
+
+        // Clip position oPos = c0..c3 * (wx, wy, wz, 1)
+        const float opx = c0[0]*wx + c0[1]*wy + c0[2]*wz + c0[3];
+        const float opy = c1[0]*wx + c1[1]*wy + c1[2]*wz + c1[3];
+        const float opz = c2[0]*wx + c2[1]*wy + c2[2]*wz + c2[3];
+        const float opw = c3[0]*wx + c3[1]*wy + c3[2]*wz + c3[3];
+
+        // View-space eye vector r1.xyz = c7.xyz - (c12..c14 * world_pos)
+        const float ex = c7[0] - (c12[0]*wx + c12[1]*wy + c12[2]*wz + c12[3]);
+        const float ey = c7[1] - (c13[0]*wx + c13[1]*wy + c13[2]*wz + c13[3]);
+        const float ez = c7[2] - (c14[0]*wx + c14[1]*wy + c14[2]*wz + c14[3]);
+
+        // Tangent-space eye vector: r2.x = dot(B, E), r2.y = dot(T, E), r2.z = dot(N, E) -> o4.xyz = r2.yxz = (T.E, B.E, N.E)
+        const float te = vtx*ex + vty*ey + vtz*ez;
+        const float be = vbx*ex + vby*ey + vbz*ez;
+        const float ne = vnx*ex + vny*ey + vnz*ez;
+
+        const float r4x = c8[1] + r0z;
+        const float r4y = c8[0] + r0y;
+        const float r4z = r0z * c255[2];
+        const float r4w = r0y * c255[2];
+
+        const float r1x = te * c15[1] + r4y;
+        const float r1y = be * c15[1] + r4x;
+        const float r1z = c8[1] * c255[3] + r0z;
+        const float r1w = r0y + r0y;
+
+        const float o0x = te * c15[0] + r4y + c8[0];
+        const float o0y = be * c15[0] + r4x + c8[1];
+        const float o2x = r4w + c8[0];
+        const float o2y = r4z + c8[1];
+
+        float fog = 1.f;
+        if (has_fog) {
+            const float f0 = c255[1] - dsat(opz * c9[1] + c9[0]);
+            const float f1 = c255[1] - dsat(wy * c10[1] + c10[0]);
+            fog = dmin(f0, f1);
+        }
+
+        // Pack pos + o0..o5 (7 * 4 = 28 floats)
+        std::memset(out, 0, 28 * sizeof(float));
+        out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
+        out[4] = o0x; out[5] = o0y;
+        out[8] = r1x; out[9] = r1y;
+        out[12] = o2x; out[13] = o2y;
+        out[16] = r1z; out[17] = r1w;
+        out[20] = te;  out[21] = be; out[22] = ne;
+        out[27] = fog;
     }
 };
 
