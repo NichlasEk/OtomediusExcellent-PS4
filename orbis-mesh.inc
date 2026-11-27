@@ -419,6 +419,16 @@ struct StageEnvPixel {
 bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xenos::reg::VGT_DMA_SIZE dma,
                unsigned& visible) {
     using namespace rex::xenos;
+    const bool stage_diffuse = xenos_shaders[1].hash == 0xea58fc1478f6e859ull;
+    const bool stage_depth = xenos_shaders[1].hash == 0x7e5b32412ea3cd1bull;
+    const bool stage_uber = xenos_shaders[1].hash == 0xfae4b99e277848deull;
+    const bool stage_env = xenos_shaders[1].hash == 0xfb09318d7970ff0eull;
+    const bool stage_color = xenos_shaders[1].hash == 0x39f9d06bc798d164ull;
+#ifdef OTOMEDIUS_GNM
+    if (stage_diffuse || stage_depth || stage_uber || stage_env || stage_color)
+        return gnm_scene::draw_mesh_gpu(address, count, format, dma, visible,
+                                        stage_diffuse, stage_depth, stage_uber, stage_env, stage_color);
+#endif
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     if (!count || count % 3 || count > dma.num_words)
         return false;
@@ -439,15 +449,6 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
         pixel_program[w] = read_word(xenos_shaders[1].code + w * 4);
     rex::gpu::ShaderInterpreter ps(register_file,
                                    [](u32 a, u32 n) -> const u8 * { return gpu_memory(a, n); });
-    const bool stage_diffuse = xenos_shaders[1].hash == 0xea58fc1478f6e859ull;
-    const bool stage_depth = xenos_shaders[1].hash == 0x7e5b32412ea3cd1bull;
-    const bool stage_uber = xenos_shaders[1].hash == 0xfae4b99e277848deull;
-    const bool stage_env = xenos_shaders[1].hash == 0xfb09318d7970ff0eull;
-#ifdef OTOMEDIUS_GNM
-    if (stage_diffuse || stage_depth || stage_uber || stage_env)
-        return gnm_scene::draw_mesh_gpu(address, count, format, dma, visible,
-                                        stage_diffuse, stage_depth, stage_uber, stage_env);
-#endif
     if (!stage_diffuse && !stage_depth && !stage_uber && !stage_env) {
         ps.SetShader(ShaderType::kPixel, pixel_program);
         ps.SetTextureRead(read_mesh_texture);

@@ -2,6 +2,7 @@
 // Hardware-accelerated OpenGNM/GLES2 stage 3D mesh, scene resolve, and HUD sprite path.
 // Reuses the existing gl_bridge/Vulkan-PS4/OpenGNM stack to move pixel shading, rasterization,
 // depth testing, blending, and texture sampling off the CPU onto the PS4 GPU.
+#include "orbis-gnm-vs.inc"
 
 namespace gnm_scene {
 
@@ -160,9 +161,9 @@ static void ensure_init() {
             "precision highp float;\n"
             "varying vec4 v_v0; varying vec4 v_v1;\n"
             "uniform sampler2D u_tex0;\n"
-            "uniform vec4 u_tint; uniform vec4 u_params;\n" // x=opacity, y=atest, z=aref
+            "uniform vec4 u_tint; uniform vec4 u_params;\n" // x=opacity, y=atest, z=aref, w=untextured
             "void main(){\n"
-            "  vec4 texel = texture2D(u_tex0, v_v0.xy);\n"
+            "  vec4 texel = u_params.w > 0.5 ? vec4(1.0) : texture2D(u_tex0, v_v0.xy);\n"
             "  vec4 out_c = (texel * u_tint) * v_v1 * u_params.x;\n"
             "  if (u_params.y > 0.5 && out_c.a < u_params.z) discard;\n"
             "  gl_FragColor = clamp(out_c, 0.0, 1.0);\n"
@@ -489,7 +490,8 @@ static void apply_mesh_state() {
 
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
                           rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
-                          bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env) {
+                          bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env,
+                          bool stage_color = false) {
     using namespace rex::xenos;
     // Skip Tile 1 (window_y_offset < 0) of Xenos predicated tiling: our 1280x720 GPU FBO
     // already renders the entire screen on Tile 0 (window_y_offset == 0).
@@ -505,15 +507,36 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     const auto* indices = gpu_memory(address & ~3u, bytes);
     if (!indices) return false;
 
-    static u32 program[65536];
-    for (u32 w = 0; w < xenos_shaders[0].words; ++w)
-        program[w] = read_word(xenos_shaders[0].code + 4 * w);
-    rex::gpu::ShaderInterpreter vs(register_file,
-                                   [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
-    vs.SetShader(ShaderType::kVertex, program);
-    vs.SetTextureRead(read_mesh_texture);
+    const u64 vs_hash = xenos_shaders[0].hash;
+    gnm_vs::NativeVSDepth nvs_depth{};
+    gnm_vs::NativeVSColor nvs_color{};
+    gnm_vs::NativeVSUber  nvs_uber{};
+    enum class NativeVS { None, Depth, Color, Uber } native_vs = NativeVS::None;
+    if (vs_hash == 0x8a1c9e502f5da0e5ull && stage_depth && nvs_depth.init()) native_vs = NativeVS::Depth;
+    else if (vs_hash == 0x2f27433c74ff92aaull && (stage_color || stage_diffuse) && nvs_color.init()) native_vs = NativeVS::Color;
+    else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
+    {
+        static unsigned logged_mask = 0;
+        const unsigned bit = 1u << unsigned(native_vs);
+        if (native_vs != NativeVS::None && !(logged_mask & bit)) {
+            logged_mask |= bit;
+            trace("OTOMEDIUS NATIVE VS ACTIVE mode=%u vs=%016llx ps=%016llx",
+                  unsigned(native_vs), static_cast<unsigned long long>(vs_hash),
+                  static_cast<unsigned long long>(xenos_shaders[1].hash));
+        }
+    }
 
-    const unsigned n_varyings = stage_depth ? 0u : stage_diffuse ? 2u : stage_env ? 6u : 13u;
+    static u32 program[65536];
+    std::optional<rex::gpu::ShaderInterpreter> vs_interp;
+    if (native_vs == NativeVS::None) {
+        for (u32 w = 0; w < xenos_shaders[0].words; ++w)
+            program[w] = read_word(xenos_shaders[0].code + 4 * w);
+        vs_interp.emplace(register_file, [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
+        vs_interp->SetShader(ShaderType::kVertex, program);
+        vs_interp->SetTextureRead(read_mesh_texture);
+    }
+
+    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color) ? 2u : stage_env ? 6u : 13u;
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
@@ -553,23 +576,29 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 outside &= flags;
             } else {
                 if (unique_count >= 16384) return false;
-                MeshVertex v{};
-                vs.SetExportSink(&v);
-                std::fill_n(vs.GetTempRegisters(), kMaxShaderTempRegisters * 4, 0.f);
-                vs.GetTempRegisters()[0] = float(vid);
-                vs.Execute();
-                const auto& p = v.position;
-                for (float c : p) if (!std::isfinite(c)) return false;
-                unsigned flags =
-                    (p[0] < -p[3]) | ((p[0] > p[3]) << 1) | ((p[1] < -p[3]) << 2) | ((p[1] > p[3]) << 3);
-                if (!clip.clip_disable)
-                    flags |= ((p[2] < (clip.dx_clip_space_def ? 0.f : -p[3])) << 4) | ((p[2] > p[3]) << 5);
-                outside &= flags;
                 vidx = u16(unique_count++);
                 float* dst = gpu_vtx_buf + size_t(vidx) * stride_floats;
-                std::memcpy(dst, v.position, 16);
-                if (n_varyings)
-                    std::memcpy(dst + 4, v.varyings, n_varyings * 16);
+                if (native_vs == NativeVS::Depth) {
+                    nvs_depth.eval(vid, dst);
+                } else if (native_vs == NativeVS::Color) {
+                    nvs_color.eval(vid, dst);
+                } else if (native_vs == NativeVS::Uber) {
+                    nvs_uber.eval(vid, dst);
+                } else {
+                    MeshVertex v{};
+                    vs_interp->SetExportSink(&v);
+                    std::fill_n(vs_interp->GetTempRegisters(), kMaxShaderTempRegisters * 4, 0.f);
+                    vs_interp->GetTempRegisters()[0] = float(vid);
+                    vs_interp->Execute();
+                    std::memcpy(dst, v.position, 16);
+                    if (n_varyings) std::memcpy(dst + 4, v.varyings, n_varyings * 16);
+                }
+                for (int k = 0; k < 4; ++k) if (!std::isfinite(dst[k])) return false;
+                unsigned flags =
+                    (dst[0] < -dst[3]) | ((dst[0] > dst[3]) << 1) | ((dst[1] < -dst[3]) << 2) | ((dst[1] > dst[3]) << 3);
+                if (!clip.clip_disable)
+                    flags |= ((dst[2] < (clip.dx_clip_space_def ? 0.f : -dst[3])) << 4) | ((dst[2] > dst[3]) << 5);
+                outside &= flags;
                 map_vid[slot] = vid;
                 map_idx[slot] = vidx;
             }
@@ -598,14 +627,15 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         glUseProgram(prog);
         float c0[4]; load_ps_const(0, c0);
         glUniform4fv(glGetUniformLocation(prog, "u_c0"), 1, c0);
-    } else if (stage_diffuse) {
+    } else if (stage_diffuse || stage_color) {
         prog = prog_diffuse;
         glUseProgram(prog);
-        bind_xenos_texture(0, 0, true);
+        if (stage_diffuse) bind_xenos_texture(0, 0, true);
+        else { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, zero_tex); }
         float c0[4], c2[4], c255[4];
         load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(255, c255);
         glUniform4fv(glGetUniformLocation(prog, "u_tint"), 1, c0);
-        const float params[4]{c255[0] - c2[0], atest, aref, afunc};
+        const float params[4]{c255[0] - c2[0], atest, aref, stage_color ? 1.f : 0.f};
         glUniform4fv(glGetUniformLocation(prog, "u_params"), 1, params);
     } else if (stage_uber) {
         prog = prog_uber;
@@ -1084,7 +1114,7 @@ static bool draw_quad_list_gpu(u32 count) {
     const float c0_sum = std::fabs(c0[0]) + std::fabs(c0[1]) + std::fabs(c0[2]) + std::fabs(c0[3]);
     if (c0_sum < 0.0001f) { c0[0] = c0[1] = c0[2] = c0[3] = 1.f; }
     glUniform4fv(glGetUniformLocation(prog_diffuse, "u_tint"), 1, c0);
-    const float params[4]{1.f, atest, aref, afunc};
+    const float params[4]{1.f, atest, aref, 0.f};
     glUniform4fv(glGetUniformLocation(prog_diffuse, "u_params"), 1, params);
 
     glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);

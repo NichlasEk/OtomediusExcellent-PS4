@@ -642,14 +642,21 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     const u32 size = (requested + granularity - 1) & -granularity;
     const u32 window = large ? physical_large_window : physical_small_window;
     unsigned reuse = index;
+    unsigned best_larger = index;
     for (unsigned i = 0; i < index; ++i) {
         const auto& region = physical_regions[i];
-        if (physical_state[i] == reusable_physical && region.size == size && region.protection == protection &&
+        if (physical_state[i] == reusable_physical && region.protection == protection &&
             region.cpu - region.gpu + bias == window) {
-            reuse = i;
-            break;
+            if (region.size == size) {
+                reuse = i;
+                break;
+            }
+            if (region.size > size && (best_larger == index || region.size < physical_regions[best_larger].size))
+                best_larger = i;
         }
     }
+    if (reuse == index && u64(physical_start) + size + bias > physical_next && best_larger != index)
+        reuse = best_larger;
     if (reuse == index && index == physical_capacity)
         unbound("diagnostic physical region table exhausted", ctx);
     if (reuse == index && u64(physical_start) + size + bias > physical_next)
