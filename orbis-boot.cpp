@@ -245,6 +245,19 @@ bool in_audio(u32 address, u32 size) {
            contains(address, size, audio_base + slot * audio_stride, page + audio_stack);
 }
 
+constexpr u32 pool_base = 0x50000000;
+constexpr u32 pool_pages = 4096;
+std::atomic<u32> pool_owner[pool_pages];
+u32 pool_bytes[pool_pages];
+
+bool in_pool(u32 address, u32 size) {
+    if (!contains(address, size, pool_base, pool_pages * page) || !size) return false;
+    const u32 first = (address - pool_base) / page;
+    const u32 last = (address + size - 1 - pool_base) / page;
+    const u32 owner = pool_owner[first];
+    return owner && pool_owner[last] == owner;
+}
+
 bool in_heap(u32 address, u32 size) {
     if (!size || !contains(address, size, heap_address, heap_limit)) return false;
     const u32 first = (address - heap_address) / heap_granularity;
@@ -277,7 +290,7 @@ u8* checked(u32 address, u32 size) {
         !contains(address, size, pcr_address, 0x2d8) &&
         !contains(address, size, main_thread_object, sizeof(rex::kernel::X_KTHREAD)) &&
         !contains(address, size, video_calibration_lock, 28) &&
-        !in_heap(address, size) &&
+        !in_pool(address, size) && !in_heap(address, size) &&
         !physical_region(address, size) &&
         !contains(address, size, event_objects, events_mapped.load() ? page : 0) &&
         !in_worker(address, size) && !in_interrupt(address, size) && !in_audio(address, size)) {
@@ -371,6 +384,9 @@ void reached(const char* name, const PPCContext& ctx) {
     const unsigned count = ++completed;
     if (count <= 57 || (std::strcmp(name, "RtlEnterCriticalSection") &&
                         std::strcmp(name, "RtlLeaveCriticalSection") &&
+                        std::strcmp(name, "RtlTryEnterCriticalSection") &&
+                        std::strcmp(name, "NtWaitForMultipleObjectsEx") &&
+                        std::strcmp(name, "NtSetEvent") &&
                         std::strcmp(name, "KeDelayExecutionThread") &&
                         std::strcmp(name, "KeSetEvent") &&
                         std::strcmp(name, "KeWaitForMultipleObjects") &&
@@ -417,6 +433,51 @@ void commit_heap(u32 address, u32 size) {
     }
 }
 } // namespace
+
+REX_EXTERN(__imp__ExAllocatePoolTypeWithTag) {
+    KernelLock guard;
+    const u32 bytes = ctx.r3.u32;
+    const u32 prefix = bytes <= 0xfd8 ? 8 : 0;
+    const u32 tag = ctx.r4.u32;
+    ctx.r3.u64 = 0;
+    if (bytes > pool_pages * page) return;
+    const u32 pages = (bytes + prefix + page - 1) / page;
+    u32 consecutive = 0;
+    for (u32 i = 0; i < pool_pages; ++i) {
+        consecutive = pool_owner[i] ? 0 : consecutive + 1;
+        if (consecutive != pages) continue;
+        const u32 first = i + 1 - pages;
+        const u32 addr = pool_base + first * page;
+        commit(addr, pages * page);
+        if (prefix) {
+            guest_base[addr + 2] = 170;
+            write_word(guest_base + addr + 4, tag);
+        }
+        pool_bytes[first] = bytes;
+        for (u32 j = first; j <= i; ++j) pool_owner[j] = first + 1;
+        ctx.r3.u64 = addr + prefix;
+        reached("ExAllocatePoolTypeWithTag", ctx);
+        return;
+    }
+}
+
+REX_EXTERN(__imp__ExFreePool) {
+    KernelLock guard;
+    const u32 address = ctx.r3.u32;
+    if (!address) return;
+    if (!in_pool(address, 1)) unbound("invalid pool release", ctx);
+    const u32 first = (address - pool_base) / page;
+    const u32 bytes = pool_bytes[first];
+    const u32 prefix = bytes <= 0xfd8 ? 8 : 0;
+    const u32 pages = (bytes + prefix + page - 1) / page;
+    if (pool_owner[first] != first + 1 || address % page != prefix)
+        unbound("invalid pool allocation base", ctx);
+    if (sceKernelMunmap(guest_base + pool_base + first * page, pages * page))
+        unbound("pool unmap failed", ctx);
+    for (u32 i = first; i < first + pages; ++i) pool_owner[i] = 0;
+    pool_bytes[first] = 0;
+    reached("ExFreePool", ctx);
+}
 
 REX_EXTERN(__imp__NtAllocateVirtualMemory) {
     KernelLock guard;
@@ -960,15 +1021,109 @@ REX_EXTERN(__imp__XGetAVPack) {
     reached("XGetAVPack", ctx);
 }
 
+namespace { u8* find_event(u32 handle); }
+
+REX_EXTERN(__imp__XamUserReadProfileSettings) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    const u32 count = ctx.r7.u32;
+    const u32 output = ctx.r10.u32;
+    if (!count || count > 32 || !ctx.r8.u32 || !ctx.r9.u32 || ctx.r5.u32) {
+        ctx.r3.u64 = X_ERROR_INVALID_PARAMETER;
+        return;
+    }
+    const u8* ids = checked(ctx.r8.u32, count * 4);
+    u32 required = 8 + count * 40;
+    for (u32 i = 0; i < count; ++i) {
+        const u32 id = read_word(ids + 4 * i);
+        if ((id >> 28) == 4 || (id >> 28) == 6) required += (id >> 16) & 0xfff;
+    }
+    u8* size = checked(ctx.r9.u32, 4);
+    if (!output || read_word(size) < required) {
+        write_word(size, required);
+        ctx.r3.u64 = X_ERROR_INSUFFICIENT_BUFFER;
+        return;
+    }
+    const u32 user = ctx.r4.u32 == 0xff ? 0 : ctx.r4.u32;
+    const u32 result = user ? X_ERROR_NO_SUCH_USER : X_ERROR_SUCCESS;
+    if (!user) {
+        u8* buffer = checked(output, required);
+        std::memset(buffer, 0, required);
+        write_word(buffer, count);
+        write_word(buffer + 4, output + 8);
+        for (u32 i = 0; i < count; ++i) {
+            const u32 id = read_word(ids + i * 4);
+            u8* entry = buffer + 8 + i * 40;
+            write_word(entry + 16, id);
+            if (id >= 0x1004000c && id <= 0x1004000e) {
+                write_word(entry, 1);
+                entry[24] = 1;
+                write_word(entry + 32, id == 0x1004000e ? 100 : 0);
+            }
+        }
+    }
+    const u32 async = read_word(checked(ctx.r1.u32 + 84, 4));
+    ctx.r3.u64 = result;
+    if (async) {
+        u8* ov = checked(async, sizeof(XOVERLAPPED));
+        if (read_word(ov + 16)) unbound("profile completion callback", ctx);
+        write_word(ov + 4, 0);
+        write_word(ov + 24, result);
+        XOverlappedSetResult(ov, result);
+        if (const u32 handle = read_word(ov + 12)) {
+            u8* event = find_event(handle);
+            if (!event) unbound("invalid profile completion event", ctx);
+            write_word(event + 4, 1);
+            guard.notify();
+        }
+        ctx.r3.u64 = X_ERROR_IO_PENDING;
+    }
+    reached("XamUserReadProfileSettings", ctx);
+}
+
 REX_EXTERN(__imp__XamGetSystemVersion) {
     ctx.r3.u64 = 0;
     reached("XamGetSystemVersion", ctx);
 }
 
+namespace { u8 xnet_startup_params[13]{}; }
+
 REX_EXTERN(__imp__NetDll_XNetStartup) {
-    if (ctx.r4.u32) unbound("unsupported XNet startup parameters", ctx);
+    KernelLock guard;
+    if (ctx.r4.u32) {
+        const u8* data = checked(ctx.r4.u32, sizeof(xnet_startup_params));
+        if (data[0] != sizeof(xnet_startup_params)) {
+            ctx.r3.u64 = 10022;
+            return;
+        }
+        std::memcpy(xnet_startup_params, data, sizeof(xnet_startup_params));
+    }
     ctx.r3.u64 = 0;
     reached("NetDll_XNetStartup", ctx);
+}
+
+REX_EXTERN(__imp__NetDll_XNetGetOpt) {
+    KernelLock guard;
+    if (ctx.r4.u32 != 1 || !ctx.r6.u32) {
+        ctx.r3.u64 = 10022;
+        return;
+    }
+    u8* size = checked(ctx.r6.u32, 4);
+    if (read_word(size) < sizeof(xnet_startup_params)) {
+        write_word(size, sizeof(xnet_startup_params));
+        ctx.r3.u64 = 10040;
+        return;
+    }
+    std::memcpy(checked(ctx.r5.u32, sizeof(xnet_startup_params)), xnet_startup_params, sizeof(xnet_startup_params));
+    ctx.r3.u64 = 0;
+}
+
+REX_EXTERN(__imp__NetDll_XNetGetEthernetLinkStatus) {
+    ctx.r3.u64 = 0;
+}
+
+REX_EXTERN(__imp__NetDll_XNetCleanup) {
+    ctx.r3.u64 = 0;
 }
 
 REX_EXTERN(__imp__NetDll_WSAStartup) {
@@ -997,6 +1152,43 @@ REX_EXTERN(__imp__XGetGameRegion) {
 
 REX_EXTERN(__imp__XNotifyPositionUI) {
     reached("XNotifyPositionUI", ctx);
+}
+
+// The local player can sign in offline without a voice service or headset.
+REX_EXTERN(__imp__XamVoiceIsActiveProcess) { ctx.r3.u64 = 0; }
+REX_EXTERN(__imp__XamVoiceHeadsetPresent) { ctx.r3.u64 = 0; }
+REX_EXTERN(__imp__XamVoiceClose) { ctx.r3.u64 = 0; }
+REX_EXTERN(__imp__XamVoiceCreate) {
+    if (ctx.r5.u32) write_word(checked(ctx.r5.u32, 4), 0);
+    ctx.r3.u64 = rex::kernel::X_ERROR_ACCESS_DENIED;
+}
+
+namespace {
+constexpr u64 offline_xuid = 0xb13ebabebabebabeull;
+constexpr char offline_name[] = "User";
+}
+
+REX_EXTERN(__imp__XamUserGetXUID) {
+    using namespace rex::kernel;
+    if (!ctx.r5.u32) { ctx.r3.u64 = X_E_INVALIDARG; return; }
+    u8* out = checked(ctx.r5.u32, 8);
+    const bool found = !ctx.r3.u32 && (ctx.r4.u32 & 3);
+    write_word(out, found ? static_cast<u32>(offline_xuid >> 32) : 0);
+    write_word(out + 4, found ? static_cast<u32>(offline_xuid) : 0);
+    ctx.r3.u64 = ctx.r3.u32 >= 4 ? X_E_INVALIDARG : found ? 0 : X_E_NO_SUCH_USER;
+}
+
+REX_EXTERN(__imp__XamUserGetSigninInfo) {
+    using namespace rex::kernel;
+    if (!ctx.r5.u32) { ctx.r3.u64 = X_E_INVALIDARG; return; }
+    u8* out = checked(ctx.r5.u32, 40);
+    std::memset(out, 0, 40);
+    if (ctx.r3.u32) { ctx.r3.u64 = X_E_NO_SUCH_USER; return; }
+    write_word(out, static_cast<u32>(offline_xuid >> 32));
+    write_word(out + 4, static_cast<u32>(offline_xuid));
+    write_word(out + 12, 1);
+    std::memcpy(out + 24, offline_name, sizeof(offline_name));
+    ctx.r3.u64 = 0;
 }
 
 REX_EXTERN(__imp__XamUserGetSigninState) {
@@ -1137,6 +1329,25 @@ REX_EXTERN(__imp__XexLoadImage) {
         ctx.r3.u64 = 0;
     }
     reached("XexLoadImage", ctx);
+}
+
+REX_EXTERN(__imp__XexGetModuleHandle) {
+    KernelLock guard;
+    u32 handle = 0;
+    if (!ctx.r3.u32) {
+        handle = read_word(base + loader_slot);
+    } else {
+        char name[32]{};
+        for (unsigned i = 0; i < sizeof(name) - 1; ++i) {
+            name[i] = *checked(ctx.r3.u32 + i, 1);
+            if (!name[i]) break;
+        }
+        if (!strcasecmp(name, "xam.xex")) handle = xam_module;
+        else if (!strcasecmp(name, "default.xex")) handle = read_word(base + loader_slot);
+    }
+    write_word(checked(ctx.r4.u32, 4), handle);
+    ctx.r3.u64 = handle ? 0 : rex::kernel::X_ERROR_NOT_FOUND;
+    reached("XexGetModuleHandle", ctx);
 }
 
 REX_EXTERN(__imp__XexGetProcedureAddress) {
@@ -1748,6 +1959,7 @@ void* run_vblank(void*) {
 }
 
 #include "orbis-video.inc"
+#include "orbis-edram.inc"
 
 void write_xenos_register(u32 reg, u32 value) {
     using rex::xenos::Register;
@@ -1977,6 +2189,15 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     static unsigned clipped;
                     if (++clipped <= 3) trace("OTOMEDIUS XENOS CLIPPED DRAW count=%u", clipped);
                     break;
+                }
+                if (mode == 6) {
+                    auto reg = [](Register r) { return xenos_registers[static_cast<u32>(r)]; };
+                    if (draw.prim_type == PrimitiveType::kRectangleList && draw.num_indices == 3 &&
+                        draw.source_select == SourceSelect::kAutoIndex && resolve_color_surface()) break;
+                    trace("OTOMEDIUS RESOLVE control=%08x dest=%08x info=%08x pitch=%08x clear=%08x depth=%08x window=%08x..%08x offset=%08x",
+                          reg(Register::RB_COPY_CONTROL), reg(Register::RB_COPY_DEST_BASE), reg(Register::RB_COPY_DEST_INFO),
+                          reg(Register::RB_COPY_DEST_PITCH), reg(Register::RB_COLOR_CLEAR), reg(Register::RB_DEPTH_INFO),
+                          reg(Register::PA_SC_WINDOW_SCISSOR_TL), reg(Register::PA_SC_WINDOW_SCISSOR_BR), reg(Register::PA_SC_WINDOW_OFFSET));
                 }
                 trace("OTOMEDIUS XENOS GEOMETRY primitive=%u source=%u indices=%u surface=%08x target=%08x scissor=%08x..%08x",
                       static_cast<u32>(draw.prim_type), static_cast<u32>(draw.source_select), draw.num_indices,

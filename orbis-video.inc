@@ -88,7 +88,9 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
     }
     if (sceVideoOutSubmitFlip(scanout.port, index, ORBIS_VIDEO_OUT_FLIP_VSYNC, ++scanout.frame) < 0)
         stop("Orbis VideoOut flip failed");
-    if (scanout.frame <= 3) {
+    static bool seen_color;
+    if (scanout.frame <= 3 || (colored && !seen_color)) {
         trace("OTOMEDIUS VIDEOOUT FLIP frame=%u %ux%u nonblack=%u", scanout.frame, width, height, colored);
+        seen_color |= colored != 0;
     }
 }

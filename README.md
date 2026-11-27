@@ -90,9 +90,11 @@ färgskrivning aktiverad. Triangelremsan med fyra hörn och den följande
 rektangelkopieringen har tomt klippområde. Porten hanterar dessa kommandon
 och spelets första bildväxling når VideoOut i shadPS4. Den presenterade
 720p-bufferten innehöll noll färgade pixlar. Efter filinläsning och den
-första kontrollavläsningen köar spelet nästa bild. Grafikprocessorn kommer
-förbi sin minnesväntan och når en EDRAM-kopiering med ett icke-tomt
-klippområde. Den kopieringen och synligt spelinnehåll återstår.
+första kontrollavläsningen kopierar porten en 1280 × 720-yta från
+Xenos EDRAM till spelets textur i grafikminnet. shadPS4 presenterar även
+den andra bufferten. Båda buffertarna var svarta. Kopieringen använder
+klippområdet, färgkanalernas ordning och Xenos kaklade texturlayout.
+Synligt spelinnehåll och styrning under spel återstår.
 
 VideoOut-vägen för `PM4_XE_SWAP` kopierar en 720p RGBA8-yta till två
 Orbis-buffertar och avkodar Xenos tiling när ytan använder det. Ett separat
