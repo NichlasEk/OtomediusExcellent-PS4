@@ -32,7 +32,7 @@ awk '
   FNR != NR && /^__imp__[a-zA-Z0-9_]+ U / && !defined[$1] {
       printf "REX_EXTERN(%s) { unbound(\"%s\", ctx); }\n", $1, $1
   }
-' <(cat "$source" titles/otomedius-excellent/orbis-{audio,files,pad}.inc) \
+' <(cat "$source" titles/otomedius-excellent/orbis-{audio,files,pad,storage}.inc) \
     "$obj/unresolved.txt" > "$out/unbound.inc"
 # The SDK file also contains host-only std::format helpers. Compile its standalone
 # Xbox error conversion namespace against the Orbis C++ library.

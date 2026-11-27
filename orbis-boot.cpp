@@ -2156,6 +2156,7 @@ REX_EXTERN(__imp__XAudioGetSpeakerConfig) {
 }
 
 #include "orbis-audio.inc"
+#include "orbis-storage.inc"
 #include "orbis-files.inc"
 #include "orbis-pad.inc"
 
@@ -2568,34 +2569,22 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         MovieSampler movie;
                         if (movie.bind() && draw_solid_rect(false,&movie)) break;
                     }
-                    bool sprite_quad = draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
-                                       draw.source_select == SourceSelect::kAutoIndex;
-                    if (draw.prim_type == PrimitiveType::kTriangleList && draw.num_indices == 6 &&
-                        draw.source_select == SourceSelect::kDMA && draw.index_size == IndexFormat::kInt32 && payload == index+2) {
-                        reg::VGT_DMA_SIZE dma{};
-                        dma.value = stream.word(index+2);
-                        const u8* indices = gpu_memory(stream.word(index+1) & ~3u,24);
-                        unsigned masks[2]{};
-                        if (indices && dma.num_words >= 6) {
-                            for (unsigned i=0;i<6;++i) {
-                                u32 raw;
-                                std::memcpy(&raw,indices+i*4,4);
-                                const u32 v=GPUSwap(raw,dma.swap_mode);
-                                if (v>=4) break;
-                                masks[i/3] |= 1u << v;
-                            }
-                            const unsigned shared = masks[0]&masks[1];
-                            sprite_quad = std::popcount(masks[0])==3 && std::popcount(masks[1])==3 &&
-                                          (shared==6 || shared==9);
-                        }
-                    }
-                    if (mode == 4 && sprite_quad && xenos_shaders[1].hash == 0x53b38b50a59b6c3cull &&
+                    const bool sprite_strip = draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
+                                              draw.source_select == SourceSelect::kAutoIndex;
+                    const bool sprite_list = draw.prim_type == PrimitiveType::kTriangleList &&
+                                             draw.source_select == SourceSelect::kDMA && payload == index+2;
+                    if (mode == 4 && (sprite_strip || sprite_list) && xenos_shaders[1].hash == 0x53b38b50a59b6c3cull &&
                         (xenos_shaders[0].hash == 0xfd61825076b3f98aull || xenos_shaders[0].hash == 0x2ea75db71d86aca8ull) &&
                         xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
                         TextureSampler sampler;
                         if (sampler.bind(0)) {
                             sampler.prepare();
-                            if (draw_solid_rect(false, &sampler)) break;
+                            if (sprite_strip && draw_solid_rect(false,&sampler)) break;
+                            if (sprite_list) {
+                                reg::VGT_DMA_SIZE dma{};
+                                dma.value = stream.word(index+2);
+                                if (draw_indexed_sprites(stream.word(index+1),draw.num_indices,draw.index_size,dma,sampler)) break;
+                            }
                         }
                     }
                     trace("OTOMEDIUS TEX bool=%08x fetch=%08x,%08x,%08x,%08x,%08x,%08x first=%u",

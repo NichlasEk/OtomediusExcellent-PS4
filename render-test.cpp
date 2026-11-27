@@ -123,6 +123,26 @@ int main() {
     memcpy(memory + 512, sprite, sizeof(sprite));
     assert(draw_solid_rect(false, &sampler));
     assert(edram_sample(20, 2, 0, 3, false) == 0xff0000ff && edram_sample(20, 2, 7, 3, false) == 0xff00ff00);
+    float batch[8][7];
+    std::memcpy(batch,sprite,sizeof(sprite));
+    std::memcpy(batch+4,sprite,sizeof(sprite));
+    for (unsigned i=4; i<8; ++i) batch[i][0] += 8;
+    std::memcpy(memory+512,batch,sizeof(batch));
+    color.size = 56;
+    std::memcpy(xenos_registers+unsigned(Register::SHADER_CONSTANT_FETCH_31_4),&color,sizeof(color));
+    for (bool wide : {false,true}) {
+        const u32 ids[]{0,1,2,2,1,3,4,5,6,6,5,7};
+        for (unsigned i=0;i<12;++i) {
+            if (wide) { const u32 v=__builtin_bswap32(ids[i]); std::memcpy(memory+2048+4*i,&v,4); }
+            else { const u16 v=__builtin_bswap16(u16(ids[i])); std::memcpy(memory+2048+2*i,&v,2); }
+        }
+        reg::VGT_DMA_SIZE dma{};
+        dma.num_words = 12;
+        dma.swap_mode = wide ? Endian::k8in32 : Endian::k8in16;
+        edram_sample(20,2,15,3,false) = 0;
+        assert(draw_indexed_sprites(2048,12,wide ? IndexFormat::kInt32 : IndexFormat::kInt16,dma,sampler));
+        assert(edram_sample(20,2,15,3,false) == 0xff00ff00);
+    }
     puts("bilinear sampling, vertex color and textured rectangle passed");
 
     texture.format = TextureFormat::k_DXT1;

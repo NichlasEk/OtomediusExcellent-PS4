@@ -4,6 +4,7 @@ struct GuestFile {
     int fd;
     u64 length;
     u64 position;
+    bool writable;
     bool movie;
     unsigned read_count;
 };
@@ -17,7 +18,7 @@ GuestFile* find_file(u32 handle) {
     return nullptr;
 }
 
-bool game_file_path(u32 attributes, char (&path)[512]) {
+bool guest_file_path(u32 attributes, char (&path)[512], bool& save) {
     constexpr char mount[] = "/otodata/";
     constexpr char prefix[] = "GAME:\\";
     const u8* object = checked(attributes, 12);
@@ -25,16 +26,23 @@ bool game_file_path(u32 attributes, char (&path)[512]) {
     if (root && root != 0xfffffffd) return false;
     const u8* string = checked(read_word(object + 4), 8);
     const u16 length = read_short(string);
-    if (length < sizeof(prefix) || length > read_short(string + 2) ||
-        length + sizeof(mount) - sizeof(prefix) >= sizeof(path)) return false;
-    const char* source = reinterpret_cast<const char*>(checked(read_word(string + 4), length));
-    if (strncasecmp(source, prefix, sizeof(prefix) - 1)) return false;
-    std::memcpy(path, mount, sizeof(mount) - 1);
-    unsigned output = sizeof(mount) - 1;
+    if (!length || length > read_short(string + 2)) return false;
+    const char* source = reinterpret_cast<const char*>(checked(read_word(string+4),length));
+    const char* colon = static_cast<const char*>(std::memchr(source,':',length));
+    if (!colon || colon+1 >= source+length || (colon[1] != '\\' && colon[1] != '/')) return false;
+    const unsigned prefix_len = colon-source;
+    const auto* mounted = find_save_mount(source,prefix_len);
+    save = mounted != nullptr;
+    if (!save && (prefix_len != 4 || strncasecmp(source,prefix,4))) return false;
+    const char* directory = save ? mounted->path : mount;
+    unsigned output = std::strlen(directory);
+    if (output+length+1 >= sizeof(path)) return false;
+    std::memcpy(path,directory,output);
+    if (path[output-1] != '/') path[output++] = '/';
     unsigned component = output;
-    for (unsigned i = sizeof(prefix) - 1; i < length; ++i) {
+    for (unsigned i = prefix_len+2; i < length; ++i) {
         const unsigned char ch = source[i];
-        if (ch < 32 || ch == ':') return false;
+        if (ch < 32 || ch == ':' || (save && output == component && ch == '.')) return false;
         if (ch == '\\' || ch == '/') {
             if (output == component || (output == component + 1 && path[component] == '.') ||
                 (output == component + 2 && path[component] == '.' && path[component + 1] == '.'))
@@ -69,10 +77,11 @@ REX_EXTERN(__imp__NtCreateFile) {
     char path[512];
     u32 status = X_STATUS_SUCCESS;
     const bool write_access = (access & 0x500d0116) != 0;
-    if (write_access || disposition != 1) {
-        status = X_STATUS_ACCESS_DENIED;
-    } else if (!game_file_path(ctx.r5.u32, path)) {
+    bool save = false;
+    if (!guest_file_path(ctx.r5.u32,path,save)) {
         status = X_STATUS_OBJECT_NAME_INVALID;
+    } else if ((!save && (write_access || disposition != 1)) || disposition > 5) {
+        status = X_STATUS_ACCESS_DENIED;
     } else {
         GuestFile* slot = nullptr;
         for (auto& file : guest_files) {
@@ -84,7 +93,9 @@ REX_EXTERN(__imp__NtCreateFile) {
         if (!slot) {
             status = X_STATUS_NO_MEMORY;
         } else {
-            const int fd = sceKernelOpen(path, O_RDONLY, 0);
+            constexpr int modes[]{O_CREAT|O_TRUNC,0,O_CREAT|O_EXCL,O_CREAT,O_TRUNC,O_CREAT|O_TRUNC};
+            const int flags = save ? (write_access ? O_RDWR : O_RDONLY) | O_NOFOLLOW | modes[disposition] : O_RDONLY;
+            const int fd = sceKernelOpen(path, flags, save ? 0600 : 0);
             // Keep the file length in bytes. The SDK's libc stat layout and the
             // kernel ABI used by shadPS4 disagree on the offset of st_size.
             // Reads use pread, so seeking does not change the guest file position.
@@ -92,14 +103,15 @@ REX_EXTERN(__imp__NtCreateFile) {
             OrbisKernelStat stat_info{};
             if (fd < 0) {
                 trace("OTOMEDIUS FILE open error=%08x path=%s\n", static_cast<u32>(fd), path);
-                status = static_cast<u32>(fd) == ORBIS_KERNEL_ERROR_ENOENT ? X_STATUS_OBJECT_NAME_NOT_FOUND :
+                status = static_cast<u32>(fd) == ORBIS_KERNEL_ERROR_EEXIST ? X_STATUS_OBJECT_NAME_COLLISION :
+                         static_cast<u32>(fd) == ORBIS_KERNEL_ERROR_ENOENT ? X_STATUS_OBJECT_NAME_NOT_FOUND :
                                                                           X_STATUS_ACCESS_DENIED;
             } else if (end < 0 || sceKernelFstat(fd, &stat_info) < 0 || !S_ISREG(stat_info.st_mode)) {
                 sceKernelClose(fd);
                 status = X_STATUS_OBJECT_NAME_INVALID;
             } else {
                 const auto* extension = std::strrchr(path, '.');
-                *slot = {next_handle, fd, static_cast<u64>(end), 0,
+                *slot = {next_handle, fd, static_cast<u64>(end), 0, save && write_access,
                          extension && !strcasecmp(extension,".wmv"), 0};
                 next_handle += 4;
                 write_word(handle, slot->handle);
@@ -187,6 +199,49 @@ REX_EXTERN(__imp__NtReadFile) {
     reached("NtReadFile", ctx);
 }
 
+REX_EXTERN(__imp__NtWriteFile) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    auto* file = find_file(ctx.r3.u32);
+    auto* event = ctx.r4.u32 ? find_event(ctx.r4.u32) : nullptr;
+    u32 status = X_STATUS_INVALID_HANDLE, bytes = 0;
+    if (ctx.r5.u32 & ~1u) unbound("unsupported save completion callback",ctx);
+    if (file && (!ctx.r4.u32 || event)) {
+        status = X_STATUS_ACCESS_DENIED;
+        if (file->writable) {
+            u64 offset = file->position;
+            if (ctx.r10.u32) {
+                const auto* p = checked(ctx.r10.u32,8);
+                const u64 requested = (u64(read_word(p)) << 32) | read_word(p+4);
+                if (requested == UINT64_MAX) offset = file->length;
+                else if (requested != UINT64_MAX-1) offset = requested;
+            }
+            const u32 length = ctx.r9.u32;
+            const auto n = length ? static_cast<ssize_t>(sceKernelPwrite(file->fd,checked(ctx.r8.u32,length),length,offset)) : 0;
+            status = n < 0 ? X_STATUS_UNSUCCESSFUL : X_STATUS_SUCCESS;
+            if (n >= 0) {
+                bytes = u32(n);
+                file->position = offset+bytes;
+                file->length = std::max(file->length,file->position);
+            }
+        }
+    }
+    file_result(ctx.r7.u32,status,bytes);
+    if (event) { write_word(event+4,1); guard.notify(); }
+    ctx.r3.u64 = status;
+    reached("NtWriteFile",ctx);
+}
+
+REX_EXTERN(__imp__NtFlushBuffersFile) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    auto* file = find_file(ctx.r3.u32);
+    const u32 result = !file ? X_STATUS_INVALID_HANDLE : sceKernelFsync(file->fd) ? X_STATUS_UNSUCCESSFUL : X_STATUS_SUCCESS;
+    file_result(ctx.r4.u32,result,0);
+    ctx.r3.u64 = result;
+    reached("NtFlushBuffersFile",ctx);
+}
+
 REX_EXTERN(__imp__NtClearEvent) {
     KernelLock guard;
     u8* event = find_event(ctx.r3.u32);
@@ -216,6 +271,7 @@ REX_EXTERN(__imp__NtClose) {
         reached("NtClose", ctx);
         return;
     }
+    if (close_content_enum(handle)) { ctx.r3.u64 = 0; return; }
     if (auto* worker = find_worker(handle)) {
         worker->handle_closed = true;
         ctx.r3.u64 = 0;

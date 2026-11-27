@@ -1,7 +1,7 @@
 // Position (float3, W=1) and an interpolated float4 color from vertex fetch register 0 (vf95 in the
 // disassembly).
 template<typename Sampler = TextureSampler>
-bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nullptr) {
+bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nullptr, u32 vertex_offset = 0) {
     using namespace rex::xenos;
     auto reg_word = [](Register reg) { return xenos_registers[static_cast<u32>(reg)]; };
     const bool quad = null_texture_quad || sampler;
@@ -26,7 +26,7 @@ bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nu
                 xenos_registers + static_cast<u32>(quad ? Register::SHADER_CONSTANT_FETCH_31_4
                                                         : Register::SHADER_CONSTANT_FETCH_00_0),
                 sizeof(fetch));
-    const u32 first = reg_word(Register::VGT_INDX_OFFSET);
+    const u64 first = u64(reg_word(Register::VGT_INDX_OFFSET)) + vertex_offset;
     constexpr bool movie = std::is_same_v<Sampler, MovieSampler>;
     const unsigned count_vertices = quad ? 4 : 3;
     const unsigned fetched = movie ? 6 : count_vertices;
@@ -260,5 +260,36 @@ bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nu
     static unsigned count;
     if (++count <= 4)
         trace("OTOMEDIUS COLOR RECT %d,%d..%d,%d", x.first, y.first, x.second, y.second);
+    return true;
+}
+
+bool draw_indexed_sprites(u32 address, u32 count, rex::xenos::IndexFormat format,
+                          rex::xenos::reg::VGT_DMA_SIZE dma, const TextureSampler& sampler) {
+    using namespace rex::xenos;
+    const bool wide = format == IndexFormat::kInt32;
+    if (count % 6 || count > dma.num_words) return false;
+    const u8* indices = gpu_memory(address & ~3u,count*(wide ? 4 : 2));
+    if (!indices) return false;
+    for (unsigned i=0; i<count; i+=6) {
+        u32 vertices[6];
+        for (unsigned j=0; j<6; ++j) {
+            const unsigned offset = (i+j)*(wide ? 4 : 2);
+            u32 raw;
+            std::memcpy(&raw,indices+(offset & ~3u),4);
+            const u32 value = GPUSwap(raw,dma.swap_mode);
+            vertices[j] = wide ? value : (value >> (8*(offset & 2))) & 65535;
+        }
+        const u32 base = *std::min_element(vertices,vertices+6);
+        unsigned masks[2]{};
+        for (unsigned j=0; j<6; ++j) {
+            const u32 v = vertices[j]-base;
+            if (v >= 4) return false;
+            masks[j/3] |= 1u<<v;
+        }
+        const unsigned shared = masks[0]&masks[1];
+        if (std::popcount(masks[0]) != 3 || std::popcount(masks[1]) != 3 ||
+            (shared != 6 && shared != 9) || !draw_solid_rect(false,&sampler,base))
+            return false;
+    }
     return true;
 }
