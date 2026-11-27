@@ -1,7 +1,7 @@
 // Position (float3, W=1) and an interpolated float4 color from vertex fetch register 0 (vf95 in the
 // disassembly).
 template<typename Sampler = TextureSampler>
-bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nullptr, u32 vertex_offset = 0) {
+bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nullptr, u32 vertex_offset = 0, bool use_vertex_color = true) {
     using namespace rex::xenos;
     auto reg_word = [](Register reg) { return xenos_registers[static_cast<u32>(reg)]; };
     const bool quad = null_texture_quad || sampler;
@@ -64,7 +64,7 @@ bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nu
         if (quad && !movie && std::bit_cast<float>(word(3)) != 1.f)
             return false;
         if (sampler) {
-            const u32 color = movie ? UINT32_MAX : word(4);
+            const u32 color = movie || !use_vertex_color ? UINT32_MAX : word(4);
             constexpr unsigned shift[]{16, 8, 0, 24};
             for (unsigned c = 0; c < 4; ++c)
                 vertex[i][3 + c] = float((color >> shift[c]) & 255) / 255.f;
@@ -164,6 +164,31 @@ bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nu
             depth_word = z == 1.f ? 0xf0000000 : 0;
         } else
             return false;
+    }
+    // A one-to-one scene resolve samples texel centers. Transfer groups of four
+    // pixels, which are contiguous in both the texture and EDRAM tile layouts.
+    if constexpr (std::is_same_v<Sampler, TextureSampler>) {
+        if (sampler && sampler->bytes && !use_vertex_color && sx == 1 && sy == 1 &&
+            mask == UINT32_MAX && blend == 0x10001 && !depth.z_enable && !depth.z_write_enable &&
+            !depth.stencil_enable && !control.alpha_test_enable && sampler->fetch.tiled &&
+            sampler->fetch.format == TextureFormat::k_8_8_8_8 && !sampler->origin_x && !sampler->origin_y &&
+            sampler->fetch.endianness == Endian::k8in32 && sampler->fetch.swizzle == REXGPU_SWIZZLE(B,G,R,A) &&
+            px[0] == 0 && py[0] == 0 && px[1] == sampler->width && py[2] == sampler->height &&
+            px[2] == 0 && py[1] == 0 && !((x.first | x.second) & 3) &&
+            uv[0][0] == (0.5f-center)/px[1] && uv[0][1] == (0.5f-center)/py[2] &&
+            uv[1][0] == 1.f+uv[0][0] && uv[2][1] == 1.f+uv[0][1]) {
+            using Bytes = u8 __attribute__((ext_vector_type(16)));
+            for (int row = y.first; row < y.second; ++row) {
+                for (int col = x.first; col < x.second; col += 4) {
+                    Bytes data;
+                    std::memcpy(&data, sampler->bytes + scanout_tile_offset(col,row,sampler->pitch), sizeof(data));
+                    // Byte-swap each word, then exchange red and blue.
+                    data = __builtin_shufflevector(data,data,1,2,3,0,5,6,7,4,9,10,11,8,13,14,15,12);
+                    std::memcpy(&edram_sample(target.color_base,tiles,col,row,false), &data, sizeof(data));
+                }
+            }
+            return true;
+        }
     }
     // An unbound texture supplies (0,0,0,0). Alpha blends therefore preserve
     // every destination channel, while the unblended postprocess overwrites it.

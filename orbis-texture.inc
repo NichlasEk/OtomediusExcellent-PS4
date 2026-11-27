@@ -7,14 +7,16 @@ struct TextureSampler {
     u32 storage_bytes = 0;
     unsigned width = 0, height = 0, pitch = 0, log_bytes = 2, block_size = 1, origin_x = 0, origin_y = 0;
 
-    bool bind(unsigned slot) {
+    bool bind(unsigned slot, bool allow_invalid = false) {
         using namespace rex::xenos;
         std::memcpy(&fetch,
                     xenos_registers + static_cast<unsigned>(Register::SHADER_CONSTANT_FETCH_00_0) + slot * 6,
                     sizeof(fetch));
-        if (fetch.type == FetchConstantType::kInvalidTexture)
+        const bool mapped_invalid = allow_invalid && fetch.type == FetchConstantType::kInvalidTexture &&
+                                    fetch.base_address && fetch.pitch && gpu_memory(fetch.base_address << 12, 1);
+        if (fetch.type == FetchConstantType::kInvalidTexture && !mapped_invalid)
             return true;
-        if (fetch.type != FetchConstantType::kTexture ||
+        if ((!mapped_invalid && fetch.type != FetchConstantType::kTexture) ||
             (fetch.format != TextureFormat::k_8 && fetch.format != TextureFormat::k_8_8_8_8 && fetch.format != TextureFormat::k_DXT1 &&
              fetch.format != TextureFormat::k_DXT2_3 && fetch.format != TextureFormat::k_DXT4_5) ||
             fetch.stacked || fetch.exp_adjust || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
@@ -198,6 +200,7 @@ struct TextureSampler {
             const auto lower = bottom[left] + (bottom[right]-bottom[left])*x;
             return upper + (lower-upper)*y;
         }
+        if (x == 0 && y == 0) return texel(col,row);
         const auto a = texel(col, row), b = texel(col + 1, row), c = texel(col, row + 1),
                    d = texel(col + 1, row + 1);
         return (a + (b - a) * x) * (1.f - y) + (c + (d - c) * x) * y;

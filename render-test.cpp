@@ -132,6 +132,47 @@ int main() {
     memcpy(memory + 512, sprite, sizeof(sprite));
     assert(draw_solid_rect(false, &sampler));
     assert(edram_sample(20, 2, 0, 3, false) == 0xff0000ff && edram_sample(20, 2, 7, 3, false) == 0xff00ff00);
+    // The scene resolve supplies UV and position only. The unused color word can be zero.
+    for (auto &v : sprite) v[4] = 0;
+    memcpy(memory + 512, sprite, sizeof(sprite));
+    auto resolved = texture;
+    resolved.type = FetchConstantType::kInvalidTexture;
+    auto* descriptor = xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_00_0);
+    memcpy(descriptor, &resolved, sizeof(resolved));
+    TextureSampler unbound, scene;
+    assert(unbound.bind(0) && !unbound.bytes);
+    assert(scene.bind(0, true) && scene.bytes);
+    edram_sample(20,2,7,3,false) = 0;
+    assert(draw_solid_rect(false, &scene, 0, false));
+    assert(edram_sample(20,2,7,3,false) == 0xff00ff00);
+    // Exercise the aligned one-to-one transfer with the title's byte and channel order.
+    resolved.base_address = 10;
+    resolved.tiled = 1;
+    resolved.endianness = Endian::k8in32;
+    resolved.swizzle = REXGPU_SWIZZLE(B,G,R,A);
+    resolved.size_2d.width = resolved.size_2d.height = 7;
+    memcpy(descriptor, &resolved, sizeof(resolved));
+    TextureSampler tiled_scene;
+    assert(tiled_scene.bind(0,true));
+    const float half_offset = xenos_reg<reg::PA_SU_VTX_CNTL>().pix_center == PixelCenter::kD3DZero ? 0.0625f : 0.f;
+    for (auto &v : sprite) { v[5] += half_offset; v[6] += half_offset; }
+    memcpy(memory+512,sprite,sizeof(sprite));
+    for (unsigned y=0; y<8; ++y)
+        for (unsigned x=0; x<8; ++x) {
+            const u32 raw = 0x7a000034 | (x << 8) | (y << 16);
+            memcpy(memory+(resolved.base_address << 12)+scanout_tile_offset(x,y,32), &raw, 4);
+        }
+    assert(draw_solid_rect(false,&tiled_scene,0,false));
+    for (unsigned y=0; y<8; ++y)
+        for (unsigned x=0; x<8; ++x)
+            assert(edram_sample(20,2,x,y,false) == (0x347a0000 | (y << 8) | x));
+    for (auto &v : sprite) { v[5] -= half_offset; v[6] -= half_offset; }
+    resolved.base_address = 0;
+    memcpy(descriptor, &resolved, sizeof(resolved));
+    TextureSampler empty;
+    assert(empty.bind(0, true) && !empty.bytes);
+    memcpy(descriptor, &texture, sizeof(texture));
+    for (auto &v : sprite) v[4] = std::bit_cast<float>(UINT32_MAX);
     float batch[8][7];
     std::memcpy(batch,sprite,sizeof(sprite));
     std::memcpy(batch+4,sprite,sizeof(sprite));

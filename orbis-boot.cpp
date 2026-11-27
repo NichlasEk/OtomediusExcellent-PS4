@@ -2563,14 +2563,22 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     const bool textured = xenos_shaders[0].hash != 0x539ea9e08aa83f0cull;
                     TextureFetch tf{};
                     std::memcpy(&tf,xenos_registers+static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0),sizeof(tf));
-                    // ReXGlue samples zero for invalid texture fetch constants. Both branches
-                    // of this postprocess shader then export zero to render target zero.
-                    const bool null_filter =
-                        (xenos_shaders[0].hash == 0x66968c1b3699246dull && xenos_shaders[1].hash == 0x7dcfaaa9cc694425ull) ||
-                        (xenos_shaders[0].hash == 0x32b05e30de97427aull && xenos_shaders[1].hash == 0xdbcb35c62c32a0bdull);
+                    const bool scene_filter = xenos_shaders[0].hash == 0x66968c1b3699246dull &&
+                                              xenos_shaders[1].hash == 0x7dcfaaa9cc694425ull;
+                    const bool bloom_filter = xenos_shaders[0].hash == 0x32b05e30de97427aull &&
+                                              xenos_shaders[1].hash == 0xdbcb35c62c32a0bdull;
                     if (mode == 4 && draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
-                        draw.source_select == SourceSelect::kAutoIndex && null_filter && tf.type == FetchConstantType::kInvalidTexture &&
-                        xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15 && draw_solid_rect(true)) break;
+                        draw.source_select == SourceSelect::kAutoIndex &&
+                        xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
+                        if (scene_filter && tf.base_address && tf.pitch) {
+                            TextureSampler scene;
+                            // Present the shader's center sample. The edge-directed
+                            // antialiasing branch still needs a native implementation.
+                            if (scene.bind(0, true) && scene.bytes && draw_solid_rect(false,&scene,0,false)) break;
+                        }
+                        if ((bloom_filter || (scene_filter && !tf.base_address)) &&
+                            tf.type == FetchConstantType::kInvalidTexture && draw_solid_rect(true)) break;
+                    }
                     if (mode == 4 && xenos_shaders[0].hash == 0x2ea75db71d86aca8ull &&
                         xenos_shaders[1].hash == 0xe5fdb6117ef9aeeeull &&
                         xenos_reg<reg::RB_BLENDCONTROL>().value == 0x01060106 &&

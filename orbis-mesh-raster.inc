@@ -136,7 +136,11 @@ template <class PixelStage> bool raster_mesh_triangle(const MeshVertex (&v)[3], 
                     w /= sum;
             }
             auto *temps = ps.GetTempRegisters();
-            for (unsigned j = 0; j < 16; ++j)
+            constexpr unsigned varyings = [] {
+                if constexpr (requires { PixelStage::varying_count; }) return PixelStage::varying_count;
+                else return 16u;
+            }();
+            for (unsigned j = 0; j < varyings; ++j)
                 for (unsigned c = 0; c < 4; ++c)
                     temps[j * 4 + c] = weight[0] * v[0].varyings[j][c] + weight[1] * v[1].varyings[j][c] +
                                        weight[2] * v[2].varyings[j][c];
