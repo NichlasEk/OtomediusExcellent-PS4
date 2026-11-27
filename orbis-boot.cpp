@@ -2612,7 +2612,8 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     }
                     const bool indexed_material =
                         (xenos_shaders[0].hash == 0x9ad1b357a2eba08full && xenos_shaders[1].hash == 0xfae4b99e277848deull) ||
-                        (xenos_shaders[0].hash == 0x2f27433c74ff92aaull && xenos_shaders[1].hash == 0x39f9d06bc798d164ull);
+                        (xenos_shaders[0].hash == 0x2f27433c74ff92aaull && xenos_shaders[1].hash == 0x39f9d06bc798d164ull) ||
+                        (xenos_shaders[0].hash == 0x8a1c9e502f5da0e5ull && xenos_shaders[1].hash == 0x7e5b32412ea3cd1bull);
                     if (sprite_list && mode == 4 && indexed_material) {
                         reg::VGT_DMA_SIZE dma{};
                         dma.value = stream.word(index+2);

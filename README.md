@@ -124,7 +124,11 @@ När vapenvalet bekräftades sparade spelet den första upplåsningen i den loka
 profilen och började läsa effektfilerna för första banan. JPEG-läsarens felväg använder Xbox-körmiljöns
 `setjmp` och `longjmp`. Manifestet identifierar båda funktionerna så att
 ReXGlue återställer PPC-register och Orbis-anropsstack tillsammans.
-I shadPS4 passerade spelet den första effektfilen och läste vidare på banan.
+I shadPS4 öppnades 187 olika effektfiler och fiendemodeller för banan.
+Mesh-renderaren kör nu även första banans första observerade kombination av vertex-
+och pixelshader. Nästa stopp är ett indexerat anrop med 3 660 index, vertexshader
+`1639c29e6440a3d3` och pixelshader `fb09318d7970ff0e`. Senaste laddningsbilden
+finns i `build/otomedius-shad-first-stage-loading.png`.
 Flygning och skott återstår att verifiera. Vapenvalets 3D-scen körde i cirka 1–1,5 bilder/s.
 Skärmdumpar ligger i `build/otomedius-shad-main-menu.png`,
 `build/otomedius-shad-level-select.png` och `build/otomedius-shad-weapon-select.png`.
