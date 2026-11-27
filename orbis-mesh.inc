@@ -307,6 +307,113 @@ struct StageUberPixel {
     }
 };
 
+// Native implementation of stage environment pixel shader fb09318d7970ff0e.
+struct StageEnvPixel {
+    static constexpr unsigned varying_count = 6;
+    float input[varying_count * 4]{};
+    MeshColors* colors{};
+    float c0[3]{}, c1[4]{}, c2w{}, c3w{}, c4x{}, c5x{}, c6z{}, c254[4]{}, c255x{};
+    rex::xenos::ucode::TextureFetchInstruction fetch4{}, fetch7{}, fetch8{}, fetch9{}, fetch10{};
+
+    explicit StageEnvPixel(const u32* program) {
+        std::memcpy(&fetch4, program + 4 * 3, sizeof(fetch4));
+        std::memcpy(&fetch7, program + 7 * 3, sizeof(fetch7));
+        std::memcpy(&fetch8, program + 8 * 3, sizeof(fetch8));
+        std::memcpy(&fetch9, program + 9 * 3, sizeof(fetch9));
+        std::memcpy(&fetch10, program + 10 * 3, sizeof(fetch10));
+        const auto range = xenos_reg<rex::xenos::reg::SQ_PS_CONST>();
+        auto load_c = [&](unsigned i, float* dst, unsigned n = 4) {
+            if (i <= range.size && range.base + i < 512)
+                std::memcpy(dst, xenos_registers + unsigned(rex::xenos::Register::SHADER_CONSTANT_000_X) +
+                            4 * (range.base + i), n * sizeof(float));
+        };
+        float tmp[4]{};
+        load_c(0, c0, 3);
+        load_c(1, c1, 4);
+        load_c(2, tmp); c2w = tmp[3];
+        load_c(3, tmp); c3w = tmp[3];
+        load_c(4, tmp); c4x = tmp[0];
+        load_c(5, tmp); c5x = tmp[0];
+        load_c(6, tmp); c6z = tmp[2];
+        load_c(254, c254, 4);
+        load_c(255, tmp); c255x = tmp[0];
+    }
+    float* GetTempRegisters() { return input; }
+    void SetExportSink(MeshColors* output) { colors = output; }
+
+    static inline float dmul(float a, float b) { return (a != 0.f && b != 0.f) ? a * b : 0.f; }
+    static inline float dmax(float a, float b) { return std::isgreaterequal(a, b) ? a : b; }
+
+    void Execute() {
+        float r0[4], r1[4], r2[4], r3[4], r4[4], r5[4];
+        std::memcpy(r0, input + 0, 16);
+        std::memcpy(r1, input + 4, 16);
+        std::memcpy(r2, input + 8, 16);
+        std::memcpy(r3, input + 12, 16);
+        std::memcpy(r4, input + 16, 16);
+        std::memcpy(r5, input + 20, 16);
+
+        float t0[4]{};
+        read_mesh_texture(fetch4, r0, t0);
+        r0[2] = t0[3];
+        r1[2] = dmul(r4[0], c6z);
+        r1[3] = dmul(r4[1], c6z);
+        r0[0] = dmul(r1[2], r0[2]) + r0[0];
+        r0[1] = dmul(r1[3], r0[2]) + r0[1];
+
+        float r6[4]{}, r4t[4]{}, r7[4]{}, t1[4]{};
+        read_mesh_texture(fetch7, r1, r6);
+        read_mesh_texture(fetch8, r0, r4t);
+        read_mesh_texture(fetch9, r3, r7);
+        read_mesh_texture(fetch10, r2, t1);
+        r0[0] = t1[3];
+
+        const float g1 = std::isgreater(-std::abs(r0[0]), c254[1]) ? 1.f : 0.f;
+        float o1[4]{g1, g1, g1, g1};
+        const float r2_0 = dmul(c1[2], c5x), r2_1 = dmul(c1[1], c5x), r2_2 = dmul(c1[0], c5x);
+        const float out_a = dmul(c1[3], c2w);
+        const bool p0 = c254[1] != c4x;
+        const float r3_0 = dmul(r7[3], r7[2]), r3_1 = dmul(r7[3], r7[1]), r3_2 = dmul(r7[3], r7[0]);
+        const float r2_3 = c254[2] - r0[0];
+
+        float a0 = dmul(r6[2] - r4t[2], r6[3]) + r4t[2];
+        float a2 = dmul(r6[1] - r4t[1], r6[3]) + r4t[1];
+        float a3 = dmul(r6[0] - r4t[0], r6[3]) + r4t[0];
+
+        const float b0 = dmul(a0, c255x) + r3_0;
+        const float b2 = dmul(a3, c255x) + r3_2;
+        const float b3 = dmul(a2, c255x) + r3_1;
+
+        const float m0 = dmul(r2_3, c3w) + b0;
+        const float m2 = dmul(r2_3, c3w) + b3;
+        const float m3 = dmul(r2_3, c3w) + b2;
+
+        const float k0 = dmul(r2_2, m3) - c0[0];
+        const float k2 = dmul(r2_1, m2) - c0[1];
+        const float k3 = dmul(r2_0, m0) - c0[2];
+
+        const float f0 = dmul(k0, r5[3]) + c254[3];
+        const float f1 = dmul(k2, r5[3]) + c254[3];
+        const float f2 = dmul(k3, r5[3]) + c254[3];
+
+        float o0[4]{dmul(k0, r5[3]) + c0[0], dmul(k2, r5[3]) + c0[1], dmul(k3, r5[3]) + c0[2], out_a};
+        if (p0) {
+            o0[0] = dmul(o0[0], c254[0]);
+            o0[1] = dmul(o0[1], c254[0]);
+            o0[2] = dmul(o0[2], c254[0]);
+        } else {
+            o1[0] = dmax(f0 + c0[0], c254[1]);
+            o1[1] = dmax(f1 + c0[1], c254[1]);
+            o1[2] = dmax(f2 + c0[2], c254[1]);
+            o1[3] = out_a;
+        }
+        std::memcpy(colors->rgba[0], o0, sizeof(o0));
+        std::memcpy(colors->rgba[1], o1, sizeof(o1));
+        colors->rgba[2][0] = std::isgreater(-std::abs(o0[0]), 0.f) ? 1.f : 0.f;
+        colors->rgba[2][1] = colors->rgba[2][2] = colors->rgba[2][3] = 0.f;
+    }
+};
+
 bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xenos::reg::VGT_DMA_SIZE dma,
                unsigned& visible) {
     using namespace rex::xenos;
@@ -333,16 +440,18 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
     const bool stage_diffuse = xenos_shaders[1].hash == 0xea58fc1478f6e859ull;
     const bool stage_depth = xenos_shaders[1].hash == 0x7e5b32412ea3cd1bull;
     const bool stage_uber = xenos_shaders[1].hash == 0xfae4b99e277848deull;
-    if (!stage_diffuse && !stage_depth && !stage_uber) {
+    const bool stage_env = xenos_shaders[1].hash == 0xfb09318d7970ff0eull;
+    if (!stage_diffuse && !stage_depth && !stage_uber && !stage_env) {
         ps.SetShader(ShaderType::kPixel, pixel_program);
         ps.SetTextureRead(read_mesh_texture);
     }
     StageDiffusePixel stage_pixel(pixel_program);
     StageDepthPixel depth_pixel;
     StageUberPixel uber_pixel(pixel_program);
+    StageEnvPixel env_pixel(pixel_program);
     vs.SetTextureRead(read_mesh_texture);
 
-    constexpr unsigned kCacheSize = 128;
+    constexpr unsigned kCacheSize = 512;
     static u32 cache_tag[kCacheSize];
     static MeshVertex cache_vtx[kCacheSize];
     static u8 cache_flags[kCacheSize];
@@ -385,6 +494,7 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
             const bool ok = stage_diffuse ? raster_mesh_triangle(triangle, stage_pixel)
                           : stage_depth   ? raster_mesh_triangle(triangle, depth_pixel)
                           : stage_uber    ? raster_mesh_triangle(triangle, uber_pixel)
+                          : stage_env     ? raster_mesh_triangle(triangle, env_pixel)
                                           : raster_mesh_triangle(triangle, ps);
             if (!ok)
                 return false;

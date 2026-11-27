@@ -62,7 +62,7 @@ struct TextureSampler {
         decoded = nullptr;
         // Recheck the source bytes on every draw: Xbox games may recycle an address
         // or repopulate an existing texture without changing the fetch descriptor.
-        constexpr unsigned small = 512*512, large = 2048*1024;
+        constexpr unsigned small = 512*512, medium = 1024*1024, large = 2048*1024;
         const unsigned texels = width*height;
         if (!bytes || texels > large || storage_bytes > large*4) return;
         struct Cache {
@@ -71,15 +71,22 @@ struct TextureSampler {
             Sample4* pixels;
             bool valid{};
         };
-        static u8 small_original[3][small*4], large_original[large*4];
-        static Sample4 small_pixels[3][small], large_pixels[large];
+        static u8 small_original[4][small*4], medium_original[6][medium*4], large_original[large*4];
+        static Sample4 small_pixels[4][small], medium_pixels[6][medium], large_pixels[large];
         static Cache entries[]{
             {{},small_original[0],small_pixels[0]}, {{},small_original[1],small_pixels[1]},
-            {{},small_original[2],small_pixels[2]}, {{},large_original,large_pixels}
+            {{},small_original[2],small_pixels[2]}, {{},small_original[3],small_pixels[3]},
+            {{},medium_original[0],medium_pixels[0]}, {{},medium_original[1],medium_pixels[1]},
+            {{},medium_original[2],medium_pixels[2]}, {{},medium_original[3],medium_pixels[3]},
+            {{},medium_original[4],medium_pixels[4]}, {{},medium_original[5],medium_pixels[5]},
+            {{},large_original,large_pixels}
         };
-        static unsigned next;
-        const bool big = texels > small || storage_bytes > small*4;
-        for (unsigned i = big ? 3 : 0; i < (big ? 4u : 3u); ++i) {
+        static unsigned next_small, next_medium;
+        const bool is_large = texels > medium || storage_bytes > medium*4;
+        const bool is_medium = !is_large && (texels > small || storage_bytes > small*4);
+        const unsigned begin = is_large ? 10u : is_medium ? 4u : 0u;
+        const unsigned end = is_large ? 11u : is_medium ? 10u : 4u;
+        for (unsigned i = begin; i < end; ++i) {
             auto& entry = entries[i];
             if (entry.valid && !std::memcmp(&entry.descriptor,&fetch,sizeof(fetch)) &&
                 !std::memcmp(entry.original,bytes,storage_bytes)) {
@@ -87,7 +94,8 @@ struct TextureSampler {
                 return;
             }
         }
-        auto& entry = entries[big ? 3u : next++ % 3];
+        const unsigned slot = is_large ? 10u : is_medium ? 4u + (next_medium++ % 6u) : (next_small++ % 4u);
+        auto& entry = entries[slot];
         entry.descriptor = fetch;
         std::memcpy(entry.original,bytes,storage_bytes);
         for (unsigned row=0;row<height;++row)
