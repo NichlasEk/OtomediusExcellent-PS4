@@ -267,7 +267,10 @@ bool draw_indexed_sprites(u32 address, u32 count, rex::xenos::IndexFormat format
                           rex::xenos::reg::VGT_DMA_SIZE dma, const TextureSampler& sampler) {
     using namespace rex::xenos;
     const bool wide = format == IndexFormat::kInt32;
-    if (count % 6 || count > dma.num_words) return false;
+    if (count % 6 || count > dma.num_words) {
+        trace("OTOMEDIUS INDEX count=%u dma=%08x",count,dma.value);
+        return false;
+    }
     const u8* indices = gpu_memory(address & ~3u,count*(wide ? 4 : 2));
     if (!indices) return false;
     for (unsigned i=0; i<count; i+=6) {
@@ -283,13 +286,18 @@ bool draw_indexed_sprites(u32 address, u32 count, rex::xenos::IndexFormat format
         unsigned masks[2]{};
         for (unsigned j=0; j<6; ++j) {
             const u32 v = vertices[j]-base;
-            if (v >= 4) return false;
+            if (v >= 4) {
+                trace("OTOMEDIUS INDEX group=%u values=%u,%u,%u,%u,%u,%u",i,vertices[0],vertices[1],vertices[2],vertices[3],vertices[4],vertices[5]);
+                return false;
+            }
             masks[j/3] |= 1u<<v;
         }
         const unsigned shared = masks[0]&masks[1];
         if (std::popcount(masks[0]) != 3 || std::popcount(masks[1]) != 3 ||
-            (shared != 6 && shared != 9) || !draw_solid_rect(false,&sampler,base))
+            (shared != 6 && shared != 9) || !draw_solid_rect(false,&sampler,base)) {
+            trace("OTOMEDIUS INDEX base=%u masks=%x,%x",base,masks[0],masks[1]);
             return false;
+        }
     }
     return true;
 }

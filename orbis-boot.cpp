@@ -102,7 +102,6 @@ struct PhysicalRegion {
     u32 gpu;
     u32 size;
     u32 protection;
-    off_t backing;
 };
 enum PhysicalState : u8 { active_physical, retiring_physical, reusable_physical };
 constexpr unsigned physical_capacity = (physical_end - physical_start) / page;
@@ -288,7 +287,8 @@ const PhysicalRegion* physical_region(u32 address, u32 size, bool gpu = false) {
     if (!owner) return nullptr;
     const auto state = physical_state[owner-1].load();
     const auto& region = physical_regions[owner-1];
-    if (state != active_physical && !(gpu && state == retiring_physical)) return nullptr;
+    // Xenos addresses physical RAM even after the CPU frees its allocation.
+    if (!gpu && state != active_physical) return nullptr;
     if (gpu) return contains(address,size,region.gpu,region.size) ? &region : nullptr;
     return contains(address,size,region.cpu,region.size) ||
            (region.cpu-region.gpu == physical_large_window &&
@@ -655,39 +655,35 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     const u32 gpu = reuse == index ? ((physical_next - size - bias) & -granularity) + bias :
                                      physical_regions[reuse].gpu;
     const u32 address = window + gpu - bias;
-    off_t backing = 0;
-    const int allocated = sceKernelAllocateDirectMemory(
-        0, sceKernelGetDirectMemorySize(), size, page, 0, &backing);
-    if (allocated) unbound("Orbis direct allocation failed", ctx);
-    void* target = guest_base + address;
-    const int mapped = sceKernelMapNamedDirectMemory(
-        &target, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, backing, page, "Otomedius physical");
-    if (mapped || target != guest_base + address) {
-        sceKernelReleaseDirectMemory(backing, size);
-        unbound("Orbis direct mapping failed", ctx);
-    }
-    if (large) {
-        // D3D publishes software-list links in the uncached C0000000 physical window.
-        void* alias = guest_base + uncached_window + gpu;
-        void* expected = alias;
-        if (sceKernelMapNamedDirectMemory(&alias, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED,
-                                          backing, page, "Otomedius physical alias") || alias != expected) {
-            sceKernelReleaseDirectMemory(backing, size);
-            unbound("Orbis uncached physical alias mapping failed", ctx);
-        }
-    }
-    std::memset(target, 0, size);
     if (reuse == index) {
-        physical_regions[index] = {address,gpu,size,protection,backing};
+        off_t backing = 0;
+        const int allocated = sceKernelAllocateDirectMemory(
+            0, sceKernelGetDirectMemorySize(), size, page, 0, &backing);
+        if (allocated) unbound("Orbis direct allocation failed", ctx);
+        void* target = guest_base + address;
+        const int mapped = sceKernelMapNamedDirectMemory(
+            &target, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, backing, page, "Otomedius physical");
+        if (mapped || target != guest_base + address) {
+            sceKernelReleaseDirectMemory(backing, size);
+            unbound("Orbis direct mapping failed", ctx);
+        }
+        if (large) {
+            // D3D publishes software-list links in the uncached C0000000 physical window.
+            void* alias = guest_base + uncached_window + gpu;
+            void* expected = alias;
+            if (sceKernelMapNamedDirectMemory(&alias, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED,
+                                              backing, page, "Otomedius physical alias") || alias != expected) {
+                sceKernelReleaseDirectMemory(backing, size);
+                unbound("Orbis uncached physical alias mapping failed", ctx);
+            }
+        }
+        physical_regions[index] = {address,gpu,size,protection};
         physical_next = gpu;
         for (u32 p = gpu; p < gpu + size; p += 4096) physical_page_owner[p/4096] = index+1;
         physical_count = index+1;
-    } else {
-        // CPU/GPU addresses, size and protection stay immutable for readers.
-        // The backing handle is owned by the kernel lock.
-        physical_regions[reuse].backing = backing;
-        physical_state[reuse] = active_physical;
     }
+    std::memset(guest_base + address, 0, size);
+    physical_state[reuse] = active_physical;
     ctx.r3.u64 = address;
     trace("OTOMEDIUS PHYSICAL size=%08x address=%08x gpu=%08x\n", requested, address, gpu);
     reached("MmAllocatePhysicalMemoryEx", ctx);
@@ -791,8 +787,9 @@ REX_EXTERN(__imp__VdPersistDisplay) {
 
 namespace {
 void release_physical_region(const PhysicalRegion& region) {
-    if (sceKernelReleaseDirectMemory(region.backing, region.size))
-        stop("Orbis direct release failed");
+    // Keep the guest RAM mapped. A command list still on the CPU side may
+    // submit its last reference after the guest releases a resource.
+    // Allocation reuses the same backing within the fixed physical arena.
     physical_state[&region - physical_regions] = reusable_physical;
 }
 
@@ -1530,21 +1527,50 @@ REX_EXTERN(__imp__XexGetProcedureAddress) {
 }
 
 namespace {
+struct GuestTimer {
+    u64 due;
+    u64 period;
+};
+GuestTimer timers[page / event_stride];
+
+unsigned event_waiters[page / event_stride]{};
+struct WaitingEvents {
+    u8* const* events;
+    u32 count;
+    void update(bool waiting) {
+        for (u32 i = 0; i < count; ++i) {
+            const auto offset = events[i] - (guest_base + event_objects);
+            if (offset >= 0 && offset < page && offset % event_stride == 0) {
+                auto& refs = event_waiters[offset / event_stride];
+                if (waiting) ++refs;
+                else --refs;
+            }
+        }
+    }
+    WaitingEvents(u8* const* objects, u32 n) : events(objects), count(n) { update(true); }
+    ~WaitingEvents() { update(false); }
+};
+
 u32 allocate_event(u8 type, u32 initial) {
-    if (event_count >= page / event_stride) stop("event table full");
+    unsigned slot = 0;
+    while (slot < event_count && (event_handle_table[slot] || event_waiters[slot])) ++slot;
+    if (slot == std::size(event_handle_table)) stop("event table full");
     if (!event_count) {
         commit(event_objects, page);
         events_mapped = true;
     }
-    const u32 address = event_objects + event_count * event_stride;
+    if (slot == event_count) ++event_count;
+    timers[slot] = {};
+    const u32 address = event_objects + slot * event_stride;
     u8* event = guest_base + address;
+    std::memset(event,0,event_stride);
     event[0] = type;
     event[2] = 4;
     write_word(event + 4, initial);
     write_word(event + 8, address + 8);
     write_word(event + 12, address + 8);
     const u32 handle = next_handle;
-    event_handle_table[event_count++] = handle;
+    event_handle_table[slot] = handle;
     next_handle += 4;
     return handle;
 }
@@ -1828,12 +1854,6 @@ REX_EXTERN(__imp__NtResumeThread) {
 }
 
 namespace {
-struct GuestTimer {
-    u64 due;
-    u64 period;
-};
-GuestTimer timers[page / event_stride];
-
 u64 realtime_ticks() {
     timespec now{};
     if (clock_gettime(CLOCK_REALTIME, &now)) stop("timer clock unavailable");
@@ -1985,6 +2005,7 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
             for (u32 j = 0; j < i; ++j)
                 if (events[i] == events[j]) return X_STATUS_INVALID_PARAMETER;
     }
+    WaitingEvents pins(events,count);
     const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
     const u64 timeout = timeout_addr ? u64(deadline.tv_sec) * 10000000 + deadline.tv_nsec / 100 : 0;
     for (;;) {
@@ -2032,6 +2053,7 @@ REX_EXTERN(__imp__KeWaitForSingleObject) {
     if ((event[0] > kDispatcherAutoResetEvent && event[0] != kDispatcherThread) || ctx.r5.u32 > 1 || ctx.r6.u32)
         unbound("unsupported dispatcher wait", ctx);
     const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
+    WaitingEvents pin(&event,1);
     reached("KeWaitForSingleObject", ctx);
     while (!read_word(event + 4)) {
         if (!timeout_addr) guard.wait();
@@ -2586,6 +2608,11 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                                 if (draw_indexed_sprites(stream.word(index+1),draw.num_indices,draw.index_size,dma,sampler)) break;
                             }
                         }
+                    }
+                    if (sprite_list) {
+                        TextureSampler check;
+                        const bool bound = check.bind(0);
+                        trace("OTOMEDIUS SPRITE tex=%u bytes=%u gpu=%08x dma=%08x addr=%08x query=%08x",unsigned(bound),check.storage_bytes,tf.base_address<<12,stream.word(index+2),stream.word(index+1),xenos_registers[static_cast<u32>(Register::PA_SC_VIZ_QUERY)]);
                     }
                     trace("OTOMEDIUS TEX bool=%08x fetch=%08x,%08x,%08x,%08x,%08x,%08x first=%u",
                         xenos_registers[static_cast<u32>(Register::SHADER_CONSTANT_BOOL_128_159)],tf.dword_0,tf.dword_1,tf.dword_2,tf.dword_3,tf.dword_4,tf.dword_5,
