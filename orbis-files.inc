@@ -132,6 +132,11 @@ REX_EXTERN(__imp__NtQueryInformationFile) {
     u32 length = 0;
     if (!file) {
         status = X_STATUS_INVALID_HANDLE;
+    } else if (type == XFilePositionInformation && ctx.r6.u32 >= 8) {
+        auto* position = checked(ctx.r5.u32,8);
+        write_word(position, u32(file->position >> 32));
+        write_word(position+4, u32(file->position));
+        length = 8;
     } else if (type == XFileNetworkOpenInformation && ctx.r6.u32 >= sizeof(X_FILE_NETWORK_OPEN_INFORMATION)) {
         X_FILE_NETWORK_OPEN_INFORMATION info{};
         info.allocation_size = file->length;
@@ -149,6 +154,36 @@ REX_EXTERN(__imp__NtQueryInformationFile) {
     file_result(ctx.r4.u32, status, length);
     ctx.r3.u64 = status;
     reached("NtQueryInformationFile", ctx);
+}
+
+REX_EXTERN(__imp__NtSetInformationFile) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    auto* file = find_file(ctx.r3.u32);
+    const u32 type = ctx.r7.u32;
+    u32 status = X_STATUS_SUCCESS;
+    if (!file) {
+        status = X_STATUS_INVALID_HANDLE;
+    } else if (type != XFilePositionInformation && type != XFileEndOfFileInformation &&
+               type != XFileAllocationInformation) {
+        trace("OTOMEDIUS FILE unsupported set class=%u length=%u",type,ctx.r6.u32);
+        status = X_STATUS_INVALID_INFO_CLASS;
+    } else if (ctx.r6.u32 < 8) {
+        status = X_STATUS_INFO_LENGTH_MISMATCH;
+    } else {
+        const auto* value = checked(ctx.r5.u32,8);
+        const u64 size = (u64(read_word(value)) << 32) | read_word(value+4);
+        if (size > INT64_MAX) status = X_STATUS_INVALID_PARAMETER;
+        else if (type == XFilePositionInformation) file->position = size;
+        else if (!file->writable) status = X_STATUS_ACCESS_DENIED;
+        else if (type == XFileEndOfFileInformation || size < file->length) {
+            if (sceKernelFtruncate(file->fd, size)) status = X_STATUS_UNSUCCESSFUL;
+            else file->length = size;
+        } else if (size > file->length) status = X_STATUS_NOT_IMPLEMENTED;
+    }
+    file_result(ctx.r4.u32,status,status == X_STATUS_SUCCESS ? 8 : 0);
+    ctx.r3.u64 = status;
+    reached("NtSetInformationFile",ctx);
 }
 
 REX_EXTERN(__imp__NtReadFile) {

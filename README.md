@@ -114,6 +114,9 @@ filmen fick uppspelningen att avslutas och filmtrådarna att stängas ned.
 shadPS4 visade spelets titellogotyp efteråt. Fönsterbilderna
 `build/otomedius-shad-film.png` och `build/otomedius-shad-title.png`
 visar en filmruta respektive titelskärmen.
+Vid första starten med tom sparmapp valde testet A i spardialogen. Spelet
+skrev 7 740 byte till `setting/setting.bin` och visade ”Save complete.”
+Skärmdumpen finns lokalt i `build/otomedius-shad-save-complete.png`.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
 Som referens visar ReXGlue med Vulkan på Linux spelets uppstartslogotyp
 med samma lokala rip.
