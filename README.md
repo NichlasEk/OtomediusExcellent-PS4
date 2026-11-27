@@ -83,14 +83,21 @@ sedan shaderhändelserna och ringens läspekare.
 En senare lista kör spelets grafikavbrott med egen gäststack och PCR för
 CPU 2. `VdSwap` skriver sedan ett 1280 × 720-paket i spelets kommandobuffert.
 Testet verifierar att spelet köar växlingen. Startens PM4-kommandon körs
-synkront på CPU:n. Den verifierade startvägen når därefter
-`XAudioRegisterRenderDriverClient` vid PPC-returadress `0x8233302C`.
-Orbis-rendering av synliga draw-anrop och första presenterade spelbilden
-återstår, liksom styrning, ljud och speltest i shadPS4 före konsoltestet.
+synkront på CPU:n. Orbis-rendering av synliga draw-anrop och första
+presenterade spelbilden återstår.
 
-Ett separat shadPS4-prov läste XEX-signaturen från originalrippen via
-`--mount "$game_root" /otodata`. Det verifierar filvägen för den kommande
-Xbox-filsystemkopplingen.
+Spelet registrerar en XAudio-klient. En Orbis-tråd anropar spelets
+mixer och skickar PCM i block om 256 stereosampel vid 48 kHz till AudioOut.
+De första verifierade blocken består av tystnad. XMA-avkodning och ljud
+i spel återstår.
+
+shadPS4-startskriptet monterar originalrippen under `/otodata`.
+Ange en annan ripkatalog med `OTOMEDIUS_GAME_ROOT`. Standardgränsen är
+25 sekunder och kan ändras med `OTOMEDIUS_SHAD_SECONDS`.
+Xbox-filvägen
+`GAME:\` öppnas och läses via den mappningen. Starttestet verifierar
+första läsningen av `BLACK.XTX`, följd av fler filer för uppstarten.
+Styrning och speltest i shadPS4 återstår före konsoltestet.
 
 ## Kodgenerering
 

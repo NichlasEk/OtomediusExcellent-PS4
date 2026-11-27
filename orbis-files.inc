@@ -1,0 +1,209 @@
+namespace {
+struct GuestFile {
+    u32 handle;
+    int fd;
+    u64 length;
+    u64 position;
+};
+GuestFile guest_files[64];
+unsigned file_reads;
+
+GuestFile* find_file(u32 handle) {
+    if (!handle) return nullptr;
+    for (auto& file : guest_files)
+        if (file.handle == handle) return &file;
+    return nullptr;
+}
+
+bool game_file_path(u32 attributes, char (&path)[512]) {
+    constexpr char mount[] = "/otodata/";
+    constexpr char prefix[] = "GAME:\\";
+    const u8* object = checked(attributes, 12);
+    const u32 root = read_word(object);
+    if (root && root != 0xfffffffd) return false;
+    const u8* string = checked(read_word(object + 4), 8);
+    const u16 length = read_short(string);
+    if (length < sizeof(prefix) || length > read_short(string + 2) ||
+        length + sizeof(mount) - sizeof(prefix) >= sizeof(path)) return false;
+    const char* source = reinterpret_cast<const char*>(checked(read_word(string + 4), length));
+    if (strncasecmp(source, prefix, sizeof(prefix) - 1)) return false;
+    std::memcpy(path, mount, sizeof(mount) - 1);
+    unsigned output = sizeof(mount) - 1;
+    unsigned component = output;
+    for (unsigned i = sizeof(prefix) - 1; i < length; ++i) {
+        const unsigned char ch = source[i];
+        if (ch < 32 || ch == ':') return false;
+        if (ch == '\\' || ch == '/') {
+            if (output == component || (output == component + 1 && path[component] == '.') ||
+                (output == component + 2 && path[component] == '.' && path[component + 1] == '.'))
+                return false;
+            path[output++] = '/';
+            component = output;
+        } else {
+            path[output++] = static_cast<char>(ch);
+        }
+    }
+    path[output] = 0;
+    return output > component && std::strcmp(path + component, ".") && std::strcmp(path + component, "..");
+}
+
+void file_result(u32 address, u32 status, u32 value) {
+    if (address) {
+        u8* out = checked(address, 8);
+        write_word(out, status);
+        write_word(out + 4, value);
+    }
+}
+} // namespace
+
+REX_EXTERN(__imp__NtCreateFile) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    const u32 disposition = ctx.r9.u32;
+    const u32 access = ctx.r4.u32;
+    u8* handle = checked(ctx.r3.u32, 4);
+    const u32 iosb = ctx.r6.u32;
+    write_word(handle, kXInvalidHandleValue);
+    char path[512];
+    u32 status = X_STATUS_SUCCESS;
+    const bool write_access = (access & 0x500d0116) != 0;
+    if (write_access || disposition != 1) {
+        status = X_STATUS_ACCESS_DENIED;
+    } else if (!game_file_path(ctx.r5.u32, path)) {
+        status = X_STATUS_OBJECT_NAME_INVALID;
+    } else {
+        GuestFile* slot = nullptr;
+        for (auto& file : guest_files) {
+            if (!file.handle) {
+                slot = &file;
+                break;
+            }
+        }
+        if (!slot) {
+            status = X_STATUS_NO_MEMORY;
+        } else {
+            const int fd = sceKernelOpen(path, O_RDONLY, 0);
+            OrbisKernelStat stat_info{};
+            if (fd < 0) {
+                trace("OTOMEDIUS FILE open error=%08x path=%s\n", static_cast<u32>(fd), path);
+                status = static_cast<u32>(fd) == ORBIS_KERNEL_ERROR_ENOENT ? X_STATUS_OBJECT_NAME_NOT_FOUND :
+                                                                          X_STATUS_ACCESS_DENIED;
+            } else if (sceKernelFstat(fd, &stat_info) < 0 || !S_ISREG(stat_info.st_mode)) {
+                sceKernelClose(fd);
+                status = X_STATUS_OBJECT_NAME_INVALID;
+            } else {
+                *slot = {next_handle, fd, static_cast<u64>(stat_info.st_size), 0};
+                next_handle += 4;
+                write_word(handle, slot->handle);
+            }
+        }
+    }
+    file_result(iosb, status, status ? 0 : 1);
+    ctx.r3.u64 = status;
+    reached("NtCreateFile", ctx);
+}
+
+REX_EXTERN(__imp__NtQueryInformationFile) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    const GuestFile* file = find_file(ctx.r3.u32);
+    const u32 type = ctx.r7.u32;
+    u32 status = X_STATUS_SUCCESS;
+    u32 length = 0;
+    if (!file) {
+        status = X_STATUS_INVALID_HANDLE;
+    } else if (type == XFileNetworkOpenInformation && ctx.r6.u32 >= sizeof(X_FILE_NETWORK_OPEN_INFORMATION)) {
+        X_FILE_NETWORK_OPEN_INFORMATION info{};
+        info.allocation_size = file->length;
+        info.end_of_file = file->length;
+        info.attributes = 0x20;
+        length = sizeof(info);
+        std::memcpy(checked(ctx.r5.u32, length), &info, length);
+    } else if (type == XFileXctdCompressionInformation && ctx.r6.u32 >= sizeof(X_FILE_XCTD_COMPRESSION_INFORMATION)) {
+        write_word(checked(ctx.r5.u32, 4), 0);
+        status = X_STATUS_INVALID_PARAMETER;
+    } else {
+        trace("OTOMEDIUS FILE query class=%u length=%u\n", type, ctx.r6.u32);
+        unbound("unsupported file information query", ctx);
+    }
+    file_result(ctx.r4.u32, status, length);
+    ctx.r3.u64 = status;
+    reached("NtQueryInformationFile", ctx);
+}
+
+REX_EXTERN(__imp__NtReadFile) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    GuestFile* file = find_file(ctx.r3.u32);
+    u8* event = ctx.r4.u32 ? find_event(ctx.r4.u32) : nullptr;
+    if (ctx.r5.u32 & ~1u) unbound("unsupported file completion APC", ctx);
+    if (!file || (ctx.r4.u32 && !event)) {
+        ctx.r3.u64 = X_STATUS_INVALID_HANDLE;
+        return;
+    }
+    u64 offset = file->position;
+    if (ctx.r10.u32) {
+        const u8* source = checked(ctx.r10.u32, 8);
+        const u64 value = (static_cast<u64>(read_word(source)) << 32) | read_word(source + 4);
+        // Xbox uses negative values for requests relative to the current file pointer.
+        if (value != UINT64_MAX && value != UINT64_MAX - 1) offset = value;
+    }
+    const u32 length = ctx.r9.u32;
+    u32 status = X_STATUS_SUCCESS;
+    u32 bytes = 0;
+    if (length && offset >= file->length) {
+        status = X_STATUS_END_OF_FILE;
+    } else if (length) {
+        u8* target = checked(ctx.r8.u32, length);
+        const auto result = static_cast<ssize_t>(sceKernelPread(file->fd, target, length, offset));
+        if (result < 0) {
+            status = X_STATUS_UNSUCCESSFUL;
+        } else {
+            bytes = static_cast<u32>(result);
+            file->position = offset + bytes;
+            if (bytes && ++file_reads <= 6) {
+                trace("OTOMEDIUS FILE READ PASS handle=%08x bytes=%u offset=%llu",
+                              file->handle, bytes, static_cast<unsigned long long>(offset));
+            }
+        }
+    }
+    file_result(ctx.r7.u32, status, bytes);
+    if (event) {
+        write_word(event + 4, 1);
+        guard.notify();
+    }
+    ctx.r3.u64 = status;
+    reached("NtReadFile", ctx);
+}
+
+REX_EXTERN(__imp__NtClearEvent) {
+    KernelLock guard;
+    u8* event = find_event(ctx.r3.u32);
+    ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
+    if (event) {
+        write_word(event + 4, 0);
+        ctx.r3.u64 = 0;
+    }
+    reached("NtClearEvent", ctx);
+}
+
+REX_EXTERN(__imp__NtClose) {
+    KernelLock guard;
+    const u32 handle = ctx.r3.u32;
+    if (auto* file = find_file(handle)) {
+        if (sceKernelClose(file->fd) < 0) unbound("Orbis file close failed", ctx);
+        *file = {};
+        ctx.r3.u64 = 0;
+        reached("NtClose", ctx);
+        return;
+    }
+    for (unsigned i = 0; i < event_count; ++i) {
+        if (event_handle_table[i] != handle || !handle) continue;
+        event_handle_table[i] = 0;
+        if (auto* listener = find_listener(handle)) *listener = {};
+        ctx.r3.u64 = 0;
+        reached("NtClose", ctx);
+        return;
+    }
+    unbound("unsupported close handle", ctx);
+}

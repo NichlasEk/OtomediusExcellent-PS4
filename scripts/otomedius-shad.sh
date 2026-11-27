@@ -6,6 +6,11 @@ if (( $# != 1 )); then
 fi
 eboot=$(realpath -e -- "$1")
 shad=${SHADPS4:-/home/nichlas/shadPS4/build-validation/shadps4}
+game_root=${OTOMEDIUS_GAME_ROOT:-/run/media/nichlas/Titan/XBOX360/Otomedius/Otumedius/Otomedius}
+game_root=$(realpath -e -- "$game_root")
+[[ -f "$game_root/default.xex" ]] || { echo "Missing default.xex in game root" >&2; exit 1; }
+seconds=${OTOMEDIUS_SHAD_SECONDS:-25}
+[[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "OTOMEDIUS_SHAD_SECONDS must be a positive integer" >&2; exit 2; }
 out=$(mktemp -d "$(dirname "$(dirname "$eboot")")/shad.XXXXXXXX")
 mkdir "$out/profile"
 printf '%s\n' "$out/shad.log"
@@ -13,18 +18,21 @@ export SDL_VIDEODRIVER=wayland QT_QPA_PLATFORM=wayland
 ulimit -c 0
 status=0
 systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 \
-    timeout -k 3s 25s "$shad" --override-root "$out/profile" -g "$eboot" \
+    timeout -k 3s "${seconds}s" "$shad" --override-root "$out/profile" -g "$eboot" --mount "$game_root" /otodata \
     > "$out/shad.log" 2>&1 || status=$?
 if ! rg -q 'OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS RING gpu=[0-9a-f]+ bytes=32768' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=0 end=22 words=22' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=22 end=25 words=3 .*masked_points=24' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS IRQ RETURN cpu=2' "$out/shad.log" ||
-   ! rg -q 'OTOMEDIUS XENOS SWAP QUEUED 1280x720 gpu=[0-9a-f]+ format=6' "$out/shad.log"; then
+   ! rg -q 'OTOMEDIUS XENOS SWAP QUEUED 1280x720 gpu=[0-9a-f]+ format=6' "$out/shad.log" ||
+   ! rg -q 'OTOMEDIUS AUDIO PCM PASS frame=[0-9]+ stereo=256 rate=48000' "$out/shad.log" ||
+   ! rg -q 'OTOMEDIUS FILE READ PASS handle=[0-9a-f]+ bytes=126 offset=0' "$out/shad.log"; then
     tail -25 "$out/shad.log" >&2
     exit 1
 fi
-rg 'OTOMEDIUS (WORKER CHECKPOINT PASS|XENOS (RING|WRITEBACK|SHADER|SUBMISSION PASS|IRQ RETURN|SWAP))' "$out/shad.log"
+rg 'OTOMEDIUS (WORKER CHECKPOINT PASS|XENOS (RING|WRITEBACK|SHADER|SUBMISSION PASS|IRQ RETURN|SWAP)|AUDIO (CLIENT|PCM PASS)|FILE READ PASS)' \
+   "$out/shad.log"
 printf 'shadPS4 status %s\n' "$status"
 if (( status == 133 )); then
     rg -F 'OTOMEDIUS STOP ' "$out/shad.log"

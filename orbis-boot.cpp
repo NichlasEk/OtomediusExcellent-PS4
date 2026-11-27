@@ -1,5 +1,7 @@
 #include "otomedius_excellent_pch.h"
 
+#include <rex/apu/audio_driver.h>
+#include <rex/kernel/types/io.h>
 #include <rex/kernel/types/memory.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/types/thread.h>
@@ -7,14 +9,21 @@
 #include <rex/xenos/format.h>
 #include <rex/xenos/packet.h>
 #include <rex/xenos/register.h>
+#include <orbis/AudioOut.h>
 #include <orbis/libkernel.h>
+#include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <cstdarg>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <pthread.h>
+#include <strings.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 
 REX_EXTERN(xstart);
@@ -38,7 +47,7 @@ constexpr u32 stack_entry = 0x7017fe60;
 constexpr u32 heap_address = 0x40000000;
 constexpr u32 heap_limit = 0x08000000;
 constexpr u32 heap_granularity = 0x10000;
-constexpr u32 physical_start = 0x1b000000;
+constexpr u32 physical_start = 0x01000000;
 constexpr u32 physical_end = 0x1f000000;
 constexpr u32 physical_small_window = 0xe0000000;
 constexpr u32 physical_large_window = 0xa0000000;
@@ -55,7 +64,7 @@ constexpr u32 event_objects = 0x30024000;
 constexpr u32 event_stride = 0x10;
 constexpr u32 worker_base = 0x71000000;
 constexpr u32 worker_stride = 0x80000;
-constexpr u32 worker_capacity = 16;
+constexpr u32 worker_capacity = 32;
 constexpr u32 worker_stack_size = 0x40000;
 constexpr u32 worker_stack_offset = 2 * page;
 constexpr u32 worker_stack_mapping = worker_stack_size + page;
@@ -63,6 +72,11 @@ constexpr u32 worker_pcr_offset = 0x1000;
 constexpr u32 interrupt_base = 0x72000000;
 constexpr u32 interrupt_stride = 0x20000;
 constexpr u32 interrupt_stack = 0x10000;
+constexpr u32 audio_base = 0x73000000;
+constexpr u32 audio_stride = 0x20000;
+constexpr u32 audio_stack = 0x10000;
+constexpr u32 audio_clients_count = 4;
+static_assert(worker_base + worker_capacity * worker_stride <= interrupt_base);
 
 u8* guest_base;
 struct HeapRegion {
@@ -81,14 +95,16 @@ struct PhysicalRegion {
     u32 protection;
     off_t backing;
 };
-PhysicalRegion physical_regions[256];
-std::atomic<bool> physical_released[256];
+enum PhysicalState : u8 { active_physical, reusable_physical, reused_physical };
+PhysicalRegion physical_regions[1024];
+std::atomic<PhysicalState> physical_state[1024];
 std::atomic<unsigned> physical_count;
 u32 physical_next = physical_end;
 u32 display_record;
 std::atomic<unsigned> completed;
 std::atomic<unsigned> worker_count;
 std::atomic<u32> interrupt_cpu_mask;
+std::atomic<u32> audio_mapped;
 u64 tls_allocated;
 unsigned event_count;
 std::atomic<bool> events_mapped;
@@ -154,9 +170,21 @@ u32 graphics_interrupt;
 u32 graphics_interrupt_data;
 u32 title_terminate_registrations[8];
 
+// Write each complete line through libkernel. Concurrent guest callbacks must not share a stdio buffer.
+__attribute__((format(printf, 1, 2))) void trace(const char* format, ...) {
+    char line[768];
+    va_list args;
+    va_start(args, format);
+    const int formatted = std::vsnprintf(line, sizeof(line) - 1, format, args);
+    va_end(args);
+    if (formatted < 0) return;
+    size_t length = std::min<size_t>(formatted, sizeof(line) - 2);
+    if (!length || line[length - 1] != '\n') line[length++] = '\n';
+    sceKernelWrite(1, line, length);
+}
+
 [[noreturn]] void stop(const char* reason, unsigned status = 1, u32 lr = 0) {
-    std::printf("OTOMEDIUS STOP %s completed=%u lr=%08x\n", reason, completed.load(), lr);
-    std::fflush(stdout);
+    trace("OTOMEDIUS STOP %s completed=%u lr=%08x", reason, completed.load(), lr);
     std::exit(status);
 }
 
@@ -167,7 +195,7 @@ void commit(u32 address, u32 size) {
     const int result = sceKernelMapNamedFlexibleMemory(
         &target, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, "Otomedius guest");
     if (result || target != guest_base + address) {
-        std::printf("OTOMEDIUS MAP %08x size=%08x rc=%08x\n", address, size, unsigned(result));
+        trace("OTOMEDIUS MAP %08x size=%08x rc=%08x\n", address, size, unsigned(result));
         stop("mapping failed");
     }
 }
@@ -192,6 +220,13 @@ bool in_interrupt(u32 address, u32 size) {
            contains(address, size, interrupt_base + cpu * interrupt_stride, page + interrupt_stack);
 }
 
+bool in_audio(u32 address, u32 size) {
+    if (address < audio_base) return false;
+    const u32 slot = (address - audio_base) / audio_stride;
+    return slot < audio_clients_count && (audio_mapped.load() & (1u << slot)) &&
+           contains(address, size, audio_base + slot * audio_stride, page + audio_stack);
+}
+
 bool in_heap(u32 address, u32 size) {
     if (!size || !contains(address, size, heap_address, heap_limit)) return false;
     const u32 first = (address - heap_address) / heap_granularity;
@@ -205,7 +240,7 @@ bool in_heap(u32 address, u32 size) {
 const PhysicalRegion* physical_region(u32 address, u32 size, bool gpu = false) {
     for (unsigned i = 0, count = physical_count.load(); i < count; ++i) {
         const auto& region = physical_regions[i];
-        if (!physical_released[i].load() &&
+        if (physical_state[i].load() == active_physical &&
             contains(address, size, gpu ? region.gpu : region.cpu, region.size))
             return &region;
     }
@@ -226,8 +261,8 @@ u8* checked(u32 address, u32 size) {
         !in_heap(address, size) &&
         !physical_region(address, size) &&
         !contains(address, size, event_objects, events_mapped.load() ? page : 0) &&
-        !in_worker(address, size) && !in_interrupt(address, size)) {
-        std::printf("OTOMEDIUS UNMAPPED address=%08x size=%08x\n", address, size);
+        !in_worker(address, size) && !in_interrupt(address, size) && !in_audio(address, size)) {
+        trace("OTOMEDIUS UNMAPPED address=%08x size=%08x\n", address, size);
         stop("unmapped import argument");
     }
     return guest_base + address;
@@ -316,8 +351,13 @@ void object_name(u32 attributes, char (&name)[128]) {
 void reached(const char* name, const PPCContext& ctx) {
     const unsigned count = ++completed;
     if (count <= 57 || (std::strcmp(name, "RtlEnterCriticalSection") &&
-                        std::strcmp(name, "RtlLeaveCriticalSection")))
-        std::printf("OTOMEDIUS IMPORT %02u %s lr=%08x\n", count, name, u32(ctx.lr));
+                        std::strcmp(name, "RtlLeaveCriticalSection") &&
+                        std::strcmp(name, "KeDelayExecutionThread") &&
+                        std::strcmp(name, "KeSetEvent") &&
+                        std::strcmp(name, "KeWaitForMultipleObjects") &&
+                        std::strcmp(name, "XAudioGetVoiceCategoryVolume") &&
+                        std::strcmp(name, "XAudioSubmitRenderDriverFrame")))
+        trace("OTOMEDIUS IMPORT %02u %s lr=%08x\n", count, name, u32(ctx.lr));
 }
 
 [[noreturn]] void unbound(const char* name, const PPCContext& ctx) {
@@ -438,11 +478,23 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
 
     // Back the Xbox 4 KiB physical window with Orbis 16 KiB mappings.
     const u32 size = (requested + granularity - 1) & -granularity;
-    const u32 offset = (physical_next - size - bias) & -granularity;
-    const u32 gpu = offset + bias;
-    const u32 address = (large ? physical_large_window : physical_small_window) + offset;
-    if (gpu < physical_start || index == sizeof(physical_regions) / sizeof(*physical_regions))
+    const u32 window = large ? physical_large_window : physical_small_window;
+    unsigned reuse = index;
+    for (unsigned i = 0; i < index; ++i) {
+        const auto& region = physical_regions[i];
+        if (physical_state[i] == reusable_physical && region.size == size &&
+            region.cpu - region.gpu + bias == window) {
+            reuse = i;
+            break;
+        }
+    }
+    if (index == sizeof(physical_regions) / sizeof(*physical_regions))
+        unbound("diagnostic physical region table exhausted", ctx);
+    if (reuse == index && u64(physical_start) + size + bias > physical_next)
         unbound("diagnostic physical arena exhausted", ctx);
+    const u32 gpu = reuse == index ? ((physical_next - size - bias) & -granularity) + bias :
+                                     physical_regions[reuse].gpu;
+    const u32 address = window + gpu - bias;
     off_t backing = 0;
     const int allocated = sceKernelAllocateDirectMemory(
         0, sceKernelGetDirectMemorySize(), size, page, 0, &backing);
@@ -456,10 +508,11 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     }
     std::memset(target, 0, size);
     physical_regions[index] = {address, gpu, size, protection, backing};
-    physical_next = gpu;
+    if (reuse == index) physical_next = gpu;
+    else physical_state[reuse] = reused_physical;
     physical_count = index + 1;
     ctx.r3.u64 = address;
-    std::printf("OTOMEDIUS PHYSICAL size=%08x address=%08x gpu=%08x\n", requested, address, gpu);
+    trace("OTOMEDIUS PHYSICAL size=%08x address=%08x gpu=%08x\n", requested, address, gpu);
     reached("MmAllocatePhysicalMemoryEx", ctx);
 }
 
@@ -536,12 +589,17 @@ REX_EXTERN(__imp__MmFreePhysicalMemory) {
     KernelLock guard;
     const u32 address = ctx.r4.u32;
     const auto* region = physical_region(address, 1);
-    if (ctx.r3.u32 != 1 || !display_record || address != display_record || !region)
+    const bool display = ctx.r3.u32 == 1 && address == display_record;
+    if ((ctx.r3.u32 && !display) || !region || region->cpu != address || xenos_executing)
         unbound("unsupported Xenos physical release", ctx);
+    for (const u8* pinned : {xenos_ring.data, xenos_ring.writeback}) {
+        if (pinned && contains(static_cast<u32>(pinned - guest_base), 1, address, region->size))
+            unbound("attempt to release active Xenos ring storage", ctx);
+    }
     if (sceKernelReleaseDirectMemory(region->backing, region->size))
         unbound("Orbis direct release failed", ctx);
-    physical_released[region - physical_regions] = true;
-    display_record = 0;
+    physical_state[region - physical_regions] = reusable_physical;
+    if (display) display_record = 0;
     reached("MmFreePhysicalMemory", ctx);
 }
 
@@ -643,7 +701,7 @@ REX_EXTERN(__imp__VdSetGraphicsInterruptCallback) {
     KernelLock guard;
     graphics_interrupt = ctx.r3.u32;
     graphics_interrupt_data = ctx.r4.u32;
-    std::printf("OTOMEDIUS XENOS IRQ callback=%08x context=%08x\n",
+    trace("OTOMEDIUS XENOS IRQ callback=%08x context=%08x\n",
                 graphics_interrupt, graphics_interrupt_data);
     reached("VdSetGraphicsInterruptCallback", ctx);
 }
@@ -701,7 +759,7 @@ REX_EXTERN(__imp__VdSwap) {
     write_word(commands + 40, width);
     write_word(commands + 44, height);
     for (u32 i = 12; i < 64; ++i) write_word(commands + i * 4, BuildPacketType2());
-    std::printf("OTOMEDIUS XENOS SWAP QUEUED %ux%u gpu=%08x format=%u\n", width, height, physical, format);
+    trace("OTOMEDIUS XENOS SWAP QUEUED %ux%u gpu=%08x format=%u\n", width, height, physical, format);
     reached("VdSwap", ctx);
 }
 
@@ -714,7 +772,7 @@ REX_EXTERN(__imp__VdInitializeRingBuffer) {
     u8* buffer = gpu_memory(gpu, bytes);
     if (!buffer) unbound("unmapped Xenos ring", ctx);
     xenos_ring = {buffer, nullptr, bytes / 4, 0, 0};
-    std::printf("OTOMEDIUS XENOS RING gpu=%08x bytes=%u\n", gpu, bytes);
+    trace("OTOMEDIUS XENOS RING gpu=%08x bytes=%u\n", gpu, bytes);
     reached("VdInitializeRingBuffer", ctx);
 }
 
@@ -727,7 +785,7 @@ REX_EXTERN(__imp__VdEnableRingBufferRPtrWriteBack) {
     xenos_ring.writeback = gpu_memory(gpu, 4);
     if (!xenos_ring.writeback) unbound("unmapped Xenos ring writeback", ctx);
     write_word(xenos_ring.writeback, xenos_ring.read);
-    std::printf("OTOMEDIUS XENOS WRITEBACK gpu=%08x exponent=%u\n", gpu, exponent);
+    trace("OTOMEDIUS XENOS WRITEBACK gpu=%08x exponent=%u\n", gpu, exponent);
     reached("VdEnableRingBufferRPtrWriteBack", ctx);
 }
 
@@ -805,17 +863,34 @@ REX_EXTERN(__imp__RtlInitializeCriticalSectionAndSpinCount) {
     reached("RtlInitializeCriticalSectionAndSpinCount", ctx);
 }
 
-REX_EXTERN(__imp__RtlEnterCriticalSection) {
-    KernelLock guard;
-    u8* cs = checked(ctx.r3.u32, 28);
-    const u32 owner = thread_address(ctx);
-    while (read_word(cs + 24) && read_word(cs + 24) != owner) guard.wait();
+namespace {
+void enter_critical_section(u8* cs, u32 owner) {
     const u32 depth = read_word(cs + 20);
     const i32 count = static_cast<i32>(depth);
     std::memcpy(cs + 16, &count, 4);
     write_word(cs + 20, depth + 1);
     write_word(cs + 24, owner);
+}
+} // namespace
+
+REX_EXTERN(__imp__RtlEnterCriticalSection) {
+    KernelLock guard;
+    u8* cs = checked(ctx.r3.u32, 28);
+    const u32 owner = thread_address(ctx);
+    while (read_word(cs + 24) && read_word(cs + 24) != owner) guard.wait();
+    enter_critical_section(cs, owner);
     reached("RtlEnterCriticalSection", ctx);
+}
+
+REX_EXTERN(__imp__RtlTryEnterCriticalSection) {
+    KernelLock guard;
+    u8* cs = checked(ctx.r3.u32, 28);
+    const u32 owner = thread_address(ctx);
+    const u32 held_by = read_word(cs + 24);
+    const bool acquired = !held_by || held_by == owner;
+    if (acquired) enter_critical_section(cs, owner);
+    ctx.r3.u64 = acquired;
+    reached("RtlTryEnterCriticalSection", ctx);
 }
 
 REX_EXTERN(__imp__RtlLeaveCriticalSection) {
@@ -844,6 +919,58 @@ REX_EXTERN(__imp__XexCheckExecutablePrivilege) {
 REX_EXTERN(__imp__XGetAVPack) {
     ctx.r3.u64 = 6; // HD AV mode, consistent with the Linux reference runtime.
     reached("XGetAVPack", ctx);
+}
+
+REX_EXTERN(__imp__XamGetSystemVersion) {
+    ctx.r3.u64 = 0;
+    reached("XamGetSystemVersion", ctx);
+}
+
+REX_EXTERN(__imp__NetDll_XNetStartup) {
+    if (ctx.r4.u32) unbound("unsupported XNet startup parameters", ctx);
+    ctx.r3.u64 = 0;
+    reached("NetDll_XNetStartup", ctx);
+}
+
+REX_EXTERN(__imp__NetDll_WSAStartup) {
+    if (ctx.r5.u32) {
+        u8* data = checked(ctx.r5.u32, 400);
+        std::memset(data, 0, 400);
+        write_short(data, ctx.r4.u16);
+        write_short(data + 390, 100);
+        write_short(data + 392, 1024);
+    }
+    ctx.r3.u64 = 0;
+    reached("NetDll_WSAStartup", ctx);
+}
+
+REX_EXTERN(__imp__XamContentGetLicenseMask) {
+    if (ctx.r4.u32) unbound("unsupported asynchronous license query", ctx);
+    write_word(checked(ctx.r3.u32, 4), 0);
+    ctx.r3.u64 = 0;
+    reached("XamContentGetLicenseMask", ctx);
+}
+
+REX_EXTERN(__imp__XGetGameRegion) {
+    ctx.r3.u64 = 0xffff;
+    reached("XGetGameRegion", ctx);
+}
+
+REX_EXTERN(__imp__XNotifyPositionUI) {
+    reached("XNotifyPositionUI", ctx);
+}
+
+REX_EXTERN(__imp__XamUserGetSigninState) {
+    ctx.r3.u64 = ctx.r3.u32 == 0 ? 1 : 0; // Local offline profile.
+    reached("XamUserGetSigninState", ctx);
+}
+
+REX_EXTERN(__imp__XMsgStartIORequest) {
+    if (ctx.r3.u32 != 0xfb || ctx.r4.u32 != 0x000b0006 || ctx.r5.u32 || ctx.r7.u32 != 24)
+        unbound("unsupported offline XAM request", ctx);
+    checked(ctx.r6.u32, ctx.r7.u32);
+    ctx.r3.u64 = 0;
+    reached("XMsgStartIORequest", ctx);
 }
 
 REX_EXTERN(__imp__RtlInitAnsiString) {
@@ -908,7 +1035,7 @@ REX_EXTERN(__imp__KeQueryPerformanceFrequency) {
 }
 
 REX_EXTERN(__imp__FscSetCacheElementCount) {
-    std::printf("OTOMEDIUS FILE CACHE hint=%u\n", ctx.r4.u32);
+    trace("OTOMEDIUS FILE CACHE hint=%u\n", ctx.r4.u32);
     ctx.r3.u64 = 0;
     reached("FscSetCacheElementCount", ctx);
 }
@@ -991,26 +1118,32 @@ REX_EXTERN(__imp__XexGetProcedureAddress) {
     reached("XexGetProcedureAddress", ctx);
 }
 
-REX_EXTERN(__imp__NtCreateEvent) {
-    KernelLock guard;
-    u8* out = checked(ctx.r3.u32, 4);
-    if (ctx.r4.u32 || ctx.r5.u32 > 1 || ctx.r6.u32 > 1) stop("unsupported event arguments");
+namespace {
+u32 allocate_event(u8 type, u32 initial) {
     if (event_count >= page / event_stride) stop("event table full");
     if (!event_count) {
         commit(event_objects, page);
         events_mapped = true;
     }
     const u32 address = event_objects + event_count * event_stride;
-    u8* event = base + address;
-    event[0] = ctx.r5.u8;
+    u8* event = guest_base + address;
+    event[0] = type;
     event[2] = 4;
-    write_word(event + 4, ctx.r6.u32);
+    write_word(event + 4, initial);
     write_word(event + 8, address + 8);
     write_word(event + 12, address + 8);
-    event_handle_table[event_count] = next_handle;
-    write_word(out, next_handle);
+    const u32 handle = next_handle;
+    event_handle_table[event_count++] = handle;
     next_handle += 4;
-    ++event_count;
+    return handle;
+}
+} // namespace
+
+REX_EXTERN(__imp__NtCreateEvent) {
+    KernelLock guard;
+    u8* out = checked(ctx.r3.u32, 4);
+    if (ctx.r4.u32 || ctx.r5.u32 > 1 || ctx.r6.u32 > 1) stop("unsupported event arguments");
+    write_word(out, allocate_event(ctx.r5.u8, ctx.r6.u32));
     ctx.r3.u64 = 0;
     reached("NtCreateEvent", ctx);
 }
@@ -1023,8 +1156,23 @@ Worker* find_worker(u32 id, bool by_address = false) {
 }
 
 u8* find_event(u32 handle) {
+    if (!handle) return nullptr;
     for (unsigned i = 0; i < event_count; ++i)
         if (event_handle_table[i] == handle) return guest_base + event_objects + i * event_stride;
+    return nullptr;
+}
+
+struct NotifyListener { u32 handle; u32 pending; };
+NotifyListener notify_listeners[8];
+bool sent_startup_notifications;
+constexpr u32 startup_notices[][2]{
+    {0x09, 1}, {0x09, 0}, {0x0a, 1}, {0x0a, 1},
+    {0x12, 0}, {0x12, 0}, {0x13, 0}, {0x13, 0},
+};
+
+NotifyListener* find_listener(u32 handle) {
+    if (handle) for (auto& listener : notify_listeners)
+        if (listener.handle == handle) return &listener;
     return nullptr;
 }
 
@@ -1041,8 +1189,7 @@ void observe_workers() {
         if (!worker.entered || !worker.resumed_by_title || !worker.wait_handle) return;
     }
     worker_checkpoint = true;
-    std::puts("OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3");
-    std::fflush(stdout);
+    trace("OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3");
 }
 
 void* worker_entry(void* argument) {
@@ -1059,7 +1206,7 @@ void* worker_entry(void* argument) {
         KernelLock guard;
         while (worker.suspended) guard.wait();
         worker.entered = true;
-        std::printf("OTOMEDIUS WORKER ENTER handle=%08x entry=%08x pcr=%08x\n",
+        trace("OTOMEDIUS WORKER ENTER handle=%08x entry=%08x pcr=%08x\n",
                     worker.handle, worker.entry, worker.pcr());
     }
     title_function(worker.startup ? worker.startup : worker.entry)(ctx, guest_base);
@@ -1083,9 +1230,14 @@ REX_EXTERN(__imp__ExCreateThread) {
     KernelLock guard;
     const unsigned index = worker_count.load();
     const u32 flags = ctx.r9.u32;
-    if (index >= worker_capacity || flags & ~1u || ctx.r4.u32 > worker_stack_size ||
-        !title_function(ctx.r7.u32) || (ctx.r6.u32 && !title_function(ctx.r6.u32)))
+    const u8 affinity = static_cast<u8>(flags >> 24);
+    if (index >= worker_capacity || (flags & 0x00fffffe) || (affinity & ~0x3f) ||
+        ctx.r4.u32 > worker_stack_size ||
+        !title_function(ctx.r7.u32) || (ctx.r6.u32 && !title_function(ctx.r6.u32))) {
+        trace("OTOMEDIUS THREAD count=%u stack=%08x startup=%08x entry=%08x flags=%08x\n",
+                    index, ctx.r4.u32, ctx.r6.u32, ctx.r7.u32, flags);
         stop("unsupported guest thread parameters", 1, u32(ctx.lr));
+    }
     u8* handle = ctx.r3.u32 ? checked(ctx.r3.u32, 4) : nullptr;
     u8* thread_id = ctx.r5.u32 ? checked(ctx.r5.u32, 4) : nullptr;
     Worker& worker = workers[index];
@@ -1117,7 +1269,10 @@ REX_EXTERN(__imp__ExCreateThread) {
     write_word(object + offsetof(Thread, prcb_alias), worker.pcr() + 0x100);
     write_word(object + offsetof(Thread, thread_id), index + 2);
     write_word(object + offsetof(Thread, start_address), worker.entry);
-    set_cpu(worker, 0);
+    write_word(object + offsetof(Thread, creation_flags), flags);
+    const u8 cpu = affinity ? static_cast<u8>(std::bit_width(affinity) - 1) :
+                              *checked(ctx.r13.u32 + 0x10c, 1);
+    set_cpu(worker, cpu);
     worker_count = index + 1;
     if (pthread_create(&worker.host_thread, nullptr, worker_entry, &worker) ||
         pthread_detach(worker.host_thread)) stop("host worker creation failed");
@@ -1228,7 +1383,7 @@ REX_EXTERN(__imp__NtWaitForSingleObjectEx) {
     while (!read_word(event + 4)) {
         if (thread && thread->wait_handle != handle) {
             thread->wait_handle = handle;
-            std::printf("OTOMEDIUS WORKER WAIT handle=%08x event=%08x\n", thread->handle, handle);
+            trace("OTOMEDIUS WORKER WAIT handle=%08x event=%08x\n", thread->handle, handle);
             observe_workers();
         }
         guard.wait();
@@ -1253,6 +1408,24 @@ timespec dispatcher_deadline(u32 timeout_addr, PPCContext& ctx) {
     }
     return deadline;
 }
+
+u32 wait_any(u8* const* events, u32 count, u32 timeout_addr, PPCContext& ctx, KernelLock& guard) {
+    using namespace rex::kernel;
+    const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
+    bool expired = false;
+    for (;;) {
+        for (u32 i = 0; i < count; ++i) {
+            u8* event = events[i];
+            const u32 value = read_word(event + 4);
+            if (!value) continue;
+            if (event[0] != kDispatcherManualResetEvent) write_word(event + 4, value - 1);
+            return i;
+        }
+        if (expired) return X_STATUS_TIMEOUT;
+        if (timeout_addr) expired = !guard.wait_until(deadline);
+        else guard.wait();
+    }
+}
 } // namespace
 
 REX_EXTERN(__imp__KeWaitForSingleObject) {
@@ -1275,6 +1448,34 @@ REX_EXTERN(__imp__KeWaitForSingleObject) {
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
+REX_EXTERN(__imp__KeDelayExecutionThread) {
+    if (ctx.r3.u32 > 1 || ctx.r4.u32 > 1) unbound("unsupported guest delay mode", ctx);
+    const u8* interval = checked(ctx.r5.u32, 8);
+    const u64 guest_ticks = (u64(read_word(interval)) << 32) | read_word(interval + 4);
+    u64 ticks;
+    if (guest_ticks >> 63) {
+        ticks = 0 - guest_ticks;
+    } else if (guest_ticks) {
+        constexpr u64 windows_epoch_seconds = 11'644'473'600ull;
+        timespec now{};
+        if (clock_gettime(CLOCK_REALTIME, &now)) unbound("guest delay clock unavailable", ctx);
+        const u64 current = (windows_epoch_seconds + now.tv_sec) * 10'000'000 + now.tv_nsec / 100;
+        ticks = guest_ticks > current ? guest_ticks - current : 0;
+    } else {
+        ticks = 0;
+    }
+    timespec delay{static_cast<time_t>(ticks / 10'000'000), static_cast<long>((ticks % 10'000'000) * 100)};
+    reached("KeDelayExecutionThread", ctx);
+    if (ticks) {
+        while (nanosleep(&delay, &delay)) {
+            if (errno != EINTR) unbound("guest thread delay failed", ctx);
+        }
+    } else {
+        sceKernelUsleep(0);
+    }
+    ctx.r3.u64 = rex::kernel::X_STATUS_SUCCESS;
+}
+
 REX_EXTERN(__imp__KeWaitForMultipleObjects) {
     using namespace rex::kernel;
     KernelLock guard;
@@ -1290,23 +1491,63 @@ REX_EXTERN(__imp__KeWaitForMultipleObjects) {
             unbound("unsupported wait-any object", ctx);
         events[i] = event;
     }
-    const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
     reached("KeWaitForMultipleObjects", ctx);
-    bool expired = false;
-    for (;;) {
-        for (u32 i = 0; i < count; ++i) {
-            u8* event = events[i];
-            const u32 value = read_word(event + 4);
-            if (!value) continue;
-            if (event[0] != kDispatcherManualResetEvent) write_word(event + 4, value - 1);
-            ctx.r3.u64 = i;
-            return;
-        }
-        if (expired) break;
-        if (timeout_addr) expired = !guard.wait_until(deadline);
-        else guard.wait();
+    ctx.r3.u64 = wait_any(events, count, timeout_addr, ctx, guard);
+}
+
+REX_EXTERN(__imp__NtWaitForMultipleObjectsEx) {
+    KernelLock guard;
+    const u32 count = ctx.r3.u32;
+    const u32 timeout_addr = ctx.r8.u32;
+    if (!count || count > 64 || ctx.r5.u32 != 1 || ctx.r6.u32 > 1 || ctx.r7.u32 > 1)
+        unbound("unsupported handle wait-any", ctx);
+    const u8* handles = checked(ctx.r4.u32, count * 4);
+    u8* events[64];
+    for (u32 i = 0; i < count; ++i) {
+        events[i] = find_event(read_word(handles + i * 4));
+        if (!events[i]) unbound("unsupported wait-any handle", ctx);
     }
-    ctx.r3.u64 = X_STATUS_TIMEOUT;
+    reached("NtWaitForMultipleObjectsEx", ctx);
+    ctx.r3.u64 = wait_any(events, count, timeout_addr, ctx, guard);
+}
+
+REX_EXTERN(__imp__XamNotifyCreateListener) {
+    KernelLock guard;
+    const bool startup = !sent_startup_notifications && (ctx.r3.u64 & 1);
+    ctx.r3.u64 = 0;
+    for (auto& listener : notify_listeners) {
+        if (listener.handle) continue;
+        listener.handle = allocate_event(rex::kernel::kDispatcherManualResetEvent, startup);
+        listener.pending = startup ? (1u << (sizeof(startup_notices) / sizeof(*startup_notices))) - 1 : 0;
+        sent_startup_notifications |= startup;
+        ctx.r3.u64 = listener.handle;
+        break;
+    }
+    reached("XamNotifyCreateListener", ctx);
+}
+
+REX_EXTERN(__imp__XNotifyGetNext) {
+    KernelLock guard;
+    auto* listener = find_listener(ctx.r3.u32);
+    const u32 match = ctx.r4.u32;
+    u8* id = ctx.r5.u32 ? checked(ctx.r5.u32, 4) : nullptr;
+    u8* param = ctx.r6.u32 ? checked(ctx.r6.u32, 4) : nullptr;
+    ctx.r3.u64 = 0;
+    if (param) write_word(param, 0);
+    if (id) write_word(id, 0);
+    if (listener && id) {
+        for (u32 index = 0; index < sizeof(startup_notices) / sizeof(*startup_notices); ++index) {
+            const auto& notice = startup_notices[index];
+            if (!(listener->pending & (1u << index)) || (match && notice[0] != match)) continue;
+            listener->pending &= ~(1u << index);
+            write_word(id, notice[0]);
+            if (param) write_word(param, notice[1]);
+            if (!listener->pending) write_word(find_event(listener->handle) + 4, 0);
+            ctx.r3.u64 = 1;
+            break;
+        }
+    }
+    reached("XNotifyGetNext", ctx);
 }
 
 REX_EXTERN(__imp__XAudioGetSpeakerConfig) {
@@ -1314,6 +1555,9 @@ REX_EXTERN(__imp__XAudioGetSpeakerConfig) {
     ctx.r3.u64 = 0;
     reached("XAudioGetSpeakerConfig", ctx);
 }
+
+#include "orbis-audio.inc"
+#include "orbis-files.inc"
 
 REX_EXTERN(__imp__NtSetEvent) {
     KernelLock guard;
@@ -1406,7 +1650,7 @@ void dispatch_xenos_interrupt(u32 mask, KernelLock& guard) {
         callback(ctx, guest_base);
         guard.acquire();
         ctx.fpscr.SetCSR(host_fpscr);
-        std::printf("OTOMEDIUS XENOS IRQ RETURN cpu=%u\n", cpu);
+        trace("OTOMEDIUS XENOS IRQ RETURN cpu=%u\n", cpu);
     }
 }
 
@@ -1447,10 +1691,11 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                             type == 1 ? 2 : ((header >> 16) & 0x3fff) + 1;
         if (payload >= stream.words) stop("incomplete Xenos packet");
         if (header && xenos_ring.submissions < 2) {
-            std::printf("OTOMEDIUS PM4 depth=%u offset=%u header=%08x payload=%u",
-                        depth, stream.offset, header, payload);
-            for (u32 i = 1; i <= payload && i <= 4; ++i) std::printf(" %08x", stream.word(i));
-            std::putchar('\n');
+            char words[4 * 9 + 1]{};
+            for (u32 i = 1; i <= payload && i <= 4; ++i)
+                std::snprintf(words + (i - 1) * 9, 10, " %08x", stream.word(i));
+            trace("OTOMEDIUS PM4 depth=%u offset=%u header=%08x payload=%u%s",
+                  depth, stream.offset, header, payload, words);
         }
         if (header && type == 0) {
             const u32 reg = header & 0x7fff;
@@ -1515,7 +1760,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     shader.hash *= 1099511628211ull;
                 }
                 if (xenos_ring.submissions < 2)
-                    std::printf("OTOMEDIUS XENOS SHADER stage=%u words=%u hash=%016llx\n",
+                    trace("OTOMEDIUS XENOS SHADER stage=%u words=%u hash=%016llx\n",
                                 stage, words, static_cast<unsigned long long>(shader.hash));
                 break;
             }
@@ -1547,7 +1792,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 }
                 [[fallthrough]];
             case PM4_DRAW_INDX:
-                std::printf("OTOMEDIUS XENOS DRAW opcode=%02x vs=%016llx ps=%016llx mode=%08x color=%08x depth=%08x\n",
+                trace("OTOMEDIUS XENOS DRAW opcode=%02x vs=%016llx ps=%016llx mode=%08x color=%08x depth=%08x\n",
                             opcode, static_cast<unsigned long long>(xenos_shaders[0].hash),
                             static_cast<unsigned long long>(xenos_shaders[1].hash),
                             xenos_registers[static_cast<u32>(Register::RB_MODECONTROL)],
@@ -1572,7 +1817,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
             case PM4_XE_SWAP: {
                 if (payload != 4 || stream.word(1) != kSwapSignature || !gpu_memory(stream.word(2), 4))
                     stop("invalid Xenos swap packet");
-                std::printf("OTOMEDIUS XENOS SWAP RECEIVED %ux%u gpu=%08x\n",
+                trace("OTOMEDIUS XENOS SWAP RECEIVED %ux%u gpu=%08x\n",
                             stream.word(3), stream.word(4), stream.word(2));
                 stop("Xenos presentation backend unavailable");
             }
@@ -1601,7 +1846,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 const bool matched[] = {false, value < reference, value <= reference,
                     value == reference, value != reference, value >= reference, value > reference, true};
                 if (!matched[info & 7]) {
-                    std::printf("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
+                    trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
                                 info, address, value, reference, mask);
                     stop("unsatisfied Xenos wait condition");
                 }
@@ -1620,7 +1865,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 break;
             }
             default:
-                std::printf("OTOMEDIUS XENOS unhandled opcode=%02x depth=%u header=%08x\n",
+                trace("OTOMEDIUS XENOS unhandled opcode=%02x depth=%u header=%08x\n",
                             opcode, depth, header);
                 stop("Xenos opcode execution boundary");
             }
@@ -1646,13 +1891,17 @@ PPCFunc* ResolveFunction(u32 address) {
     if (address >= xam_thunks && !(address & 3) &&
         address - xam_thunks < sizeof(xam_exports) / sizeof(*xam_exports) * 4)
         return xam_entry;
-    std::printf("OTOMEDIUS unresolved indirect address=%08x\n", address);
+    trace("OTOMEDIUS unresolved indirect address=%08x\n", address);
     stop("indirect dispatch");
 }
 void Trap(PPCContext& ctx, u8*, u16) { stop("guest trap", 1, u32(ctx.lr)); }
 u32 MMIOLoad32(u32 address) {
+    if (MMIOBlockOf(address) == MMIOBlock::kAPU) {
+        KernelLock guard;
+        if (const u32* value = xma_control_register(address)) return *value;
+    }
     if (MMIOBlockOf(address) != MMIOBlock::kGPU || (address & 3)) {
-        std::printf("OTOMEDIUS MMIO read address=%08x\n", address);
+        trace("OTOMEDIUS MMIO read address=%08x\n", address);
         stop("MMIO unsupported");
     }
     KernelLock guard;
@@ -1661,8 +1910,15 @@ u32 MMIOLoad32(u32 address) {
     return xenos_registers[reg];
 }
 void MMIOStore32(u32 address, u32 value) {
+    if (MMIOBlockOf(address) == MMIOBlock::kAPU) {
+        KernelLock guard;
+        if (u32* reg = xma_control_register(address)) {
+            *reg = value;
+            return;
+        }
+    }
     if (MMIOBlockOf(address) != MMIOBlock::kGPU || (address & 3)) {
-        std::printf("OTOMEDIUS MMIO write address=%08x value=%08x\n", address, value);
+        trace("OTOMEDIUS MMIO write address=%08x value=%08x\n", address, value);
         stop("MMIO unsupported");
     }
     KernelLock guard;
@@ -1685,9 +1941,8 @@ void MMIOStore32(u32 address, u32 value) {
     }
     xenos_executing = false;
     if (++xenos_ring.submissions <= 2) {
-        std::printf("OTOMEDIUS XENOS SUBMISSION PASS start=%u end=%u words=%u me_words=%u me_flags=%08x masked_points=%u\n",
+        trace("OTOMEDIUS XENOS SUBMISSION PASS start=%u end=%u words=%u me_words=%u me_flags=%08x masked_points=%u\n",
                     start, value, pending, xenos_micro_engine_size, xenos_micro_engine[0], xenos_masked_points);
-        std::fflush(stdout);
     }
 }
 } // namespace rex::ppc
@@ -1700,13 +1955,13 @@ extern "C" void __assert_fail(const char*, const char*, int, const char*) {
 }
 
 int main() {
-    std::puts("OTOMEDIUS Orbis entry diagnostic");
+    trace("OTOMEDIUS Orbis entry diagnostic");
     if (pthread_mutex_init(&kernel_lock, nullptr) || pthread_cond_init(&kernel_changed, nullptr))
         stop("kernel synchronization initialization failed");
     void* address = nullptr;
     const int result = sceKernelReserveVirtualRange(&address, address_space_size, 0, page);
     if (result || !address) {
-        std::printf("OTOMEDIUS RESERVE rc=%08x\n", unsigned(result));
+        trace("OTOMEDIUS RESERVE rc=%08x\n", unsigned(result));
         stop("guest address space unavailable");
     }
     guest_base = static_cast<u8*>(address);
@@ -1746,7 +2001,7 @@ int main() {
     ctx.r13.u64 = pcr_address;
     ctx.lr = 0xbcbcbcbc;
     ctx.vscr.nj = 1;
-    std::puts("OTOMEDIUS entering Xbox 360 xstart");
+    trace("OTOMEDIUS entering Xbox 360 xstart");
     xstart(ctx, guest_base);
     stop("guest returned before checkpoint");
 }

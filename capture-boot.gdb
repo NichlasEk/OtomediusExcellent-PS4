@@ -61,7 +61,7 @@ class ImportBreakpoint(gdb.Breakpoint):
               (count, self.location, reg(ctx,1) & 0xffffffff, reg(ctx,2) & 0xffffffff, reg(ctx,4) & 0xffffffff))
         if count < limit:
             name = self.location
-            a, b = reg(ctx,1), reg(ctx,2)
+            a, b = reg(ctx,1) & 0xffffffff, reg(ctx,2) & 0xffffffff
             if name.endswith("NtAllocateVirtualMemory"):
                 args = [int.from_bytes(inferior.read_memory(ctx + offs[2] + i * 8,8), "little") for i in range(1,4)]
                 print("alloc",word(a),word(b),*[hex(x) for x in args])
