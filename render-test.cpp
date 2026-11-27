@@ -168,4 +168,38 @@ int main() {
     bc.prepare();
     assert(bc.texel(0,0)[3] == 0 && bc.texel(1,0)[3] == 1);
     puts("packed tiled BC1, BC2, BC3 and texture cache invalidation passed");
+
+    texture.format = TextureFormat::k_8;
+    texture.packed_mips = 0;
+    texture.size_2d.width = texture.size_2d.height = 31;
+    texture.swizzle = 0;
+    texture.endianness = Endian::k8in32;
+    auto plane = bind_format();
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            memory[32768 + (scanout_tile_offset(x,y,32,0) ^ 3)] = static_cast<u8>(x + 2*y);
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            assert(std::fabs(plane.texel(x,y)[0] - float(x+2*y)/255.f) < 0.00001f);
+    puts("tiled eight-bit video plane and byte order passed");
+
+    texture.tiled = 0;
+    texture.endianness = Endian::kNone;
+    for (unsigned i = 0; i < 3; ++i) {
+        texture.base_address = 8 + i;
+        std::memset(memory + ((8+i)<<12), i == 0 ? 128 : i == 1 ? 32 : 64, 1024);
+        std::memcpy(xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_00_0) + i*6,
+                    &texture, sizeof(texture));
+    }
+    float matrix[3][4]{{0,0,0,0}, {1,1,1,0}, {-1,-1,0,0}};
+    std::memcpy(xenos_registers + unsigned(Register::SHADER_CONSTANT_000_X) + 253*4, matrix, sizeof(matrix));
+    float triangles[6][5]{{0,0,0,0,0},{8,0,0,1,0},{0,8,0,0,1},
+                          {0,8,0,0,1},{8,0,0,1,0},{8,8,0,1,1}};
+    std::memcpy(memory + 512,triangles,sizeof(triangles));
+    color.size = 30;
+    std::memcpy(xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_31_4),&color,sizeof(color));
+    MovieSampler movie;
+    assert(movie.bind() && draw_solid_rect(false,&movie));
+    assert(edram_sample(20,2,3,3,false) == 0xffa020c0);
+    puts("three-plane movie shader and six-vertex draw passed");
 }

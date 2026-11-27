@@ -1,6 +1,7 @@
 // Position (float3, W=1) and an interpolated float4 color from vertex fetch register 0 (vf95 in the
 // disassembly).
-bool draw_solid_rect(bool null_texture_quad = false, const TextureSampler *sampler = nullptr) {
+template<typename Sampler = TextureSampler>
+bool draw_solid_rect(bool null_texture_quad = false, const Sampler *sampler = nullptr) {
     using namespace rex::xenos;
     auto reg_word = [](Register reg) { return xenos_registers[static_cast<u32>(reg)]; };
     const bool quad = null_texture_quad || sampler;
@@ -26,18 +27,33 @@ bool draw_solid_rect(bool null_texture_quad = false, const TextureSampler *sampl
                                                         : Register::SHADER_CONSTANT_FETCH_00_0),
                 sizeof(fetch));
     const u32 first = reg_word(Register::VGT_INDX_OFFSET);
+    constexpr bool movie = std::is_same_v<Sampler, MovieSampler>;
     const unsigned count_vertices = quad ? 4 : 3;
-    if (fetch.type != FetchConstantType::kVertex || (u64(first) + count_vertices) * 7 > fetch.size)
+    const unsigned fetched = movie ? 6 : count_vertices;
+    const unsigned stride = movie ? 5 : 7;
+    if (fetch.type != FetchConstantType::kVertex || (u64(first) + fetched) * stride > fetch.size)
         return false;
-    const u8 *data = gpu_memory(fetch.address * 4 + first * 28, count_vertices * 28);
+    const u8 *data = gpu_memory(fetch.address * 4 + first * stride * 4, fetched * stride * 4);
     if (!data)
         return false;
+    // The movie supplies two triangle-list primitives: TL, TR, BL and
+    // the three corners of the complementary triangle, in winding order.
+    unsigned fourth = 3;
+    if constexpr (movie) {
+        unsigned matches = 0;
+        for (unsigned i = 3; i < 6; ++i) {
+            if (!std::memcmp(data+i*20,data+20,20)) matches |= 1;
+            else if (!std::memcmp(data+i*20,data+40,20)) matches |= 2;
+            else fourth = i;
+        }
+        if (matches != 3) return false;
+    }
     float vertex[4][7];
     float uv[4][2]{};
     for (unsigned i = 0; i < count_vertices; ++i) {
         auto word = [&](unsigned c) {
             u32 raw;
-            std::memcpy(&raw, data + (i * 7 + c) * 4, 4);
+            std::memcpy(&raw, data + ((i == 3 ? fourth : i) * stride + c) * 4, 4);
             return GPUSwap(raw, fetch.endian);
         };
         for (unsigned c = 0; c < 3; ++c) {
@@ -45,15 +61,15 @@ bool draw_solid_rect(bool null_texture_quad = false, const TextureSampler *sampl
             if (!std::isfinite(vertex[i][c]))
                 return false;
         }
-        if (quad && std::bit_cast<float>(word(3)) != 1.f)
+        if (quad && !movie && std::bit_cast<float>(word(3)) != 1.f)
             return false;
         if (sampler) {
-            const u32 color = word(4);
+            const u32 color = movie ? UINT32_MAX : word(4);
             constexpr unsigned shift[]{16, 8, 0, 24};
             for (unsigned c = 0; c < 4; ++c)
                 vertex[i][3 + c] = float((color >> shift[c]) & 255) / 255.f;
-            uv[i][0] = std::bit_cast<float>(word(5));
-            uv[i][1] = std::bit_cast<float>(word(6));
+            uv[i][0] = std::bit_cast<float>(word(movie ? 3 : 5));
+            uv[i][1] = std::bit_cast<float>(word(movie ? 4 : 6));
             if (!std::isfinite(uv[i][0]) || !std::isfinite(uv[i][1]))
                 return false;
         } else {

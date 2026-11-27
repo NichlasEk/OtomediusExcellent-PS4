@@ -2377,6 +2377,13 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         // A weighted sum of zero samples contributes zero to the additive blend.
                         if (all_null) break;
                     }
+                    if (mode == 4 && draw.prim_type == PrimitiveType::kTriangleList &&
+                        draw.source_select == SourceSelect::kAutoIndex && draw.num_indices == 6 &&
+                        xenos_shaders[0].hash == 0xfda03f2287ec351cull &&
+                        xenos_shaders[1].hash == 0xc1849d826b3bdeb5ull) {
+                        MovieSampler movie;
+                        if (movie.bind() && draw_solid_rect(false,&movie)) break;
+                    }
                     bool sprite_quad = draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
                                        draw.source_select == SourceSelect::kAutoIndex;
                     if (draw.prim_type == PrimitiveType::kTriangleList && draw.num_indices == 6 &&

@@ -15,7 +15,7 @@ struct TextureSampler {
         if (fetch.type == FetchConstantType::kInvalidTexture)
             return true;
         if (fetch.type != FetchConstantType::kTexture ||
-            (fetch.format != TextureFormat::k_8_8_8_8 && fetch.format != TextureFormat::k_DXT1 &&
+            (fetch.format != TextureFormat::k_8 && fetch.format != TextureFormat::k_8_8_8_8 && fetch.format != TextureFormat::k_DXT1 &&
              fetch.format != TextureFormat::k_DXT2_3 && fetch.format != TextureFormat::k_DXT4_5) ||
             fetch.stacked || fetch.exp_adjust || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
             fetch.sign_y != TextureSign::kUnsigned || fetch.sign_z != TextureSign::kUnsigned ||
@@ -28,7 +28,9 @@ struct TextureSampler {
         pitch = fetch.pitch << 5;
         if (pitch < width)
             return false;
-        if (fetch.format != TextureFormat::k_8_8_8_8) {
+        if (fetch.format == TextureFormat::k_8)
+            log_bytes = 0;
+        else if (fetch.format != TextureFormat::k_8_8_8_8) {
             block_size = 4;
             log_bytes = fetch.format == TextureFormat::k_DXT1 ? 3 : 4;
         }
@@ -45,6 +47,9 @@ struct TextureSampler {
         if (fetch.tiled)
             rows = (rows + 31) & ~31u;
         storage_bytes = (pitch * rows) << log_bytes;
+        if (!log_bytes && fetch.tiled)
+            storage_bytes = scanout_tile_offset((origin_x + width - 1) & ~31u,
+                                                (origin_y + height - 1) & ~31u, pitch, 0) + 0xa00;
         bytes = gpu_memory(fetch.base_address << 12, storage_bytes);
         return bytes != nullptr;
     }
@@ -100,7 +105,15 @@ struct TextureSampler {
             std::memcpy(&raw, bytes + offset + n * 4, 4);
             return rex::xenos::GPUSwap(raw, fetch.endianness);
         };
-        u32 word = load(0);
+        u32 word;
+        if (!log_bytes) {
+            const u32 lane = offset & 3u;
+            u32 raw;
+            std::memcpy(&raw, bytes + (offset & ~3u), sizeof(raw));
+            word = (rex::xenos::GPUSwap(raw, fetch.endianness) >> (8*lane)) & 255;
+        } else {
+            word = load(0);
+        }
         if (block_size == 4) {
             using namespace rex::xenos;
             const unsigned index = 4 * (row & 3) + (col & 3);
@@ -175,5 +188,36 @@ struct TextureSampler {
         const auto a = texel(col, row), b = texel(col + 1, row), c = texel(col, row + 1),
                    d = texel(col + 1, row + 1);
         return (a + (b - a) * x) * (1.f - y) + (c + (d - c) * x) * y;
+    }
+};
+
+// Pixel shader c1849d826b3bdeb5 samples three video planes and applies
+// the conversion matrix supplied by the title in c253..c255.
+struct MovieSampler {
+    TextureSampler planes[3];
+    float constants[3][4];
+    bool bytes = false;
+
+    bool bind() {
+        using namespace rex::xenos;
+        for (unsigned slot = 0; slot < 3; ++slot)
+            if (!planes[slot].bind(slot) || !planes[slot].bytes ||
+                planes[slot].fetch.format != TextureFormat::k_8) return false;
+        const unsigned first = xenos_reg<reg::SQ_PS_CONST>().base + 253;
+        if (first + 2 >= 512) return false;
+        std::memcpy(constants, xenos_registers + unsigned(Register::SHADER_CONSTANT_000_X) + first*4,
+                    sizeof(constants));
+        bytes = true;
+        return true;
+    }
+
+    Sample4 sample(float s, float t) const {
+        const float y = planes[0].sample(s,t)[0] * constants[1][0];
+        const float u = planes[1].sample(s,t)[0];
+        const float v = planes[2].sample(s,t)[0];
+        return {std::clamp(y + constants[0][0] + v*constants[1][1],0.f,1.f),
+                std::clamp(y + constants[0][2] + u*constants[2][0] + v*constants[2][1] +
+                           constants[1][3] + constants[0][3],0.f,1.f),
+                std::clamp(y + constants[0][1] + u*constants[1][2],0.f,1.f), 1.f};
     }
 };

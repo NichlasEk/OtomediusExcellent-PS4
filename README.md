@@ -105,7 +105,10 @@ att verifiera.
 Med den optimerade PPC-koden kom första färgade bilden efter cirka nio sekunder.
 Under Konami-skärmen läste spelet en Start-tryckning (`0010`) och därefter
 släppet (`0000`) via shadPS4. Spelet öppnade sedan `SEQ_OP/op_000.wmv`
-och startade två arbetstrådar. Den ena nådde `NtSuspendThread`.
+och avkodade filmens tre åttabitarsplan. Renderaren kör filmens YUV-till-RGB-
+omvandling med spelets shaderkonstanter och presenterar stjärnhimlen över
+VideoOut. En skärmdump finns i `build/otomedius-shad-intro.png`. Start under
+filmen fick uppspelningen att avslutas och filmtrådarna att stängas ned.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
 Som referens visar ReXGlue med Vulkan på Linux spelets uppstartslogotyp
 med samma lokala rip.
