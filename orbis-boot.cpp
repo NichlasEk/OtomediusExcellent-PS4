@@ -95,7 +95,7 @@ enum HeapPage : u8 { unmapped_page, committed_page, decommitted_page };
 std::atomic<HeapPage> heap_pages[heap_limit / heap_granularity];
 HeapRegion heap_regions[64];
 std::atomic<unsigned> heap_count;
-u32 heap_next = heap_address;
+
 struct PhysicalRegion {
     u32 cpu;
     u32 gpu;
@@ -136,6 +136,7 @@ struct Worker {
     u8 suspended;
     bool entered;
     bool finished;
+    bool handle_closed;
     bool resumed_by_title;
     pthread_t host_thread;
 
@@ -489,17 +490,21 @@ REX_EXTERN(__imp__NtAllocateVirtualMemory) {
     const u32 size = (requested + heap_granularity - 1) & -heap_granularity;
     const u32 flags = ctx.r5.u32;
     if (!addr && (flags == 0x60002000 || flags == 0x60801000)) {
-        const unsigned index = heap_count.load();
-        if (index == sizeof(heap_regions) / sizeof(*heap_regions) ||
-            u64(heap_next) + size > heap_address + heap_limit)
-            stop("diagnostic heap capacity reached");
-        addr = heap_next;
-        HeapRegion& region = heap_regions[index];
-        region.address = addr;
-        region.size = size;
-        heap_next += size;
-        if (flags == 0x60801000) commit_heap(addr, size);
-        heap_count = index + 1;
+        const unsigned count = heap_count.load();
+        unsigned index = 0;
+        addr = heap_address;
+        while (index < count && u64(addr) + size > heap_regions[index].address) {
+            addr = heap_regions[index].address + heap_regions[index].size;
+            ++index;
+        }
+        if (count == std::size(heap_regions) || u64(addr) + size > heap_address + heap_limit) {
+            ctx.r3.u64 = rex::kernel::X_STATUS_NO_MEMORY;
+            return;
+        }
+        std::move_backward(heap_regions+index,heap_regions+count,heap_regions+count+1);
+        heap_regions[index] = {addr,size};
+        if (flags == 0x60801000) commit_heap(addr,size);
+        heap_count = count+1;
     } else if (flags == 0x60001000 && addr) {
         if (!heap_reserved(addr, size)) unbound("unsupported guest commit range", ctx);
         commit_heap(addr, size);
@@ -519,6 +524,45 @@ REX_EXTERN(__imp__NtFreeVirtualMemory) {
     u8* size = checked(ctx.r4.u32, 4);
     const u32 start = read_word(addr);
     const u32 bytes = read_word(size);
+    if (ctx.r5.u32 == kXMemRelease && !ctx.r6.u32) {
+        ctx.r3.u64 = X_STATUS_MEMORY_NOT_ALLOCATED;
+        const unsigned count = heap_count.load();
+        for (unsigned i=0; i<count; ++i) {
+            const HeapRegion region = heap_regions[i];
+            if (start < region.address || u64(start) >= u64(region.address)+region.size) continue;
+            const u32 first = start & -heap_granularity;
+            const u64 end = bytes ? (u64(start)+bytes+heap_granularity-1) & -u64(heap_granularity)
+                                  : u64(region.address)+region.size;
+            if ((!bytes && first != region.address) || end > u64(region.address)+region.size)
+                return;
+            const u32 head = first-region.address;
+            const u32 tail = u32(region.address+region.size-end);
+            if (head && tail && count == std::size(heap_regions)) { ctx.r3.u64 = X_STATUS_NO_MEMORY; return; }
+            for (u32 p=first; p<end; p+=heap_granularity) {
+                auto& state = heap_pages[(p-heap_address)/heap_granularity];
+                if (state != unmapped_page && sceKernelMunmap(guest_base+p,heap_granularity))
+                    unbound("guest heap release failed",ctx);
+                state = unmapped_page;
+            }
+            if (head && tail) {
+                std::move_backward(heap_regions+i+1,heap_regions+count,heap_regions+count+1);
+                heap_regions[i+1] = {u32(end),tail};
+                heap_count = count+1;
+            }
+            if (head) heap_regions[i].size = head;
+            else if (tail) heap_regions[i] = {u32(end),tail};
+            else {
+                std::move(heap_regions+i+1,heap_regions+count,heap_regions+i);
+                heap_count = count-1;
+            }
+            write_word(addr,first);
+            write_word(size,u32(end-first));
+            ctx.r3.u64 = X_STATUS_SUCCESS;
+            reached("NtFreeVirtualMemory release",ctx);
+            return;
+        }
+        return;
+    }
     if (ctx.r5.u32 != kXMemDecommit || ctx.r6.u32)
         unbound("unsupported guest free type", ctx);
     ctx.r3.u64 = start ? X_STATUS_SUCCESS : X_STATUS_MEMORY_NOT_ALLOCATED;
@@ -1449,7 +1493,7 @@ REX_EXTERN(__imp__NtCreateEvent) {
 namespace {
 Worker* find_worker(u32 id, bool by_address = false) {
     for (u32 i = 0; i < worker_count.load(); ++i)
-        if ((by_address ? workers[i].object() : workers[i].handle) == id) return &workers[i];
+        if ((by_address ? workers[i].object() == id : !workers[i].handle_closed && workers[i].handle == id)) return &workers[i];
     return nullptr;
 }
 
@@ -1490,6 +1534,23 @@ void observe_workers() {
     trace("OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3");
 }
 
+void finish_worker(Worker& worker, u32 status, KernelLock& guard) {
+    using namespace rex::kernel;
+    u8* object = guest_base + worker.object();
+    object[offsetof(X_KTHREAD,terminated)] = 1;
+    object[offsetof(X_KTHREAD,thread_state)] = kKThreadStateTerminated;
+    write_word(object + offsetof(X_KTHREAD,exit_status), status);
+    write_word(object + 4,1);
+    worker.finished = true;
+    guard.notify();
+}
+
+u8* find_wait_object(u32 handle) {
+    if (auto* event = find_event(handle)) return event;
+    if (auto* worker = find_worker(handle)) return guest_base + worker->object();
+    return nullptr;
+}
+
 void* worker_entry(void* argument) {
     auto& worker = *static_cast<Worker*>(argument);
     PPCContext ctx{};
@@ -1510,8 +1571,7 @@ void* worker_entry(void* argument) {
     title_function(worker.startup ? worker.startup : worker.entry)(ctx, guest_base);
     {
         KernelLock guard;
-        worker.finished = true;
-        guard.notify();
+        finish_worker(worker, ctx.r3.u32, guard);
     }
     return nullptr;
 }
@@ -1557,6 +1617,7 @@ REX_EXTERN(__imp__ExCreateThread) {
     write_word(pcr + 0x2a8, worker.pcr() + 0x100);
     u8* object = base + worker.object();
     using Thread = rex::kernel::X_KTHREAD;
+    object[0] = rex::kernel::kDispatcherThread;
     object[offsetof(Thread, process_type)] = rex::kernel::kXProcTypeUser;
     object[offsetof(Thread, process_type_dup)] = rex::kernel::kXProcTypeUser;
     object[offsetof(Thread, suspend_count)] = worker.suspended;
@@ -1578,6 +1639,17 @@ REX_EXTERN(__imp__ExCreateThread) {
     if (thread_id) write_word(thread_id, index + 2);
     ctx.r3.u64 = 0;
     reached("ExCreateThread", ctx);
+}
+
+REX_EXTERN(__imp__ExTerminateThread) {
+    {
+        KernelLock guard;
+        auto* worker = find_worker(thread_address(ctx),true);
+        if (!worker) unbound("termination outside a guest worker",ctx);
+        finish_worker(*worker,ctx.r3.u32,guard);
+        reached("ExTerminateThread",ctx);
+    }
+    pthread_exit(nullptr);
 }
 
 REX_EXTERN(__imp__ObReferenceObjectByHandle) {
@@ -1752,7 +1824,7 @@ REX_EXTERN(__imp__NtWaitForSingleObjectEx) {
     KernelLock guard;
     const u32 handle = ctx.r3.u32;
     Worker* thread = find_worker(thread_address(ctx), true);
-    u8* event = find_event(handle);
+    u8* event = find_wait_object(handle);
     if (ctx.r4.u32 > 1 || ctx.r5.u32 > 1)
         stop("unsupported event wait", 1, u32(ctx.lr));
     reached("NtWaitForSingleObjectEx", ctx);
@@ -1818,7 +1890,7 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
             if (read_word(events[i] + 4)) {
                 ++ready;
                 if (!all) {
-                    if (events[i][0] != kDispatcherManualResetEvent && events[i][0] != kDispatcherManualResetTimer)
+                    if (events[i][0] == kDispatcherAutoResetEvent || events[i][0] == kDispatcherAutoResetTimer || events[i][0] == kDispatcherSemaphore)
                         write_word(events[i] + 4, read_word(events[i] + 4) - 1);
                     return i;
                 }
@@ -1826,7 +1898,7 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
         }
         if (all && ready == count) {
             for (u32 i = 0; i < count; ++i)
-                if (events[i][0] != kDispatcherManualResetEvent && events[i][0] != kDispatcherManualResetTimer)
+                if (events[i][0] == kDispatcherAutoResetEvent || events[i][0] == kDispatcherAutoResetTimer || events[i][0] == kDispatcherSemaphore)
                     write_word(events[i] + 4, read_word(events[i] + 4) - 1);
             return X_STATUS_SUCCESS;
         }
@@ -1845,7 +1917,7 @@ REX_EXTERN(__imp__KeWaitForSingleObject) {
     KernelLock guard;
     u8* event = checked(ctx.r3.u32, sizeof(X_DISPATCH_HEADER));
     const u32 timeout_addr = ctx.r7.u32;
-    if (event[0] > kDispatcherAutoResetEvent || ctx.r5.u32 > 1 || ctx.r6.u32)
+    if ((event[0] > kDispatcherAutoResetEvent && event[0] != kDispatcherThread) || ctx.r5.u32 > 1 || ctx.r6.u32)
         unbound("unsupported dispatcher wait", ctx);
     const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
     reached("KeWaitForSingleObject", ctx);
@@ -1899,7 +1971,7 @@ REX_EXTERN(__imp__KeWaitForMultipleObjects) {
     u8* events[64];
     for (u32 i = 0; i < count; ++i) {
         u8* event = checked(read_word(objects + i * 4), sizeof(X_DISPATCH_HEADER));
-        if (event[0] > kDispatcherAutoResetEvent && event[0] != kDispatcherSemaphore)
+        if (event[0] > kDispatcherAutoResetEvent && event[0] != kDispatcherSemaphore && event[0] != kDispatcherThread)
             unbound("unsupported dispatcher wait object", ctx);
         events[i] = event;
     }
@@ -1919,7 +1991,7 @@ REX_EXTERN(__imp__NtWaitForMultipleObjectsEx) {
     const u8* handles = checked(ctx.r4.u32, count * 4);
     u8* events[64];
     for (u32 i = 0; i < count; ++i) {
-        events[i] = find_event(read_word(handles + i * 4));
+        events[i] = find_wait_object(read_word(handles + i * 4));
         if (!events[i]) unbound("unsupported wait handle", ctx);
     }
     reached("NtWaitForMultipleObjectsEx", ctx);

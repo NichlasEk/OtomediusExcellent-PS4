@@ -216,5 +216,11 @@ REX_EXTERN(__imp__NtClose) {
         reached("NtClose", ctx);
         return;
     }
+    if (auto* worker = find_worker(handle)) {
+        worker->handle_closed = true;
+        ctx.r3.u64 = 0;
+        reached("NtClose",ctx);
+        return;
+    }
     unbound("unsupported close handle", ctx);
 }
