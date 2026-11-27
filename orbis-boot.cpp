@@ -925,12 +925,18 @@ REX_EXTERN(__imp__VdSetGraphicsInterruptCallback) {
 }
 
 REX_EXTERN(__imp__ExGetXConfigSetting) {
-    if (ctx.r3.u16 != 3 || ctx.r4.u16 != 0x000a) unbound("unsupported XConfig setting", ctx);
+    using namespace rex::kernel;
+    const u16 category = ctx.r3.u16, setting = ctx.r4.u16;
+    // The title asks for all seven timezone fields when creating a session.
+    const bool timezone = setting >= 1 && setting <= 7;
+    const bool video = setting == 0x000a;
     const u32 out = ctx.r5.u32;
     const u16 capacity = ctx.r6.u16;
     const u32 required = ctx.r7.u32;
     ctx.r3.u64 = rex::kernel::X_STATUS_SUCCESS;
-    if (out && capacity >= 4) write_word(checked(out, 4), 0x00040000);
+    if (category != 3) ctx.r3.u64 = X_STATUS_INVALID_PARAMETER_1;
+    else if (!timezone && !video) ctx.r3.u64 = X_STATUS_INVALID_PARAMETER_2;
+    else if (out && capacity >= 4) write_word(checked(out, 4), video ? 0x00040000 : 0);
     else if (out) ctx.r3.u64 = rex::kernel::X_STATUS_BUFFER_TOO_SMALL;
     else if (capacity) ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_PARAMETER_3;
     if (required) write_short(checked(required, 2), ctx.r3.u64 ? 0 : 4);
@@ -1357,14 +1363,6 @@ REX_EXTERN(__imp__XMsgInProcessCall) {
         break;
     }
     reached("XMsgInProcessCall",ctx);
-}
-
-REX_EXTERN(__imp__XMsgStartIORequest) {
-    if (ctx.r3.u32 != 0xfb || ctx.r4.u32 != 0x000b0006 || ctx.r5.u32 || ctx.r7.u32 != 24)
-        unbound("unsupported offline XAM request", ctx);
-    checked(ctx.r6.u32, ctx.r7.u32);
-    ctx.r3.u64 = 0;
-    reached("XMsgStartIORequest", ctx);
 }
 
 REX_EXTERN(__imp__RtlInitAnsiString) {
@@ -2612,8 +2610,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                             }
                         }
                     }
-                    if (sprite_list && mode == 4 && xenos_shaders[0].hash == 0x9ad1b357a2eba08full &&
-                        xenos_shaders[1].hash == 0xfae4b99e277848deull) {
+                    const bool indexed_material =
+                        (xenos_shaders[0].hash == 0x9ad1b357a2eba08full && xenos_shaders[1].hash == 0xfae4b99e277848deull) ||
+                        (xenos_shaders[0].hash == 0x2f27433c74ff92aaull && xenos_shaders[1].hash == 0x39f9d06bc798d164ull);
+                    if (sprite_list && mode == 4 && indexed_material) {
                         reg::VGT_DMA_SIZE dma{};
                         dma.value = stream.word(index+2);
                         if (draw_mesh(stream.word(index+1),draw.num_indices,draw.index_size,dma)) break;

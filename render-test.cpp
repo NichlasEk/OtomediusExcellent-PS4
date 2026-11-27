@@ -114,6 +114,15 @@ int main() {
     assert(sampler.bind(0));
     Sample4 mix = sampler.sample(0.5f, 0.5f);
     assert(mix[0] == 0.5f && mix[1] == 0.5f && mix[2] == 0 && mix[3] == 1);
+    TextureSampler wrapped = sampler;
+    wrapped.fetch.clamp_x = ClampMode::kRepeat;
+    for (bool cached : {false,true}) {
+        if (cached) wrapped.prepare();
+        auto seam=wrapped.sample(-1.f,.5f);
+        assert(seam[0]==.5f && seam[1]==.5f);
+        auto repeated=wrapped.sample(1.25f,.5f);
+        assert(repeated[0]==1.f && repeated[1]==0.f);
+    }
     color.size = 28;
     memcpy(xenos_registers + static_cast<u32>(Register::SHADER_CONSTANT_FETCH_31_4), &color, sizeof(color));
     float sprite[4][7] = {

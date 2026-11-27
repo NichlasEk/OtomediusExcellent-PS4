@@ -1,5 +1,42 @@
 #include "orbis-mesh-raster.inc"
 
+// A command processor executes one draw at a time. Bind each active fetch slot
+// on its first use, so untaken shader branches need no texture descriptor.
+struct MeshTextures {
+    TextureSampler slots[32]{};
+    u32 bound{};
+};
+static MeshTextures mesh_textures;
+void read_mesh_texture(const rex::xenos::ucode::TextureFetchInstruction &instr, const float *source,
+                       float *out) {
+    using namespace rex::xenos;
+    const unsigned slot = instr.GetFetchConstantIndex();
+    auto &sampler = mesh_textures.slots[slot];
+    if (!(mesh_textures.bound & (1u << slot))) {
+        if (!sampler.bind(slot))
+            stop("unsupported mesh texture descriptor");
+        mesh_textures.bound |= 1u << slot;
+    }
+    if (instr.GetOpcode() != ucode::FetchOpcode::kTextureFetch)
+        stop("unsupported mesh texture instruction");
+    if (!sampler.bytes)
+        return;
+    if (instr.GetDimension() != FetchOpDimension::k2D || instr.HasRegisterGradients() ||
+        instr.IsRegisterLODUsed() ||
+        (instr.HasMagFilter() && instr.GetMagFilter() != sampler.fetch.mag_filter) ||
+        (instr.HasMinFilter() && instr.GetMinFilter() != sampler.fetch.min_filter))
+        stop("unsupported mesh sampler state");
+    const unsigned swizzle = instr.GetSrcSwizzle();
+    float u = source[swizzle & 3], v = source[(swizzle >> 2) & 3];
+    if (instr.HasUnnormalizedCoordinates()) {
+        u /= sampler.width;
+        v /= sampler.height;
+    }
+    const auto pixel =
+        sampler.sample(u + instr.GetOffsetX() / sampler.width, v + instr.GetOffsetY() / sampler.height);
+    std::memcpy(out, &pixel, sizeof(pixel));
+}
+
 bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xenos::reg::VGT_DMA_SIZE dma) {
     using namespace rex::xenos;
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
@@ -16,15 +53,15 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
                                    [](u32 a, u32 n) -> const u8 * { return gpu_memory(a, n); });
     vs.SetShader(ShaderType::kVertex, program);
     const auto clip = xenos_reg<reg::PA_CL_CLIP_CNTL>();
-    // b128..b131 guard all texture fetches in this material's pixel shader.
-    if (xenos_registers[unsigned(Register::SHADER_CONSTANT_BOOL_128_159)] & 15)
-        return false;
+    mesh_textures = {};
     static u32 pixel_program[65536];
     for (u32 w = 0; w < xenos_shaders[1].words; ++w)
         pixel_program[w] = read_word(xenos_shaders[1].code + w * 4);
     rex::gpu::ShaderInterpreter ps(register_file,
                                    [](u32 a, u32 n) -> const u8 * { return gpu_memory(a, n); });
     ps.SetShader(ShaderType::kPixel, pixel_program);
+    ps.SetTextureRead(read_mesh_texture);
+    vs.SetTextureRead(read_mesh_texture);
     unsigned visible = 0;
     for (unsigned i = 0; i < count; i += 3) {
         MeshVertex triangle[3];

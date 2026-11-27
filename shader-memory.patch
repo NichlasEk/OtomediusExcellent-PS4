@@ -3,22 +3,37 @@
 @@ -32 +32 @@
 -  ShaderInterpreter(const xenos::RegisterFile& register_file, IPhysicalMemory& memory)
 +  ShaderInterpreter(const xenos::RegisterFile& register_file, const u8* (*memory)(u32,u32))
-@@ -128 +128 @@
+@@ -68,0 +69,2 @@
++  using TextureRead = void (*)(const xenos::ucode::TextureFetchInstruction&, const f32*, f32*);
++  void SetTextureRead(TextureRead read) { texture_read_ = read; }
+@@ -128 +130 @@
 -  IPhysicalMemory& physical_memory_;
 +  const u8* (*physical_memory_)(u32,u32);
+@@ -129,0 +132 @@
++  TextureRead texture_read_ = nullptr;
 --- interpreter.cpp
 +++ interpreter.cpp
-@@ -939,4 +938,0 @@
+@@ -104 +104,5 @@
+-              f32 zero_result[4] = {};
++              f32 sample[4]{};
++              if (texture_read_) {
++                const auto& tex = fetch_instr.GetTextureFetch();
++                texture_read_(tex, GetTempRegister(tex.GetSrcReg(), tex.IsSrcRelative()), sample);
++              }
+@@ -106 +110 @@
+-                               fetch_instr.GetDestSwizzle(), zero_result);
++                               fetch_instr.GetDestSwizzle(), sample);
+@@ -939,4 +942,0 @@
 -    const u32* memory_dwords = GetPhysicalToEndForRead<u32>(physical_memory_, 0);
 -    if (!memory_dwords) {
 -      return;
 -    }
-@@ -954 +950,4 @@
+@@ -954 +954,4 @@
 -        dword_value = xenos::GPUSwap(memory_dwords[dword_address_dwords], fetch_constant.endian);
 +        if (const auto* data = physical_memory_(dword_address_dwords * 4, sizeof(dword_value))) {
 +          std::memcpy(&dword_value, data, sizeof(dword_value));
 +          dword_value = xenos::GPUSwap(dword_value, fetch_constant.endian);
 +        }
-@@ -960 +959 @@
+@@ -960 +963 @@
 -    u32 packed_widths[4], packed_offsets[4];
 +    u32 packed_widths[4], packed_offsets[4]{};

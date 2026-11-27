@@ -102,8 +102,7 @@ Porten passerar sedan 700 presenterade bilder och visar den röda Konami-logotyp
 Lokala skärmdumpar från shadPS4 ligger i `build/otomedius-shad-esrb.png` och
 `build/otomedius-shad-konami.png`.
 Spritevägen samplar RGBA8 och BC1/BC2/BC3, använder vertexfärg, alfatest
-och blandning i EDRAM. Meny, styrning inne på en bana och speltempo återstår
-att verifiera.
+och blandning i EDRAM. Styrning inne på en bana och speltempo återstår att verifiera.
 Med den optimerade PPC-koden kom första färgade bilden efter cirka nio sekunder.
 Under Konami-skärmen läste spelet en Start-tryckning (`0010`) och därefter
 släppet (`0000`) via shadPS4. Spelet öppnade sedan `SEQ_OP/op_000.wmv`
@@ -117,6 +116,12 @@ visar en filmruta respektive titelskärmen.
 Vid första starten med tom sparmapp valde testet A i spardialogen. Spelet
 skrev 7 740 byte till `setting/setting.bin` och visade ”Save complete.”
 Skärmdumpen finns lokalt i `build/otomedius-shad-save-complete.png`.
+Vid omstart öppnade spelet sparfilen igen. Efter bekräftelse av offlineläget
+visades Aoba Anoas laddningsbild och huvudmenyn med Game Mode markerat.
+A öppnade Game Mode och menyn Level Select med Practice, Easy, Normal och Expert.
+Efter valet av Normal gick det att välja Aoba Anoa och hennes vapen.
+Skärmdumpar ligger i `build/otomedius-shad-main-menu.png`,
+`build/otomedius-shad-level-select.png` och `build/otomedius-shad-weapon-select.png`.
 Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
 Som referens visar ReXGlue med Vulkan på Linux spelets uppstartslogotyp
 med samma lokala rip.
@@ -153,6 +158,18 @@ clang++ -std=c++23 -I.deps/rexglue-sdk/include -Ibuild/tools/rex/include \
   -I.deps/rexglue-sdk/thirdparty/spdlog/include -I.deps/rexglue-sdk/thirdparty/simde \
   titles/otomedius-excellent/render-test.cpp -o build/otomedius-render-test
 build/otomedius-render-test
+```
+
+Ett separat test ritar två trianglar som delar kant och kontrollerar perspektiv,
+omvänt djup och båda färgmålen.
+
+```sh
+src=.deps/rexglue-sdk/src
+clang++ -std=c++23 -DREX_PHYSICAL_OFFSET_IN_CODE=0 -fsanitize=address,undefined \
+  -I"$src" -I.deps/rexglue-sdk/include -Ibuild/tools/rex/include \
+  -I.deps/rexglue-sdk/thirdparty/spdlog/include -I.deps/rexglue-sdk/thirdparty/simde \
+  titles/otomedius-excellent/mesh-test.cpp "$src/xenos/format.cpp" -o build/otomedius-mesh-test
+build/otomedius-mesh-test
 ```
 
 ## Kodgenerering

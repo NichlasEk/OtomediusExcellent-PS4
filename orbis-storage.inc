@@ -261,3 +261,32 @@ REX_EXTERN(__imp__XamContentSetThumbnail) {
     content_result(ctx,guard,ctx.r7.u32,ok ? X_ERROR_SUCCESS : X_ERROR_ACCESS_DENIED);
     reached("XamContentSetThumbnail",ctx);
 }
+
+REX_EXTERN(__imp__XMsgStartIORequest) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    const u32 message = ctx.r4.u32, overlap = ctx.r5.u32, length = ctx.r7.u32;
+    u32 result = X_E_INVALIDARG;
+    if (ctx.r3.u32 == 0xfb && ctx.r6.u32) {
+        if ((message == 0xb0006 && length == 24) || (message == 0xb0007 && length == 28)) {
+            const u8* args = checked(ctx.r6.u32,length);
+            result = read_word(args) == 0 ? X_E_SUCCESS : X_ERROR_NO_SUCH_USER;
+        } else if (message == 0xb0008 && length == 8) {
+            const u8* args = checked(ctx.r6.u32,8);
+            const u32 count = read_word(args), entries = read_word(args+4);
+            if (!count) result = X_E_SUCCESS;
+            else if (count <= 1000 && entries && u64(entries)+8*count <= (1ull<<32)) {
+                const auto* list = checked(entries,count*8);
+                result = X_E_SUCCESS;
+                for (u32 i=0;i<count && result==X_E_SUCCESS;++i) {
+                    if (read_word(list+8*i)) { result = X_ERROR_NO_SUCH_USER; break; }
+                    char name[32];
+                    std::snprintf(name,sizeof(name),".achievement-%08x",read_word(list+8*i+4));
+                    if (!store_content_file(storage_root,name,list+8*i,8)) result = X_E_FAIL;
+                }
+            }
+        }
+    }
+    content_result(ctx,guard,overlap,result);
+    reached("XMsgStartIORequest",ctx);
+}

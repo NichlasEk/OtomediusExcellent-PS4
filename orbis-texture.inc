@@ -20,8 +20,9 @@ struct TextureSampler {
             fetch.stacked || fetch.exp_adjust || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
             fetch.sign_y != TextureSign::kUnsigned || fetch.sign_z != TextureSign::kUnsigned ||
             fetch.sign_w != TextureSign::kUnsigned || fetch.mag_filter != fetch.min_filter ||
-            unsigned(fetch.mag_filter) > 1 || fetch.clamp_x != ClampMode::kClampToEdge ||
-            fetch.clamp_y != ClampMode::kClampToEdge)
+            unsigned(fetch.mag_filter) > 1 ||
+            (fetch.clamp_x != ClampMode::kClampToEdge && fetch.clamp_x != ClampMode::kRepeat) ||
+            (fetch.clamp_y != ClampMode::kClampToEdge && fetch.clamp_y != ClampMode::kRepeat))
             return false;
         width = fetch.size_2d.width + 1;
         height = fetch.size_2d.height + 1;
@@ -93,9 +94,17 @@ struct TextureSampler {
         decoded = entry.pixels;
     }
 
+    static unsigned address_texel(int index, unsigned size, rex::xenos::ClampMode mode) {
+        if (mode == rex::xenos::ClampMode::kRepeat) {
+            const int wrapped = index % int(size);
+            return wrapped < 0 ? wrapped + int(size) : wrapped;
+        }
+        return std::clamp(index, 0, int(size)-1);
+    }
+
     Sample4 texel(int x, int y) const {
-        unsigned col = std::clamp(x, 0, int(width) - 1);
-        unsigned row = std::clamp(y, 0, int(height) - 1);
+        unsigned col = address_texel(x,width,fetch.clamp_x);
+        unsigned row = address_texel(y,height,fetch.clamp_y);
         if (decoded) return decoded[row*width+col];
         const unsigned bx = origin_x + col / block_size, by = origin_y + row / block_size;
         const unsigned offset =
@@ -170,16 +179,20 @@ struct TextureSampler {
     Sample4 sample(float u, float v) const {
         if (!bytes)
             return {};
-        const float s = std::clamp(u, 0.f, 1.f) * width;
-        const float t = std::clamp(v, 0.f, 1.f) * height;
+        auto coordinate = [](float value,rex::xenos::ClampMode mode) {
+            if (!std::isfinite(value)) return 0.f;
+            return mode == rex::xenos::ClampMode::kRepeat ? value-std::floor(value) : std::clamp(value,0.f,1.f);
+        };
+        const float s = coordinate(u,fetch.clamp_x) * width;
+        const float t = coordinate(v,fetch.clamp_y) * height;
         if (fetch.mag_filter == rex::xenos::TextureFilter::kPoint)
             return texel(int(s), int(t));
         const int col = int(std::floor(s - 0.5f)), row = int(std::floor(t - 0.5f));
         const float x = s - 0.5f - col, y = t - 0.5f - row;
         if (decoded) {
-            const unsigned left = std::clamp(col,0,int(width)-1), right = std::clamp(col+1,0,int(width)-1);
-            const Sample4* top = decoded + unsigned(std::clamp(row,0,int(height)-1))*width;
-            const Sample4* bottom = decoded + unsigned(std::clamp(row+1,0,int(height)-1))*width;
+            const unsigned left = address_texel(col,width,fetch.clamp_x), right = address_texel(col+1,width,fetch.clamp_x);
+            const Sample4* top = decoded + address_texel(row,height,fetch.clamp_y)*width;
+            const Sample4* bottom = decoded + address_texel(row+1,height,fetch.clamp_y)*width;
             if (x == 0 && y == 0) return top[left];
             const auto upper = top[left] + (top[right]-top[left])*x;
             const auto lower = bottom[left] + (bottom[right]-bottom[left])*x;
