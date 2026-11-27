@@ -95,6 +95,12 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
             ++visible;
         }
     }
+    static bool stage_draw_logged = false;
+    if (!stage_draw_logged && xenos_shaders[1].hash == 0xfb09318d7970ff0eull) {
+        trace("OTOMEDIUS STAGE MESH indices=%u triangles=%u potentially_visible=%u textures=%08x",
+              count, count / 3, visible, mesh_textures.bound);
+        stage_draw_logged = true;
+    }
     static unsigned draws;
     if (++draws <= 3)
         trace("OTOMEDIUS MESH vertices=%u triangles=%u potentially_visible=%u", count, count / 3, visible);
