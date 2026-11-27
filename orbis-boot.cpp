@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cmath>
 #include <cstdio>
@@ -434,13 +435,9 @@ void commit_heap(u32 address, u32 size) {
 }
 } // namespace
 
-REX_EXTERN(__imp__ExAllocatePoolTypeWithTag) {
-    KernelLock guard;
-    const u32 bytes = ctx.r3.u32;
-    const u32 prefix = bytes <= 0xfd8 ? 8 : 0;
-    const u32 tag = ctx.r4.u32;
-    ctx.r3.u64 = 0;
-    if (bytes > pool_pages * page) return;
+namespace {
+u32 allocate_pool(u32 bytes,u32 prefix,u32 tag) {
+    if (!bytes || bytes > pool_pages*page-prefix) return 0;
     const u32 pages = (bytes + prefix + page - 1) / page;
     u32 consecutive = 0;
     for (u32 i = 0; i < pool_pages; ++i) {
@@ -455,20 +452,17 @@ REX_EXTERN(__imp__ExAllocatePoolTypeWithTag) {
         }
         pool_bytes[first] = bytes;
         for (u32 j = first; j <= i; ++j) pool_owner[j] = first + 1;
-        ctx.r3.u64 = addr + prefix;
-        reached("ExAllocatePoolTypeWithTag", ctx);
-        return;
+        return addr+prefix;
     }
+    return 0;
 }
 
-REX_EXTERN(__imp__ExFreePool) {
-    KernelLock guard;
-    const u32 address = ctx.r3.u32;
+void free_pool(u32 address, bool tagged, PPCContext& ctx) {
     if (!address) return;
     if (!in_pool(address, 1)) unbound("invalid pool release", ctx);
     const u32 first = (address - pool_base) / page;
     const u32 bytes = pool_bytes[first];
-    const u32 prefix = bytes <= 0xfd8 ? 8 : 0;
+    const u32 prefix = tagged && bytes <= 0xfd8 ? 8 : 0;
     const u32 pages = (bytes + prefix + page - 1) / page;
     if (pool_owner[first] != first + 1 || address % page != prefix)
         unbound("invalid pool allocation base", ctx);
@@ -476,7 +470,40 @@ REX_EXTERN(__imp__ExFreePool) {
         unbound("pool unmap failed", ctx);
     for (u32 i = first; i < first + pages; ++i) pool_owner[i] = 0;
     pool_bytes[first] = 0;
-    reached("ExFreePool", ctx);
+}
+}
+
+REX_EXTERN(__imp__ExAllocatePoolTypeWithTag) {
+    KernelLock guard;
+    const u32 bytes = ctx.r3.u32;
+    ctx.r3.u64 = allocate_pool(std::max(bytes,1u),bytes <= 0xfd8 ? 8 : 0,ctx.r4.u32);
+    reached("ExAllocatePoolTypeWithTag",ctx);
+}
+
+REX_EXTERN(__imp__ExFreePool) {
+    KernelLock guard;
+    free_pool(ctx.r3.u32,true,ctx);
+    reached("ExFreePool",ctx);
+}
+
+REX_EXTERN(__imp__XamAlloc) {
+    using namespace rex::kernel;
+    KernelLock guard;
+    const u32 flags = ctx.r3.u32;
+    if (!ctx.r5.u32) { ctx.r3.u64 = X_E_INVALIDARG; return; }
+    u8* out = checked(ctx.r5.u32,4);
+    write_word(out,0);
+    if (flags && !(flags & 0x14000000)) { ctx.r3.u64 = kXEUnexpected; return; }
+    const u32 ptr = allocate_pool(std::max(1u,ctx.r4.u32),0,0);
+    write_word(out,ptr);
+    ctx.r3.u64 = ptr ? X_E_SUCCESS : kXEOutOfMemory;
+    reached("XamAlloc",ctx);
+}
+
+REX_EXTERN(__imp__XamFree) {
+    KernelLock guard;
+    free_pool(ctx.r3.u32,false,ctx);
+    reached("XamFree",ctx);
 }
 
 REX_EXTERN(__imp__NtAllocateVirtualMemory) {
@@ -1291,6 +1318,31 @@ REX_EXTERN(__imp__XamUserGetSigninState) {
     reached("XamUserGetSigninState", ctx);
 }
 
+REX_EXTERN(__imp__XMsgInProcessCall) {
+    using namespace rex::kernel;
+    const u32 message = ctx.r4.u32;
+    if (ctx.r3.u32 != 0xfc) { ctx.r3.u64 = X_ERROR_NOT_FOUND; return; }
+    switch (message) {
+    case 0x58004: // Local logon ID
+    case 0x58006: // NAT type
+        if (!ctx.r5.u32 || (ctx.r6.u32 && ctx.r6.u32 != 4)) { ctx.r3.u64 = X_E_INVALIDARG; return; }
+        write_word(checked(ctx.r5.u32,4),1);
+        ctx.r3.u64 = X_E_SUCCESS;
+        break;
+    case 0x58007: // No remote service information in the offline profile.
+        ctx.r3.u64 = 0x80151802;
+        break;
+    case 0x58037: // Initialize presence
+    case 0x58046:
+        ctx.r3.u64 = X_E_SUCCESS;
+        break;
+    default:
+        ctx.r3.u64 = X_E_FAIL;
+        break;
+    }
+    reached("XMsgInProcessCall",ctx);
+}
+
 REX_EXTERN(__imp__XMsgStartIORequest) {
     if (ctx.r3.u32 != 0xfb || ctx.r4.u32 != 0x000b0006 || ctx.r5.u32 || ctx.r7.u32 != 24)
         unbound("unsupported offline XAM request", ctx);
@@ -1780,6 +1832,49 @@ GuestTimer* event_timer(u8* event) {
 }
 
 u32 wait_events(u8* const*, u32, bool, u32, PPCContext&, KernelLock&);
+}
+
+REX_EXTERN(__imp__KeQuerySystemTime) {
+    if (ctx.r3.u32) {
+        const u64 ticks = realtime_ticks() + 11644473600ull * 10'000'000;
+        u8* out = checked(ctx.r3.u32,8);
+        write_word(out,ticks >> 32);
+        write_word(out+4,u32(ticks));
+    }
+    reached("KeQuerySystemTime",ctx);
+}
+
+REX_EXTERN(__imp__RtlTimeToTimeFields) {
+    using namespace std::chrono;
+    const u8* in = checked(ctx.r3.u32,8);
+    const u64 ms = ((u64(read_word(in)) << 32) | read_word(in+4)) / 10000;
+    const sys_days date = sys_days{year{1601}/1/1} + days(ms / 86400000);
+    const year_month_day ymd{date};
+    const hh_mm_ss clock{milliseconds(ms % 86400000)};
+    const u16 fields[]{u16(int(ymd.year())),u16(unsigned(ymd.month())),u16(unsigned(ymd.day())),
+                       u16(clock.hours().count()),u16(clock.minutes().count()),u16(clock.seconds().count()),
+                       u16(clock.subseconds().count()),u16(weekday(date).c_encoding())};
+    u8* out = checked(ctx.r4.u32,16);
+    for (unsigned i=0; i<8; ++i) write_short(out+2*i, fields[i]);
+    reached("RtlTimeToTimeFields",ctx);
+}
+
+REX_EXTERN(__imp__RtlTimeFieldsToTime) {
+    using namespace std::chrono;
+    const u8* in = checked(ctx.r3.u32,16);
+    const int yr = read_short(in);
+    const unsigned mo = read_short(in+2), d = read_short(in+4), h = read_short(in+6),
+                   m = read_short(in+8), sec = read_short(in+10), ms = read_short(in+12);
+    ctx.r3.u64 = 0;
+    const year_month_day ymd{year(yr),month(mo),day(d)};
+    if (yr < 1601 || yr > 30828 || mo > 12 || d > 31 || !ymd.ok() || h>23 || m>59 || sec>59 || ms>999) return;
+    const u64 elapsed = (sys_days(ymd)-sys_days{year{1601}/1/1}).count();
+    const u64 ticks = ((((elapsed*24+h)*60+m)*60+sec)*1000+ms)*10000;
+    u8* out = checked(ctx.r4.u32,8);
+    write_word(out,ticks >> 32);
+    write_word(out+4,u32(ticks));
+    ctx.r3.u64 = 1;
+    reached("RtlTimeFieldsToTime",ctx);
 }
 
 REX_EXTERN(__imp__NtCreateTimer) {
