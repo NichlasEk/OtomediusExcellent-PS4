@@ -197,12 +197,17 @@ struct MovieSampler {
     TextureSampler planes[3];
     float constants[3][4];
     bool bytes = false;
+    bool linear_planes = true;
 
     bool bind() {
         using namespace rex::xenos;
-        for (unsigned slot = 0; slot < 3; ++slot)
-            if (!planes[slot].bind(slot) || !planes[slot].bytes ||
-                planes[slot].fetch.format != TextureFormat::k_8) return false;
+        for (unsigned slot = 0; slot < 3; ++slot) {
+            auto& plane = planes[slot];
+            if (!plane.bind(slot) || !plane.bytes || plane.fetch.format != TextureFormat::k_8) return false;
+            linear_planes &= !plane.fetch.tiled && plane.fetch.endianness == Endian::kNone &&
+                             !(plane.fetch.swizzle & 7) && plane.fetch.mag_filter == TextureFilter::kLinear &&
+                             !plane.origin_x && !plane.origin_y;
+        }
         const unsigned first = xenos_reg<reg::SQ_PS_CONST>().base + 253;
         if (first + 2 >= 512) return false;
         std::memcpy(constants, xenos_registers + unsigned(Register::SHADER_CONSTANT_000_X) + first*4,
@@ -212,9 +217,21 @@ struct MovieSampler {
     }
 
     Sample4 sample(float s, float t) const {
-        const float y = planes[0].sample(s,t)[0] * constants[1][0];
-        const float u = planes[1].sample(s,t)[0];
-        const float v = planes[2].sample(s,t)[0];
+        auto channel = [&](const TextureSampler& p) {
+            if (!linear_planes) return p.sample(s,t)[0];
+            const float x = std::clamp(s*p.width-.5f,0.f,float(p.width-1));
+            const float y = std::clamp(t*p.height-.5f,0.f,float(p.height-1));
+            const int left = int(x), top = int(y);
+            const int right = std::min(left+1,int(p.width)-1);
+            const u8* a = p.bytes+top*p.pitch;
+            const u8* b = p.bytes+std::min(top+1,int(p.height)-1)*p.pitch;
+            const float upper = a[left]+(a[right]-a[left])*(x-left);
+            const float lower = b[left]+(b[right]-b[left])*(x-left);
+            return (upper+(lower-upper)*(y-top))*(1.f/255.f);
+        };
+        const float y = channel(planes[0]) * constants[1][0];
+        const float u = channel(planes[1]);
+        const float v = channel(planes[2]);
         return {std::clamp(y + constants[0][0] + v*constants[1][1],0.f,1.f),
                 std::clamp(y + constants[0][2] + u*constants[2][0] + v*constants[2][1] +
                            constants[1][3] + constants[0][3],0.f,1.f),

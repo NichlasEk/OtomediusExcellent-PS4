@@ -201,5 +201,20 @@ int main() {
     MovieSampler movie;
     assert(movie.bind() && draw_solid_rect(false,&movie));
     assert(edram_sample(20,2,3,3,false) == 0xffa020c0);
-    puts("three-plane movie shader and six-vertex draw passed");
+    texture.mag_filter = texture.min_filter = TextureFilter::kLinear;
+    for (unsigned i=0; i<3; ++i) {
+        texture.base_address = 8+i;
+        for (unsigned xy=0; xy<1024; ++xy) memory[((8+i)<<12)+xy] = u8(xy*7+i);
+        std::memcpy(xenos_registers+unsigned(Register::SHADER_CONSTANT_FETCH_00_0)+i*6,
+                    &texture,sizeof(texture));
+    }
+    MovieSampler fast;
+    assert(fast.bind() && fast.linear_planes);
+    auto reference = fast;
+    reference.linear_planes = false;
+    for (float s : {0.f,.07f,.45f,1.f})
+        for (float t : {0.f,.33f,.87f,1.f})
+            for (unsigned c=0; c<4; ++c)
+                assert(std::fabs(fast.sample(s,t)[c]-reference.sample(s,t)[c]) < .00001f);
+    puts("three-plane movie shader, bilinear filtering and six-vertex draw passed");
 }
