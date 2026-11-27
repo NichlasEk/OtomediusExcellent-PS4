@@ -1,0 +1,18 @@
+[project]
+name = "otomedius_excellent"
+
+[entrypoint]
+file_path = "default.xex"
+out_directory_path = "generated"
+
+# The byte table at 0x82079FC0 ends at the next table, 0x82079FD0.
+# ReXGlue otherwise reads 512 cases and scans through the next .pdata function.
+[[entrypoint.switch_tables]]
+address = 0x8248500C
+register = 11
+labels = [
+    0x82485040, 0x82485040, 0x82485040, 0x82485040,
+    0x82485118, 0x82485040, 0x82485040, 0x82485040,
+    0x82485040, 0x82485010, 0x82485040, 0x82485040,
+    0x82485010, 0x82485010, 0x82485010, 0x82485010,
+]

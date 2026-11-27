@@ -1,0 +1,108 @@
+# Otomedius Excellent
+
+Första titelprofilen använder USA-rippen på Titan.
+
+| Fält | Värde |
+| --- | --- |
+| Title ID | `4B4E083A` |
+| Media ID | `244A2C90` |
+| Version | `0.0.0.4` |
+| XEX SHA-256 | `8c219e3f5ce77a0efdee8c51f53f40fc33946f48367628ccd77e3c28e7dc3fda` |
+| PowerPC-ingång `xstart` | `0x822B8278` |
+| Bildens bas och storlek | `0x82000000`, `0x02720000` |
+| Kodens bas och storlek | `0x82100000`, `0x00442C04` |
+
+```bash
+run=$(scripts/otomedius-codegen.sh rex)
+scripts/otomedius-orbis.sh "$run"
+```
+
+Ange en alternativ källa med `scripts/otomedius-codegen.sh rex /sökväg/till/default.xex`.
+Skriptet verifierar hashen före och efter kopiering. Körningarna hamnar under
+Git-ignorerade `private/otomedius-excellent/` och behöver en systemd-användarsession
+för tids- och minnesgränserna. Orbis-steget producerar en relokerbar ELF och
+`unresolved.txt` för de externa symboler som måste uppfyllas vid app-länkning.
+
+## Verifierat
+
+- ReXGlue genererade 76 C++-filer med PPC-kod. Clang byggde alla 76, plus
+  init- och registreringsfilerna, för Orbis/Jaguar. LLD sammanfogade de
+  78 objekten och `llvm-nm` bekräftade `xstart`. Listan innehåller 220
+  Xbox-importsymboler och 15 andra externa symboler, bland annat MMIO,
+  indirekt dispatch och klockan.
+- Linux-diagnostiken nådde spelets `xstart` med ReXGlue:s null-GPU och
+  öppnade 126 olika spelfiler på Titan skrivskyddat. Testet avslutades
+  efter 15 sekunder. Loggen har varningar för XMA och
+  `NtQueryInformationFile(XFileXctdCompressionInformation)`.
+  Renderad bild och spelbarhet återstår.
+
+## Startdiagnostik på Orbis
+
+Diagnostiken använder 4 GiB reserverad virtuell adressrymd med separata
+mappningar för XEX-bilden, funktionsdispatch, PCR, trådstackar och gästheap.
+Sonic Unleasheds `platform/ps4/guest_address_space.cpp` är referens för
+reservationen och Gears `ps4/export-boot-image.cpp` för att föra över
+loaderdata från Linux. Loaderpostens pekare och funktionstabellen sätts
+för Orbis. Startvägen har gäst-TLS, dynamisk XAM-uppslagning och Xbox-event
+som väntar och signalerar mellan Orbis-trådar. XAM-anropen använder
+lokala offlinesvar. Heap- och trådkapaciteten är begränsad till diagnostiken.
+Trådarna initierar värdens flyttalsregister via ReXGlue:s `fpscr.InitHost()`.
+
+Använd den lokala, bildlösa ReXGlue-värdappen från första titeltestet och
+en Orbis-objektkatalog byggd enligt ovan. Värdappen använder `TitleApp` med
+`GetRequirements()` begränsat till `GraphicsFamily::kXenos`.
+
+```bash
+obj=$(head -1 build/otomedius-orbis-final.log)
+host=private/otomedius-excellent/rex.Bmu7Hn1m/host/build/otomedius_excellent
+input=$(scripts/otomedius-capture.sh "$host" "$obj")
+scripts/otomedius-boot.sh "$obj" "$input"
+```
+
+Byggskriptets första rad är körningens katalog. Kör
+`scripts/otomedius-shad.sh KATALOG/app/eboot.bin` från projektroten.
+Den privata FSELF-filen innehåller en snapshot av den lokala XEX-bilden.
+Inbäddningen kringgår filöppningsfelet för `/app0` i det lokala shadPS4-bygget.
+För längre Linux-spår finns `OTOMEDIUS_TRACE_IMPORTS` och
+`OTOMEDIUS_TRACE_SKIP`. Den senare tar en kommaseparerad lista med
+importnamn inklusive `__imp__`.
+
+I shadPS4 går de första tre arbetstrådarna in i varsin eventväntan.
+Fysiska allokeringar får Orbis-direktminne och en separat GPU-adress
+som kommandoprocessorn översätter till samma bakomliggande minne.
+Spelet sätter upp en primärring på 32 KiB och en adress för läspekaren.
+
+Emulatorskriptet verifierar två riktiga PM4-inskickningar. Den första
+förbrukar 22 ringord med `ME_INIT`, en indirekt lista och en registerväntan.
+Den andra förbrukar tre ringord som pekar på flera indirekta listor.
+De laddar en 24-ords vertexshader och en 9-ords pixelshader. Kommandoprocessorn
+känner igen de båda uppstartsprogrammen på kodhash och fullbordar deras 24
+punkter när färg- och djup/stencilskrivning är avstängd. Den publicerar
+sedan shaderhändelserna och ringens läspekare.
+
+En senare lista kör spelets grafikavbrott med egen gäststack och PCR för
+CPU 2. `VdSwap` skriver sedan ett 1280 × 720-paket i spelets kommandobuffert.
+Testet verifierar att spelet köar växlingen. Startens PM4-kommandon körs
+synkront på CPU:n. Den verifierade startvägen når därefter
+`XAudioRegisterRenderDriverClient` vid PPC-returadress `0x8233302C`.
+Orbis-rendering av synliga draw-anrop och första presenterade spelbilden
+återstår, liksom styrning, ljud och speltest i shadPS4 före konsoltestet.
+
+Ett separat shadPS4-prov läste XEX-signaturen från originalrippen via
+`--mount "$game_root" /otodata`. Det verifierar filvägen för den kommande
+Xbox-filsystemkopplingen.
+
+## Kodgenerering
+
+ReXGlue:s automatiska analys läste 512 poster vid `bctr` på `0x8248500C`.
+Den avkodade XEX:en har en bytetabell vid `0x82079FC0`. Nästa tabell
+börjar vid `0x82079FD0` och refereras med en separat tabellbas i PPC-koden.
+Manifestet anger de 16 målen i originalordning. Post 4 behåller hoppet till
+`0x82485118`, som är en egen funktion i `.pdata`. Övriga mål i den första
+tabellen är lokala etiketter.
+
+`scripts/otomedius-codegen.sh xenon` kör jämförelsen med XenonAnalyse och
+XenonRecomp. XenonAnalyse hittade inga switchtabeller i den här XEX:en.
+XenonRecomp producerade källfiler men rapporterade 8 113 instruktioner som
+verktyget inte kände igen, bland annat `vslh`, `vsrah` och `stfsu`.
+Skriptet rapporterar det som ett misslyckat kodgenereringsprov och sparar loggen.

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if (( $# != 2 )); then
+    echo "Usage: $0 Orbis-object-directory boot-input-directory" >&2
+    exit 2
+fi
+obj=$(realpath -e -- "$1")
+input=$(realpath -e -- "$2")
+cd "$(dirname "$0")/.."
+sdk=${OO_PS4_TOOLCHAIN:-/opt/openorbis/OpenOrbis/PS4Toolchain}
+export OO_PS4_TOOLCHAIN="$sdk"
+out=$(mktemp -d "$(dirname "$obj")/boot.XXXXXXXX")
+mkdir -p "$out/app/sce_module"
+cp "$sdk/samples/hello_world/sce_module/"{libc,libSceFios2}.prx "$out/app/sce_module/"
+printf '%s\n' "$out"
+
+# The diagnostic FSELF includes a local title snapshot.
+(
+    cd "$input"
+    ld.lld -m elf_x86_64 -r -b binary image.bin header.bin pcr.bin loader.bin -o "$out/input.o"
+)
+llvm-objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents "$out/input.o"
+
+source=titles/otomedius-excellent/orbis-boot.cpp
+awk '
+  FNR == NR && /^REX_EXTERN\(__imp__[a-zA-Z0-9_]+\)/ {
+      name = $0
+      sub(/^REX_EXTERN\(/, "", name)
+      sub(/\).*/, "", name)
+      defined[name] = 1
+  }
+  FNR != NR && /^__imp__[a-zA-Z0-9_]+ U / && !defined[$1] {
+      printf "REX_EXTERN(%s) { unbound(\"%s\", ctx); }\n", $1, $1
+  }
+' "$source" "$obj/unresolved.txt" > "$out/unbound.inc"
+g="$(dirname "$obj")/generated"
+scripts/rex-orbis-build.sh --objects "$out" "$source" \
+    -I"$g" -I"$out"
+sed -e 's/\*(\.data)/\*(.data .data.*)/' \
+    -e 's/\*(\.text \.text\.\*)/*(.text .text.* rexguest)/' "$sdk/link.x" > "$out/link.x"
+ld.lld -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
+    -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
+    -lc -lkernel -lc++ -lc++abi -lm -o "$out/app.elf"
+"$sdk/bin/linux/create-fself" -in="$out/app.elf" -out="$out/app.oelf" \
+    --eboot "$out/app/eboot.bin" --paid 0x3800000000000011
+sha256sum "$out/app/eboot.bin"
