@@ -23,10 +23,15 @@ systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 \
 rg 'OTOMEDIUS (WORKER CHECKPOINT PASS|XENOS (RING|WRITEBACK|SHADER|SUBMISSION PASS|IRQ RETURN|LINKED LIST|VBLANK PASS|SWAP|FENCE|DRAW)|VIDEOOUT FLIP|PAD (OPEN|STATE PASS)|AUDIO (CLIENT|PCM PASS)|FILE READ PASS)' \
    "$out/shad.log" || true
 printf 'shadPS4 status %s\n' "$status"
+# The command thread may consume the two startup doorbells in one batch.
+startup_packets() {
+    rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=0 end=25 words=25 me_words=18 .*masked_points=24' "$out/shad.log" ||
+        { rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=0 end=22 words=22 me_words=18' "$out/shad.log" &&
+          rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=22 end=25 words=3 .*masked_points=24' "$out/shad.log"; }
+}
 if ! rg -q 'OTOMEDIUS WORKER CHECKPOINT PASS workers=3 waiting=3' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS RING gpu=[0-9a-f]+ bytes=32768' "$out/shad.log" ||
-   ! rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=0 end=22 words=22' "$out/shad.log" ||
-   ! rg -q 'OTOMEDIUS XENOS SUBMISSION PASS start=22 end=25 words=3 .*masked_points=24' "$out/shad.log" ||
+   ! startup_packets ||
    ! rg -q 'OTOMEDIUS XENOS IRQ RETURN cpu=2' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS XENOS SWAP QUEUED 1280x720 gpu=[0-9a-f]+ format=6' "$out/shad.log" ||
    ! rg -q 'OTOMEDIUS AUDIO PCM PASS frame=[0-9]+ stereo=256 rate=48000' "$out/shad.log" ||

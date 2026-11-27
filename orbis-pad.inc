@@ -110,3 +110,21 @@ REX_EXTERN(__imp__XamInputSetState) {
     const OrbisPadVibeParam vibration{state[0], state[2]};
     if (scePadSetVibration(pad_handle, &vibration) >= 0) ctx.r3.u64 = 0;
 }
+
+
+REX_EXTERN(__imp__XamUserGetDeviceContext) {
+    const u32 user = ctx.r3.u32;
+    write_word(checked(ctx.r5.u32, 4), 0);
+    ctx.r3.u64 = !user || (user & 0xff) == 0xff ? 0 : rex::kernel::X_E_DEVICE_NOT_CONNECTED;
+}
+
+REX_EXTERN(__imp__XamUserCheckPrivilege) {
+    const u32 user = ctx.r3.u32;
+    if (!user || user == 0xff) {
+        write_word(checked(ctx.r5.u32, 4), 0);
+        ctx.r3.u64 = 0;
+    } else {
+        ctx.r3.u64 = user < 4 ? rex::kernel::X_ERROR_NO_SUCH_USER : rex::kernel::X_ERROR_INVALID_PARAMETER;
+    }
+    reached("XamUserCheckPrivilege", ctx);
+}

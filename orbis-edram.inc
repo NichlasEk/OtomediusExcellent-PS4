@@ -55,13 +55,16 @@ bool resolve_color_surface() {
     const auto dest = xenos_reg<reg::RB_COPY_DEST_INFO>();
     const auto pitch = xenos_reg<reg::RB_COPY_DEST_PITCH>();
     const auto surface = xenos_reg<reg::RB_SURFACE_INFO>();
-    const auto color = xenos_reg<reg::RB_COLOR_INFO>();
+    constexpr Register targets[]{Register::RB_COLOR_INFO, Register::RB_COLOR1_INFO, Register::RB_COLOR2_INFO, Register::RB_COLOR3_INFO};
+    reg::RB_COLOR_INFO color{};
+    if (control.copy_src_select < 4) color.value = xenos_registers[static_cast<u32>(targets[control.copy_src_select])];
     const auto depth = xenos_reg<reg::RB_DEPTH_INFO>();
-    if (control.copy_src_select || static_cast<u32>(control.copy_command) > 1 ||
+    const bool is_depth = control.copy_src_select == 4;
+    if (control.copy_src_select > 4 || static_cast<u32>(control.copy_command) > 1 ||
         surface.msaa_samples != MSAASamples::k1X || static_cast<u32>(control.copy_sample_select) ||
-        color.color_format != ColorRenderTargetFormat::k_8_8_8_8 ||
+        (!is_depth && (color.color_format != ColorRenderTargetFormat::k_8_8_8_8 ||
         static_cast<u32>(dest.copy_dest_format) != static_cast<u32>(TextureFormat::k_8_8_8_8) ||
-        dest.copy_dest_array || dest.copy_dest_exp_bias || static_cast<u32>(dest.copy_dest_number) ||
+        static_cast<u32>(dest.copy_dest_number))) || dest.copy_dest_array || dest.copy_dest_exp_bias ||
         static_cast<u32>(dest.copy_dest_endian) > 3) return false;
     const ResolveRect rect = resolve_rect();
     if (rect.left >= rect.right || rect.top >= rect.bottom) return true;
@@ -77,8 +80,8 @@ bool resolve_color_surface() {
     const u32 tiles = (surface.surface_pitch + 79) / 80;
     for (int y = rect.top; y < rect.bottom; ++y) {
         for (int x = rect.left; x < rect.right; ++x) {
-            u32 pixel = edram_sample(color.color_base, tiles, x, y, false);
-            if (dest.copy_dest_swap)
+            u32 pixel = edram_sample(is_depth ? depth.depth_base : color.color_base, tiles, x, y, is_depth);
+            if (!is_depth && dest.copy_dest_swap)
                 pixel = (pixel & 0xff00ff00) | ((pixel >> 16) & 0xff) | ((pixel & 0xff) << 16);
             pixel = GPUSwap(pixel, static_cast<Endian>(dest.copy_dest_endian));
             std::memcpy(target + scanout_tile_offset(x, y, stride), &pixel, sizeof(pixel));

@@ -72,7 +72,7 @@ Fysiska allokeringar får Orbis-direktminne och en separat GPU-adress
 som kommandoprocessorn översätter till samma bakomliggande minne.
 Spelet sätter upp en primärring på 32 KiB och en adress för läspekaren.
 
-Emulatorskriptet kontrollerar de två första PM4-inskickningarna. Den första
+Emulatorskriptet kontrollerar de två första PM4-inskickningarna. Kommandotråden kan konsumera båda i samma omgång. Den första
 förbrukar 22 ringord med `ME_INIT`, en indirekt lista och en registerväntan.
 Den andra förbrukar tre ringord som pekar på flera indirekta listor.
 De laddar en 24-ords vertexshader och en 9-ords pixelshader. Kommandoprocessorn
@@ -82,19 +82,19 @@ sedan shaderhändelserna och ringens läspekare.
 
 Spelets grafikavbrott körs med egen gäststack och PCR för CPU 2. Porten
 levererar också VBlank-avbrott. `VdSwap` skriver ett 1280 × 720-paket i
-spelets kommandobuffert. När D3D länkar nya indirekta listor utan att
-skriva ringens skrivpekare, läser porten listornas GPU-adresser och ordantal
-från de publicerade deskriptorerna. I shadPS4 når den vägen laddningen av
-en 27-ords vertexshader, en 159-ords pixelshader och `PM4_DRAW_INDX` med
-färgskrivning aktiverad. Triangelremsan med fyra hörn och den följande
-rektangelkopieringen har tomt klippområde. Porten hanterar dessa kommandon
-och spelets första bildväxling når VideoOut i shadPS4. Den presenterade
-720p-bufferten innehöll noll färgade pixlar. Efter filinläsning och den
-första kontrollavläsningen kopierar porten en 1280 × 720-yta från
-Xenos EDRAM till spelets textur i grafikminnet. shadPS4 presenterar även
-den andra bufferten. Båda buffertarna var svarta. Kopieringen använder
-klippområdet, färgkanalernas ordning och Xenos kaklade texturlayout.
-Synligt spelinnehåll och styrning under spel återstår.
+spelets kommandobuffert. Spelets D3D-tråd läser kommandolistor via Xboxens
+okachade fönster vid `0xc0000000`. Stora fysiska allokeringar mappas till
+samma Orbis-minne i båda adressfönstren. D3D-tråden meddelar därefter
+kommandoprocessorn via ringens skrivpekare. Om en ny inskickning kommer
+medan den förra behandlas tömmer konsumenten ringen fram till den senaste
+skrivpekaren.
+
+I shadPS4 ritar den vägen uppstartsrektanglar med fyra sampel per pixel,
+skriver djup och stencil och kopierar kaklade färg- och djupytor ur EDRAM.
+Den första presentationen är en svart 1280 × 720-buffert.
+Xbox-timrarna och frågorna om lokala användarprivilegier har också körts.
+Som referens visar ReXGlue med Vulkan på Linux spelets uppstartslogotyp
+med samma lokala rip.
 
 VideoOut-vägen för `PM4_XE_SWAP` kopierar en 720p RGBA8-yta till två
 Orbis-buffertar och avkodar Xenos tiling när ytan använder det. Ett separat

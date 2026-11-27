@@ -165,13 +165,6 @@ u32 xenos_irq_active;
 u32 xenos_pending_interrupts;
 unsigned xenos_vblanks;
 unsigned xenos_queued_swaps;
-struct XenosLinkedList {
-    u32 address;
-    u32 words;
-};
-XenosLinkedList xenos_linked_lists[256];
-unsigned xenos_linked_read;
-unsigned xenos_linked_write;
 u32 xenos_micro_engine[0x4000];
 u32 xenos_micro_engine_size;
 unsigned xenos_masked_points;
@@ -268,12 +261,21 @@ bool in_heap(u32 address, u32 size) {
     return true;
 }
 
+constexpr u32 uncached_window = 0xc0000000;
+
+u32 physical_offset(const PhysicalRegion& region, u32 address) {
+    if (contains(address, 1, region.cpu, region.size)) return address - region.cpu;
+    return address - uncached_window - region.gpu;
+}
+
 const PhysicalRegion* physical_region(u32 address, u32 size, bool gpu = false) {
     for (unsigned i = 0, count = physical_count.load(); i < count; ++i) {
         const auto& region = physical_regions[i];
         const auto state = physical_state[i].load();
         if ((state == active_physical || (gpu && state == retiring_physical)) &&
-            contains(address, size, gpu ? region.gpu : region.cpu, region.size))
+            (contains(address, size, gpu ? region.gpu : region.cpu, region.size) ||
+             (!gpu && region.cpu - region.gpu == physical_large_window &&
+              contains(address, size, uncached_window + region.gpu, region.size))))
             return &region;
     }
     return nullptr;
@@ -586,6 +588,16 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
         sceKernelReleaseDirectMemory(backing, size);
         unbound("Orbis direct mapping failed", ctx);
     }
+    if (large) {
+        // D3D publishes software-list links in the uncached C0000000 physical window.
+        void* alias = guest_base + uncached_window + gpu;
+        void* expected = alias;
+        if (sceKernelMapNamedDirectMemory(&alias, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED,
+                                          backing, page, "Otomedius physical alias") || alias != expected) {
+            sceKernelReleaseDirectMemory(backing, size);
+            unbound("Orbis uncached physical alias mapping failed", ctx);
+        }
+    }
     std::memset(target, 0, size);
     physical_regions[index] = {address, gpu, size, protection, backing};
     if (reuse == index) physical_next = gpu;
@@ -612,7 +624,7 @@ REX_EXTERN(__imp__MmQueryAddressProtect) {
 REX_EXTERN(__imp__MmGetPhysicalAddress) {
     const u32 address = ctx.r3.u32;
     const auto* region = physical_region(address, 1);
-    ctx.r3.u64 = region ? region->gpu + (address - region->cpu) : 0;
+    ctx.r3.u64 = region ? region->gpu + physical_offset(*region, address) : 0;
     reached("MmGetPhysicalAddress", ctx);
 }
 
@@ -676,7 +688,6 @@ void release_physical_region(const PhysicalRegion& region) {
 
 void finish_xenos_submission() {
     xenos_executing = false;
-    if (xenos_linked_read != xenos_linked_write) return;
     for (unsigned i = 0; i < physical_count; ++i)
         if (physical_state[i] == retiring_physical) release_physical_region(physical_regions[i]);
 }
@@ -693,7 +704,7 @@ REX_EXTERN(__imp__MmFreePhysicalMemory) {
         if (pinned && contains(static_cast<u32>(pinned - guest_base), 1, address, region->size))
             unbound("attempt to release active Xenos ring storage", ctx);
     }
-    if (xenos_executing || xenos_linked_read != xenos_linked_write)
+    if (xenos_executing || xenos_ring.read != xenos_registers[static_cast<u32>(rex::xenos::Register::CP_RB_WPTR)])
         physical_state[region - physical_regions] = retiring_physical;
     else
         release_physical_region(*region);
@@ -847,7 +858,7 @@ REX_EXTERN(__imp__VdSwap) {
          format != static_cast<u32>(TextureFormat::k_2_10_10_10_AS_16_16_16_16)) ||
         width != 1 + (fetch_size & 0x1fff) || height != 1 + ((fetch_size >> 13) & 0x1fff))
         unbound("unsupported Xenos swap layout", ctx);
-    const u32 physical = region->gpu + address - region->cpu;
+    const u32 physical = region->gpu + physical_offset(*region, address);
     u8* commands = checked(ctx.r3.u32, 64 * 4);
     write_word(commands, BuildPacketType0(static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0), 6));
     std::memcpy(commands + 4, fetch, 24);
@@ -1609,12 +1620,74 @@ REX_EXTERN(__imp__NtResumeThread) {
     reached("NtResumeThread", ctx);
 }
 
+namespace {
+struct GuestTimer {
+    u64 due;
+    u64 period;
+};
+GuestTimer timers[page / event_stride];
+
+u64 realtime_ticks() {
+    timespec now{};
+    if (clock_gettime(CLOCK_REALTIME, &now)) stop("timer clock unavailable");
+    return u64(now.tv_sec) * 10'000'000 + now.tv_nsec / 100;
+}
+
+GuestTimer* event_timer(u8* event) {
+    if (event[0] != rex::kernel::kDispatcherManualResetTimer &&
+        event[0] != rex::kernel::kDispatcherAutoResetTimer) return nullptr;
+    const auto offset = event - (guest_base + event_objects);
+    if (offset < 0 || offset >= page || offset % event_stride) return nullptr;
+    return timers + offset / event_stride;
+}
+
+u32 wait_events(u8* const*, u32, bool, u32, PPCContext&, KernelLock&);
+}
+
+REX_EXTERN(__imp__NtCreateTimer) {
+    KernelLock guard;
+    if (ctx.r4.u32 || ctx.r5.u32 > 1) unbound("unsupported timer arguments", ctx);
+    const u32 handle = allocate_event(rex::kernel::kDispatcherManualResetTimer + ctx.r5.u32, 0);
+    write_word(checked(ctx.r3.u32, 4), handle);
+    ctx.r3.u64 = 0;
+    reached("NtCreateTimer", ctx);
+}
+
+REX_EXTERN(__imp__NtSetTimerEx) {
+    KernelLock guard;
+    u8* event = find_event(ctx.r3.u32);
+    auto* timer = event ? event_timer(event) : nullptr;
+    if (!timer) { ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE; return; }
+    if (ctx.r5.u32 || ctx.r8.u32 || ctx.r10.u32) unbound("unsupported timer callback or wake request", ctx);
+    const u8* value = checked(ctx.r4.u32, 8);
+    const u64 ticks = u64(read_word(value)) << 32 | read_word(value + 4);
+    constexpr u64 epoch = 11644473600ull * 10'000'000;
+    timer->due = ticks >> 63 ? realtime_ticks() + (0 - ticks) : ticks > epoch ? ticks - epoch : 1;
+    timer->period = u64(ctx.r9.u32) * 10000;
+    write_word(event + 4, 0);
+    guard.notify();
+    ctx.r3.u64 = 0;
+    reached("NtSetTimerEx", ctx);
+}
+
+REX_EXTERN(__imp__NtCancelTimer) {
+    KernelLock guard;
+    u8* event = find_event(ctx.r3.u32);
+    auto* timer = event ? event_timer(event) : nullptr;
+    if (!timer) { ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE; return; }
+    if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), 0);
+    *timer = {};
+    guard.notify();
+    ctx.r3.u64 = 0;
+    reached("NtCancelTimer", ctx);
+}
+
 REX_EXTERN(__imp__NtWaitForSingleObjectEx) {
     KernelLock guard;
     const u32 handle = ctx.r3.u32;
     Worker* thread = find_worker(thread_address(ctx), true);
     u8* event = find_event(handle);
-    if (ctx.r4.u32 > 1 || ctx.r5.u32 || ctx.r6.u32)
+    if (ctx.r4.u32 > 1 || ctx.r5.u32 > 1)
         stop("unsupported event wait", 1, u32(ctx.lr));
     reached("NtWaitForSingleObjectEx", ctx);
     if (!event) {
@@ -1630,17 +1703,12 @@ REX_EXTERN(__imp__NtWaitForSingleObjectEx) {
         }
         stop("unsupported wait handle", 1, u32(ctx.lr));
     }
-    while (!read_word(event + 4)) {
-        if (thread && thread->wait_handle != handle) {
-            thread->wait_handle = handle;
-            trace("OTOMEDIUS WORKER WAIT handle=%08x event=%08x\n", thread->handle, handle);
-            observe_workers();
-        }
-        guard.wait();
+    if (thread && !read_word(event + 4)) {
+        thread->wait_handle = handle;
+        observe_workers();
     }
+    ctx.r3.u64 = wait_events(&event, 1, false, ctx.r6.u32, ctx, guard);
     if (thread) thread->wait_handle = 0;
-    if (event[0]) write_word(event + 4, 0);
-    ctx.r3.u64 = 0;
 }
 
 namespace {
@@ -1668,14 +1736,23 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
                 if (events[i] == events[j]) return X_STATUS_INVALID_PARAMETER;
     }
     const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
-    bool expired = false;
+    const u64 timeout = timeout_addr ? u64(deadline.tv_sec) * 10000000 + deadline.tv_nsec / 100 : 0;
     for (;;) {
+        u64 wake = timeout;
         u32 ready = 0;
         for (u32 i = 0; i < count; ++i) {
+            if (auto* timer = event_timer(events[i]); timer && timer->due) {
+                const u64 now = realtime_ticks();
+                if (now >= timer->due) {
+                    write_word(events[i] + 4, 1);
+                    timer->due = timer->period ? now + timer->period - (now - timer->due) % timer->period : 0;
+                }
+                if (timer->due && (!wake || timer->due < wake)) wake = timer->due;
+            }
             if (read_word(events[i] + 4)) {
                 ++ready;
                 if (!all) {
-                    if (events[i][0] != kDispatcherManualResetEvent)
+                    if (events[i][0] != kDispatcherManualResetEvent && events[i][0] != kDispatcherManualResetTimer)
                         write_word(events[i] + 4, read_word(events[i] + 4) - 1);
                     return i;
                 }
@@ -1683,12 +1760,15 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
         }
         if (all && ready == count) {
             for (u32 i = 0; i < count; ++i)
-                if (events[i][0] != kDispatcherManualResetEvent)
+                if (events[i][0] != kDispatcherManualResetEvent && events[i][0] != kDispatcherManualResetTimer)
                     write_word(events[i] + 4, read_word(events[i] + 4) - 1);
             return X_STATUS_SUCCESS;
         }
-        if (expired) return X_STATUS_TIMEOUT;
-        if (timeout_addr) expired = !guard.wait_until(deadline);
+        if (timeout && realtime_ticks() >= timeout) return X_STATUS_TIMEOUT;
+        if (wake) {
+            timespec next{static_cast<time_t>(wake / 10000000), static_cast<long>(wake % 10000000 * 100)};
+            guard.wait_until(next);
+        }
         else guard.wait();
     }
 }
@@ -1931,7 +2011,6 @@ void dispatch_xenos_interrupt(u32 mask, u32 source, KernelLock& guard) {
     }
 }
 
-void execute_linked_xenos_lists(KernelLock& guard);
 
 void* run_vblank(void*) {
     constexpr u32 interval = 1'000'000 / 60;
@@ -1939,8 +2018,7 @@ void* run_vblank(void*) {
     for (;;) {
         sceKernelUsleep(interval);
         KernelLock guard;
-        if (xenos_display_enabled && !xenos_executing) {
-            execute_linked_xenos_lists(guard);
+        if (xenos_display_enabled) {
             const u32 pending = xenos_pending_interrupts;
             xenos_pending_interrupts = 0;
             if (pending) dispatch_xenos_interrupt(pending, 1, guard);
@@ -1960,6 +2038,7 @@ void* run_vblank(void*) {
 
 #include "orbis-video.inc"
 #include "orbis-edram.inc"
+#include "orbis-solid-rect.inc"
 
 void write_xenos_register(u32 reg, u32 value) {
     using rex::xenos::Register;
@@ -2033,7 +2112,7 @@ void finish_xenos_shader_load(u32 stage, u32 words) {
         shader.hash ^= shader.code[i];
         shader.hash *= 1099511628211ull;
     }
-    if (xenos_ring.submissions < 2 || (xenos_linked_read && xenos_linked_read <= 3))
+    if (xenos_ring.submissions < 10)
         trace("OTOMEDIUS XENOS SHADER stage=%u words=%u hash=%016llx",
               stage, words, static_cast<unsigned long long>(shader.hash));
 }
@@ -2199,6 +2278,55 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                           reg(Register::RB_COPY_DEST_PITCH), reg(Register::RB_COLOR_CLEAR), reg(Register::RB_DEPTH_INFO),
                           reg(Register::PA_SC_WINDOW_SCISSOR_TL), reg(Register::PA_SC_WINDOW_SCISSOR_BR), reg(Register::PA_SC_WINDOW_OFFSET));
                 }
+                if ((mode == 4 || mode == 5) && draw.prim_type == PrimitiveType::kRectangleList && draw.num_indices == 3 &&
+                    draw.source_select == SourceSelect::kAutoIndex && xenos_shaders[0].hash == 0x539ea9e08aa83f0cull &&
+                    xenos_shaders[1].hash == 0x438c2af84c78a133ull && draw_solid_rect()) break;
+                {
+                    const bool textured = xenos_shaders[0].hash != 0x539ea9e08aa83f0cull;
+                    TextureFetch tf{};
+                    std::memcpy(&tf,xenos_registers+static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0),sizeof(tf));
+                    // ReXGlue samples zero for invalid texture fetch constants. Both branches
+                    // of this postprocess shader then export zero to render target zero.
+                    const bool null_filter =
+                        (xenos_shaders[0].hash == 0x66968c1b3699246dull && xenos_shaders[1].hash == 0x7dcfaaa9cc694425ull) ||
+                        (xenos_shaders[0].hash == 0x32b05e30de97427aull && xenos_shaders[1].hash == 0xdbcb35c62c32a0bdull);
+                    if (mode == 4 && draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
+                        draw.source_select == SourceSelect::kAutoIndex && null_filter && tf.type == FetchConstantType::kInvalidTexture &&
+                        xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15 && draw_solid_rect(true)) break;
+                    if (mode == 4 && xenos_shaders[0].hash == 0x2ea75db71d86aca8ull &&
+                        xenos_shaders[1].hash == 0xe5fdb6117ef9aeeeull &&
+                        xenos_reg<reg::RB_BLENDCONTROL>().value == 0x01060106 &&
+                        !(xenos_reg<reg::RB_DEPTHCONTROL>().value & 7) &&
+                        xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15 &&
+                        !xenos_registers[static_cast<u32>(Register::PA_SC_VIZ_QUERY)]) {
+                        bool all_null = true;
+                        for (unsigned sampler : {0,1,2,3,5,6}) {
+                            const auto word = xenos_registers[static_cast<u32>(Register::SHADER_CONSTANT_FETCH_00_0) + sampler*6];
+                            all_null &= (word & 3) == unsigned(FetchConstantType::kInvalidTexture);
+                        }
+                        // A weighted sum of zero samples contributes zero to the additive blend.
+                        if (all_null) break;
+                    }
+                    trace("OTOMEDIUS TEX bool=%08x fetch=%08x,%08x,%08x,%08x,%08x,%08x first=%u",
+                        xenos_registers[static_cast<u32>(Register::SHADER_CONSTANT_BOOL_128_159)],tf.dword_0,tf.dword_1,tf.dword_2,tf.dword_3,tf.dword_4,tf.dword_5,
+                        xenos_registers[static_cast<u32>(Register::VGT_INDX_OFFSET)]);
+                    VertexFetch f{};
+                    std::memcpy(&f, xenos_registers + static_cast<u32>(textured ? Register::SHADER_CONSTANT_FETCH_31_4 : Register::SHADER_CONSTANT_FETCH_00_0), sizeof(f));
+                    const u8* v = gpu_memory(f.address * 4, 84);
+                    trace("OTOMEDIUS RECT fetch=%08x size=%u endian=%u initiator=%08x viewport=%08x window=%08x..%08x blend=%08x control=%08x",
+                          f.address * 4, f.size, unsigned(f.endian), draw.value, xenos_reg<reg::PA_CL_VTE_CNTL>().value,
+                          xenos_reg<reg::PA_SC_WINDOW_SCISSOR_TL>().value, xenos_reg<reg::PA_SC_WINDOW_SCISSOR_BR>().value,
+                          xenos_registers[static_cast<u32>(Register::RB_BLENDCONTROL0)], xenos_registers[static_cast<u32>(Register::RB_COLORCONTROL)]);
+                    if (v) for (unsigned k = 0; k < 3; ++k) {
+                        float vals[7];
+                        for (unsigned j = 0; j < 7; ++j) {
+                            u32 word;
+                            std::memcpy(&word, v + 4 * (7*k+j), 4);
+                            vals[j] = std::bit_cast<float>(GPUSwap(word, f.endian));
+                        }
+                        trace("OTOMEDIUS RECT vertex=%g,%g,%g color=%g,%g,%g,%g", vals[0],vals[1],vals[2],vals[3],vals[4],vals[5],vals[6]);
+                    }
+                }
                 trace("OTOMEDIUS XENOS GEOMETRY primitive=%u source=%u indices=%u surface=%08x target=%08x scissor=%08x..%08x",
                       static_cast<u32>(draw.prim_type), static_cast<u32>(draw.source_select), draw.num_indices,
                       xenos_registers[static_cast<u32>(Register::RB_SURFACE_INFO)],
@@ -2278,12 +2406,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                             write_xenos_register(dst, data);
                         }
                     } else if (!matched[info & 7]) {
-                        if (xenos_display_enabled && xenos_linked_read && sceKernelGetProcessTime() < deadline) {
+                        if (xenos_display_enabled && sceKernelGetProcessTime() < deadline) {
                             guard.release();
                             sceKernelUsleep(16667);
                             guard.acquire();
-                            ++xenos_vblanks;
-                            dispatch_xenos_interrupt(1u << 2, 0, guard);
                             continue;
                         }
                         trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
@@ -2317,22 +2443,29 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
     }
 }
 
-void execute_linked_xenos_lists(KernelLock& guard) {
-    if (xenos_linked_read == xenos_linked_write) return;
-    xenos_executing = true;
-    u32 budget = 0x40000;
-    const unsigned end = xenos_linked_write;
-    while (xenos_linked_read != end) {
-        const auto list = xenos_linked_lists[xenos_linked_read++ % std::size(xenos_linked_lists)];
-        const u8* data = gpu_memory(list.address, list.words * 4);
-        if (!data) stop("unmapped Xenos linked stream");
-        if (xenos_linked_read <= 8) {
-            trace("OTOMEDIUS XENOS LINKED LIST gpu=%08x words=%u first=%08x",
-                  list.address, list.words, read_word(data));
+void* run_xenos_ring(void*) {
+    constexpr u32 reg = static_cast<u32>(rex::xenos::Register::CP_RB_WPTR);
+    KernelLock guard;
+    for (;;) {
+        while (!xenos_ring.data || xenos_ring.read == xenos_registers[reg]) guard.wait();
+        xenos_executing = true;
+        const u32 mask = xenos_ring.words - 1;
+        while (xenos_ring.read != xenos_registers[reg]) {
+            const u32 start = xenos_ring.read;
+            const u32 end = xenos_registers[reg];
+            const u32 pending = (end - start) & mask;
+            u32 budget = 0x40000;
+            execute_xenos_stream({xenos_ring.data, start, mask, pending}, 0, budget, guard);
+            xenos_ring.read = end;
+            write_xenos_register(static_cast<u32>(rex::xenos::Register::CP_RB_RPTR), end);
+            if (xenos_ring.writeback)
+                reinterpret_cast<be_u32*>(xenos_ring.writeback)->Store(end, std::memory_order_release);
+            if (++xenos_ring.submissions <= 8)
+                trace("OTOMEDIUS XENOS SUBMISSION PASS start=%u end=%u words=%u me_words=%u me_flags=%08x masked_points=%u",
+                      start, end, pending, xenos_micro_engine_size, xenos_micro_engine[0], xenos_masked_points);
         }
-        execute_xenos_stream({data, 0, UINT32_MAX, list.words}, 0, budget, guard);
+        finish_xenos_submission();
     }
-    finish_xenos_submission();
 }
 } // namespace
 
@@ -2384,51 +2517,11 @@ void MMIOStore32(u32 address, u32 value) {
     KernelLock guard;
     const u32 reg = (address - MMIOBlockBase(MMIOBlock::kGPU)) / 4;
     write_xenos_register(reg, value);
-    const u32 start = xenos_ring.read;
-    if (reg != static_cast<u32>(xenos::Register::CP_RB_WPTR) || value == start) return;
+    if (reg != static_cast<u32>(xenos::Register::CP_RB_WPTR)) return;
     if (!xenos_ring.data || value >= xenos_ring.words) stop("invalid Xenos write pointer");
-    if (xenos_executing) stop("overlapping Xenos submission");
-    xenos_executing = true;
-
-    const u32 mask = xenos_ring.words - 1;
-    const u32 pending = (value - start) & mask;
-    u32 budget = 0x40000;
-    execute_xenos_stream({xenos_ring.data, start, mask, pending}, 0, budget, guard);
-    xenos_ring.read = value;
-    write_xenos_register(static_cast<u32>(xenos::Register::CP_RB_RPTR), value);
-    if (xenos_ring.writeback) {
-        reinterpret_cast<be_u32*>(xenos_ring.writeback)->Store(value, std::memory_order_release);
-    }
-    finish_xenos_submission();
-    if (++xenos_ring.submissions <= 8) {
-        trace("OTOMEDIUS XENOS SUBMISSION PASS start=%u end=%u words=%u me_words=%u me_flags=%08x masked_points=%u\n",
-                    start, value, pending, xenos_micro_engine_size, xenos_micro_engine[0], xenos_masked_points);
-    }
+    guard.notify();
 }
 } // namespace rex::ppc
-
-REX_EXTERN(__imp__sub_822C7BC8);
-REX_EXTERN(sub_822C7BC8) {
-    const u32 list = ctx.r4.u32;
-    const u32 end = ctx.r5.u32;
-    // This D3D path appends a descriptor to the active chain without writing CP_RB_WPTR.
-    // Queue it after the guest publishes the link, preserving its GPU address and word count.
-    const bool indirect = ctx.lr == 0x822c84c0 && end - list == 16;
-    const u8* descriptor = indirect ? checked(list, 16) : nullptr;
-    __imp__sub_822C7BC8(ctx, base);
-    if (!descriptor) return;
-    const u32 header = read_word(descriptor + 4);
-    const u32 address = read_word(descriptor + 8);
-    const u32 words = header & 0xffffff;
-    KernelLock guard;
-    if ((header >> 24) != 0x81 || (address & 3) || !words || words >= 0x40000) {
-        trace("OTOMEDIUS XENOS LINK header=%08x gpu=%08x", header, address);
-        stop("unsupported Xenos linked descriptor");
-    }
-    if (xenos_linked_write - xenos_linked_read >= std::size(xenos_linked_lists))
-        stop("Xenos linked queue is full");
-    xenos_linked_lists[xenos_linked_write++ % std::size(xenos_linked_lists)] = {address, words};
-}
 
 u64 rex::Clock::QueryGuestTickCount() {
     return sceKernelGetProcessTime() * 50; // Xenon timebase is 50 MHz.
@@ -2485,6 +2578,9 @@ int main() {
     ctx.lr = 0xbcbcbcbc;
     ctx.vscr.nj = 1;
     pthread_t display_thread;
+    pthread_t command_thread;
+    if (pthread_create(&command_thread, nullptr, run_xenos_ring, nullptr) || pthread_detach(command_thread))
+        stop("Xenos command thread creation failed");
     if (pthread_create(&display_thread, nullptr, run_vblank, nullptr) || pthread_detach(display_thread))
         stop("Xenos VBlank worker failed");
     trace("OTOMEDIUS entering Xbox 360 xstart");
