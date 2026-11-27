@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
+play=false
+if [[ ${1:-} == --play ]]; then
+    play=true
+    shift
+    if (( $# == 0 )); then
+        set -- "$(dirname "$(realpath "$0")")/../../../private/otomedius-excellent/play/app/eboot.bin"
+    fi
+fi
 if (( $# != 1 )); then
-    echo "Usage: $0 path/to/eboot.bin" >&2
+    echo "Usage: $0 path/to/eboot.bin | $0 --play [path/to/eboot.bin]" >&2
     exit 2
 fi
 eboot=$(realpath -e -- "$1")
@@ -22,7 +30,11 @@ capacity=$(mktemp "$save_root/.capacity.XXXXXXXX")
 printf '%s %s\n' "$((blocks*block_size))" "$((available*block_size))" > "$capacity"
 mv -f -- "$capacity" "$save_root/.capacity"
 seconds=${OTOMEDIUS_SHAD_SECONDS:-25}
-[[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "OTOMEDIUS_SHAD_SECONDS must be a positive integer" >&2; exit 2; }
+limit=()
+if ! "$play"; then
+    [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "OTOMEDIUS_SHAD_SECONDS must be a positive integer" >&2; exit 2; }
+    limit=(timeout -k 3s "${seconds}s")
+fi
 out=$(mktemp -d "$(dirname "$(dirname "$eboot")")/shad.XXXXXXXX")
 mkdir "$out/profile"
 printf '%s\n' "$out/shad.log"
@@ -30,8 +42,12 @@ export SDL_VIDEODRIVER=wayland QT_QPA_PLATFORM=wayland
 ulimit -c 0
 status=0
 systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 \
-    timeout -k 3s "${seconds}s" "$shad" --override-root "$out/profile" -g "$eboot" --mount "$game_root" /otodata --mount "$save_root" /otosave \
+    "${limit[@]}" "$shad" --override-root "$out/profile" -g "$eboot" --mount "$game_root" /otodata --mount "$save_root" /otosave \
     > "$out/shad.log" 2>&1 || status=$?
+if "$play"; then
+    if rg -F 'OTOMEDIUS STOP ' "$out/shad.log"; then exit 1; fi
+    exit "$status"
+fi
 rg 'OTOMEDIUS (WORKER CHECKPOINT PASS|XENOS (RING|WRITEBACK|SHADER|SUBMISSION PASS|IRQ RETURN|LINKED LIST|VBLANK PASS|SWAP|FENCE|DRAW)|VIDEOOUT FLIP|PAD (OPEN|STATE PASS)|AUDIO (CLIENT|PCM PASS)|FILE READ PASS)' \
    "$out/shad.log" || true
 printf 'shadPS4 status %s\n' "$status"

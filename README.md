@@ -140,12 +140,17 @@ shadPS4-test matade in en egen färgyta och visade sex bildväxlingar, inklusive
 
 Spelet registrerar en XAudio-klient. En Orbis-tråd anropar spelets
 mixer och skickar PCM i block om 256 stereosampel vid 48 kHz till AudioOut.
-De första verifierade blocken består av tystnad. XMA-avkodning och ljud
-i spel återstår.
+Under uppstarten är de första blocken tysta. I en körning med menyval gav två
+klienter senare en mätbar signal. En separat inspelning av just den körningens
+shadPS4-ljudström gav sex sekunder ljud i `build/otomedius-shad-audio.wav`.
+Ljud under flygning och XMA-avkodning återstår att verifiera.
 
 shadPS4-startskriptet monterar originalrippen under `/otodata`.
 Ange en annan ripkatalog med `OTOMEDIUS_GAME_ROOT`. Standardgränsen är
-25 sekunder och kan ändras med `OTOMEDIUS_SHAD_SECONDS`.
+25 sekunder och kan ändras med `OTOMEDIUS_SHAD_SECONDS`. För manuell
+provkörning använder du `scripts/otomedius-shad.sh --play KATALOG/app/eboot.bin`.
+Fönstret hålls öppet tills du stänger det eller spelet stannar. Utan sökväg
+använder `--play` den lokala testversionen i `private/otomedius-excellent/play/`.
 Xbox-filvägen
 `GAME:\` öppnas och läses via den mappningen. Starttestet verifierar
 första läsningen av `BLACK.XTX`, följd av fler filer för uppstarten.

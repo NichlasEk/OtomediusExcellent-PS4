@@ -42,6 +42,7 @@ void* run_audio(void* argument) {
     ctx.r13.u64 = pcr;
     ctx.vscr.nj = 1;
     unsigned frames = 0;
+    bool signal_seen = false;
     alignas(16) float pcm[audio_samples * 2];
     for (;;) {
         bool request_frame;
@@ -72,9 +73,12 @@ void* run_audio(void* argument) {
             trace("OTOMEDIUS AUDIO output error=%08x\n", static_cast<u32>(result));
             stop("Orbis AudioOut output failed");
         }
-        if (++frames <= 3) {
+        ++frames;
+        if (frames <= 3 || !signal_seen) {
             float peak = 0;
             for (const float sample : pcm) peak = std::max(peak, std::fabs(sample));
+            if (frames > 3 && peak <= 0.0001f) continue;
+            signal_seen |= peak > 0.0001f;
             trace("OTOMEDIUS AUDIO PCM PASS frame=%u stereo=%u rate=%u peak=%.6f",
                           frames, audio_samples, audio_sample_rate, peak);
         }
