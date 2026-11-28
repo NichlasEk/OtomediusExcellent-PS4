@@ -125,6 +125,7 @@ constexpr u32 audio_clients_count = 4;
 static_assert(worker_base + worker_capacity * worker_stride <= interrupt_base);
 
 std::atomic<u64> guest_sleep_us{0};
+std::atomic<u64> main_wait_us{0};
 u8* guest_base;
 struct HeapRegion {
     u32 address;
@@ -2169,9 +2170,14 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
         if (timeout && realtime_ticks() >= timeout) return X_STATUS_TIMEOUT;
         if (wake) {
             timespec next{static_cast<time_t>(wake / 10000000), static_cast<long>(wake % 10000000 * 100)};
+            const u64 wt0 = thread_address(ctx) == main_thread_object ? sceKernelGetProcessTime() : 0;
             guard.wait_until(next);
+            if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
+        } else {
+            const u64 wt0 = thread_address(ctx) == main_thread_object ? sceKernelGetProcessTime() : 0;
+            guard.wait();
+            if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
         }
-        else guard.wait();
     }
 }
 } // namespace
@@ -2187,10 +2193,17 @@ REX_EXTERN(__imp__KeWaitForSingleObject) {
     WaitingEvents pin(&event,1);
     reached("KeWaitForSingleObject", ctx);
     while (!read_word(event + 4)) {
-        if (!timeout_addr) guard.wait();
-        else if (!guard.wait_until(deadline) && !read_word(event + 4)) {
-            ctx.r3.u64 = X_STATUS_TIMEOUT;
-            return;
+        const u64 wt0 = thread_address(ctx) == main_thread_object ? sceKernelGetProcessTime() : 0;
+        if (!timeout_addr) {
+            guard.wait();
+            if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
+        } else {
+            const bool woken = guard.wait_until(deadline);
+            if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
+            if (!woken && !read_word(event + 4)) {
+                ctx.r3.u64 = X_STATUS_TIMEOUT;
+                return;
+            }
         }
     }
     if (event[0] == kDispatcherAutoResetEvent) write_word(event + 4, 0);

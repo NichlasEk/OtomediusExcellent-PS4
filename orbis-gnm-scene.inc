@@ -244,8 +244,9 @@ struct FrameProf {
         const double fps = dt_ms > 0.0 ? (60000.0 / dt_ms) : 0.0;
         const double inv = 1.0 / (60.0 * 1000.0);
         const u64 slp = guest_sleep_us.exchange(0, std::memory_order_relaxed);
-        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f slp=%.2f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f[u0=%.0f,u1=%.0f,tr=%.0f,ot=%.0f],q=%.0f)",
-              fps, dt_ms / 60.0, ring_us * inv, idle_us * inv, slp * inv, wait_us * inv,
+        const u64 mw = main_wait_us.exchange(0, std::memory_order_relaxed);
+        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f mw=%.2f slp=%.2f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f[u0=%.0f,u1=%.0f,tr=%.0f,ot=%.0f],q=%.0f)",
+              fps, dt_ms / 60.0, ring_us * inv, idle_us * inv, mw * inv, slp * inv, wait_us * inv,
               vs_native_us * inv, vs2_us * inv, gl_draw_us * inv, tex_us * inv,
               quad_us * inv, draws / 60.0,
               draws_static / 60.0, draws_bucket / 60.0, draws_direct / 60.0,
@@ -1603,6 +1604,85 @@ void flush_refl_if_active() {
     active_is_refl = false;
 }
 
+// 3-worker Jaguar vertex shading pool (4 threads total with Xenos ring thread) for parallel NativeVSUber Pass 2.
+struct VsWorkerPool {
+    static constexpr unsigned kWorkers = 3;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    pthread_t threads[kWorkers]{};
+    bool started = false;
+    std::atomic<unsigned> gen{0};
+    std::atomic<unsigned> done{0};
+    const gnm_vs::NativeVSUber* cur_uber = nullptr;
+    const u32* cur_vids = nullptr;
+    float* cur_dst = nullptr;
+    unsigned cur_stride = 0;
+    unsigned cur_count = 0;
+    int cur_pack = 0;
+
+    static void* entry(void* arg) {
+        auto* pair = static_cast<std::pair<VsWorkerPool*, unsigned>*>(arg);
+        VsWorkerPool& self = *pair->first;
+        const unsigned id = pair->second;
+        unsigned seen = 0;
+        for (;;) {
+            pthread_mutex_lock(&self.mu);
+            while (self.gen.load(std::memory_order_acquire) == seen)
+                pthread_cond_wait(&self.cv, &self.mu);
+            seen = self.gen.load(std::memory_order_acquire);
+            pthread_mutex_unlock(&self.mu);
+
+            const unsigned n = self.cur_count;
+            const unsigned begin = (n * id) / (kWorkers + 1);
+            const unsigned end = (n * (id + 1)) / (kWorkers + 1);
+            const auto& u = *self.cur_uber;
+            const u32* vids = self.cur_vids;
+            float* base = self.cur_dst;
+            const unsigned st = self.cur_stride;
+            const int pk = self.cur_pack;
+            for (unsigned i = begin; i < end; ++i)
+                u.eval(vids[i], base + size_t(i) * st, pk);
+
+            self.done.fetch_add(1, std::memory_order_release);
+        }
+        return nullptr;
+    }
+
+    void run(const gnm_vs::NativeVSUber& uber, const u32* vids, float* dst, unsigned stride, unsigned count, int pack) {
+        if (!started) {
+            started = true;
+            static std::pair<VsWorkerPool*, unsigned> args[kWorkers];
+            for (unsigned i = 0; i < kWorkers; ++i) {
+                args[i] = {this, i};
+                pthread_create(&threads[i], nullptr, entry, &args[i]);
+                pthread_detach(threads[i]);
+            }
+        }
+        cur_uber = &uber;
+        cur_vids = vids;
+        cur_dst = dst;
+        cur_stride = stride;
+        cur_count = count;
+        cur_pack = pack;
+        done.store(0, std::memory_order_relaxed);
+        pthread_mutex_lock(&mu);
+        gen.fetch_add(1, std::memory_order_release);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+
+        const unsigned begin = (count * kWorkers) / (kWorkers + 1);
+        for (unsigned i = begin; i < count; ++i)
+            uber.eval(vids[i], dst + size_t(i) * stride, pack);
+
+        while (done.load(std::memory_order_acquire) < kWorkers) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
+};
+static VsWorkerPool vs_pool{};
+
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
                           rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
                           bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env,
@@ -2018,6 +2098,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     if (!out_indices) return true;
     const u64 vs2_t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     if (native_vs == NativeVS::Env || native_vs == NativeVS::Uber) {
+        static u32 compact_vids[32768];
         if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
         unsigned compact = 0;
         for (unsigned k = 0; k < out_indices; ++k) {
@@ -2026,11 +2107,18 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 vis_gen_arr[old_i] = cur_vis_gen;
                 const u16 ni = u16(compact++);
                 vis_remap[old_i] = ni;
-                float* dst = gpu_vtx_buf + size_t(ni) * stride_floats;
-                if (native_vs == NativeVS::Env) nvs_env.eval(env_vids[old_i], dst, 1);
-                else nvs_uber.eval(env_vids[old_i], dst, uber_pack);
+                compact_vids[ni] = env_vids[old_i];
             }
             gpu_idx_buf[k] = vis_remap[old_i];
+        }
+        if (native_vs == NativeVS::Uber && compact >= 192u) {
+            vs_pool.run(nvs_uber, compact_vids, gpu_vtx_buf, stride_floats, compact, uber_pack);
+        } else if (native_vs == NativeVS::Uber) {
+            for (unsigned i = 0; i < compact; ++i)
+                nvs_uber.eval(compact_vids[i], gpu_vtx_buf + size_t(i) * stride_floats, uber_pack);
+        } else {
+            for (unsigned i = 0; i < compact; ++i)
+                nvs_env.eval(compact_vids[i], gpu_vtx_buf + size_t(i) * stride_floats, 1);
         }
         unique_count = compact;
     } else if (unique_count > 32 && out_indices < count * 3 / 4) {
@@ -2997,6 +3085,15 @@ static bool draw_quad_list_gpu(u32 count) {
     if (!cached_quad_vs || cached_quad_hash != xenos_shaders[0].hash) {
         for (u32 w = 0; w < xenos_shaders[0].words; ++w)
             program[w] = read_word(xenos_shaders[0].code + 4 * w);
+        static bool qvs_dumped = false;
+        if (!qvs_dumped && xenos_shaders[0].hash == 0x2e6276f399f0694full) {
+            qvs_dumped = true;
+            const int fd = sceKernelOpen("/otosave/.qvs.bin", 0x0601, 0644); // O_WRONLY|O_CREAT|O_TRUNC
+            if (fd >= 0) {
+                sceKernelWrite(fd, xenos_shaders[0].code, xenos_shaders[0].words * 4);
+                sceKernelClose(fd);
+            }
+        }
         cached_quad_vs.emplace(register_file,
                                [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
         cached_quad_vs->SetShader(ShaderType::kVertex, program);
