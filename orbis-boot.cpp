@@ -126,8 +126,27 @@ static_assert(worker_base + worker_capacity * worker_stride <= interrupt_base);
 
 std::atomic<u64> guest_sleep_us{0};
 std::atomic<u64> main_wait_us{0};
+std::atomic<u64> main_sleep_us{0};
+std::atomic<u64> main_cs_wait_us{0};
+std::atomic<u64> main_mmio_calls{0};
+std::atomic<u64> main_mmio_us{0};
 std::atomic<u64> main_cs_calls{0};
 std::atomic<u64> main_imp_calls{0};
+struct MainImpSlot {
+    const char* name;
+    std::atomic<u32> count;
+};
+constexpr unsigned kMaxMainImpSlots = 96;
+MainImpSlot main_imp_slots[kMaxMainImpSlots];
+std::atomic<unsigned> main_imp_slot_count{0};
+unsigned register_main_imp(const char* name) {
+    const unsigned idx = main_imp_slot_count.fetch_add(1, std::memory_order_relaxed);
+    if (idx < kMaxMainImpSlots) {
+        main_imp_slots[idx].name = name;
+        return idx;
+    }
+    return kMaxMainImpSlots;
+}
 u8* guest_base;
 struct HeapRegion {
     u32 address;
@@ -459,14 +478,17 @@ void object_name(u32 attributes, char (&name)[128]) {
 
 // Each import site identifies itself on first use. Hot polling imports can
 // execute thousands of times per frame and console I/O serializes the workers.
-void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen) {
+void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen, unsigned slot) {
     const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (ctx.r13.u32 == pcr_address) main_imp_calls.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.r13.u32 == pcr_address) {
+        main_imp_calls.fetch_add(1, std::memory_order_relaxed);
+        if (slot < kMaxMainImpSlots) main_imp_slots[slot].count.fetch_add(1, std::memory_order_relaxed);
+    }
     if (count <= 57 || (!seen.load(std::memory_order_relaxed) &&
                         !seen.exchange(true, std::memory_order_relaxed)))
         trace("OTOMEDIUS IMPORT %02u %s lr=%08x\n", count, name, u32(ctx.lr));
 }
-#define reached(name, ctx) do { static std::atomic<bool> seen{}; record_import(name, ctx, seen); } while (false)
+#define reached(name, ctx) do { static std::atomic<bool> seen{}; static const unsigned imp_slot = register_main_imp(name); record_import(name, ctx, seen, imp_slot); } while (false)
 
 [[noreturn]] void unbound(const char* name, const PPCContext& ctx) {
     stop(name, 1, u32(ctx.lr));
@@ -1231,11 +1253,16 @@ void enter_critical_section(u8* cs, u32 owner) {
 } // namespace
 
 REX_EXTERN(__imp__RtlEnterCriticalSection) {
-    if (ctx.r13.u32 == pcr_address) main_cs_calls.fetch_add(1, std::memory_order_relaxed);
+    const bool is_main = ctx.r13.u32 == pcr_address;
+    if (is_main) main_cs_calls.fetch_add(1, std::memory_order_relaxed);
     KernelLock guard;
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
-    while (read_word(cs + 24) && read_word(cs + 24) != owner) waiters_for(cs).wait();
+    if (read_word(cs + 24) && read_word(cs + 24) != owner) {
+        const u64 wt0 = is_main ? sceKernelGetProcessTime() : 0;
+        while (read_word(cs + 24) && read_word(cs + 24) != owner) waiters_for(cs).wait();
+        if (wt0) main_cs_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
+    }
     enter_critical_section(cs, owner);
     reached("RtlEnterCriticalSection", ctx);
 }
@@ -2237,7 +2264,9 @@ REX_EXTERN(__imp__KeDelayExecutionThread) {
         while (nanosleep(&delay, &delay)) {
             if (errno != EINTR) unbound("guest thread delay failed", ctx);
         }
-        guest_sleep_us.fetch_add(sceKernelGetProcessTime() - st0, std::memory_order_relaxed);
+        const u64 dt = sceKernelGetProcessTime() - st0;
+        guest_sleep_us.fetch_add(dt, std::memory_order_relaxed);
+        if (ctx.r13.u32 == pcr_address) main_sleep_us.fetch_add(dt, std::memory_order_relaxed);
     } else {
         sceKernelUsleep(0);
     }
@@ -3122,9 +3151,17 @@ PPCFunc* ResolveFunction(u32 address) {
 }
 void Trap(PPCContext& ctx, u8*, u16) { stop("guest trap", 1, u32(ctx.lr)); }
 u32 MMIOLoad32(u32 address) {
+#ifdef OTOMEDIUS_GNM
+    const u64 mt0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
+#endif
     if (MMIOBlockOf(address) == MMIOBlock::kAPU) {
         AudioLock guard;
-        if (const u32* value = xma_control_register(address)) return *value;
+        if (const u32* value = xma_control_register(address)) {
+#ifdef OTOMEDIUS_GNM
+            if (mt0) { main_mmio_calls.fetch_add(1, std::memory_order_relaxed); main_mmio_us.fetch_add(sceKernelGetProcessTime() - mt0, std::memory_order_relaxed); }
+#endif
+            return *value;
+        }
     }
     if (MMIOBlockOf(address) != MMIOBlock::kGPU || (address & 3)) {
         trace("OTOMEDIUS MMIO read address=%08x\n", address);
@@ -3132,14 +3169,24 @@ u32 MMIOLoad32(u32 address) {
     }
     KernelLock guard;
     const u32 reg = (address - MMIOBlockBase(MMIOBlock::kGPU)) / 4;
-    if (const auto fixed = xenos::ReadFixedRegister(reg, rex::VideoMode{})) return *fixed;
-    return xenos_registers[reg];
+    const auto fixed = xenos::ReadFixedRegister(reg, rex::VideoMode{});
+    const u32 res = fixed ? *fixed : xenos_registers[reg];
+#ifdef OTOMEDIUS_GNM
+    if (mt0) { main_mmio_calls.fetch_add(1, std::memory_order_relaxed); main_mmio_us.fetch_add(sceKernelGetProcessTime() - mt0, std::memory_order_relaxed); }
+#endif
+    return res;
 }
 void MMIOStore32(u32 address, u32 value) {
+#ifdef OTOMEDIUS_GNM
+    const u64 mt0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
+#endif
     if (MMIOBlockOf(address) == MMIOBlock::kAPU) {
         AudioLock guard;
         if (u32* reg = xma_control_register(address)) {
             *reg = value;
+#ifdef OTOMEDIUS_GNM
+            if (mt0) { main_mmio_calls.fetch_add(1, std::memory_order_relaxed); main_mmio_us.fetch_add(sceKernelGetProcessTime() - mt0, std::memory_order_relaxed); }
+#endif
             return;
         }
     }
@@ -3150,9 +3197,13 @@ void MMIOStore32(u32 address, u32 value) {
     KernelLock guard;
     const u32 reg = (address - MMIOBlockBase(MMIOBlock::kGPU)) / 4;
     write_xenos_register(reg, value);
-    if (reg != static_cast<u32>(xenos::Register::CP_RB_WPTR)) return;
-    if (!xenos_ring.data || value >= xenos_ring.words) stop("invalid Xenos write pointer");
-    guard.notify();
+    if (reg == static_cast<u32>(xenos::Register::CP_RB_WPTR)) {
+        if (!xenos_ring.data || value >= xenos_ring.words) stop("invalid Xenos write pointer");
+        guard.notify();
+    }
+#ifdef OTOMEDIUS_GNM
+    if (mt0) { main_mmio_calls.fetch_add(1, std::memory_order_relaxed); main_mmio_us.fetch_add(sceKernelGetProcessTime() - mt0, std::memory_order_relaxed); }
+#endif
 }
 } // namespace rex::ppc
 
