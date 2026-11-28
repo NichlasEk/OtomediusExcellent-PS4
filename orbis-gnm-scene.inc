@@ -116,13 +116,16 @@ static void flush_diff_batch();
 struct TexCacheEntry {
     rex::xenos::TextureFetch desc{};
     u64 hash{};
+    u64 last_used{};
     u32 bytes{};
     GLuint gl_tex{};
     bool valid{};
 };
-static constexpr unsigned kTexCacheSlots = 512;
+static constexpr unsigned kTexCacheSets = 256;
+static constexpr unsigned kTexCacheWays = 8;
+static constexpr unsigned kTexCacheSlots = kTexCacheSets * kTexCacheWays;
 static TexCacheEntry tex_cache[kTexCacheSlots]{};
-static unsigned tex_cache_next = 0;
+static u64 tex_cache_tick = 0;
 
 struct FrameProf {
     bool checked = false;
@@ -741,6 +744,7 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     TextureSampler sampler;
     if (!sampler.bind(xenos_slot, allow_invalid) || !sampler.bytes ||
+        !sampler.width || !sampler.height ||
         sampler.width * sampler.height > 2048u * 2048u) {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, zero_tex);
@@ -748,27 +752,33 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         return zero_tex;
     }
     const u64 h = fast_hash_bytes(sampler.bytes, sampler.storage_bytes);
-    // 8-way set-associative lookup across 64 sets (512 total slots).
-    const unsigned set_base = unsigned((h ^ (u64(sampler.fetch.base_address) << 7)) & 63u) * 8u;
+    // 8-way set-associative LRU lookup across 256 sets (2048 total slots).
+    const unsigned set_base = unsigned((h ^ (u64(sampler.fetch.base_address) << 7)) & (kTexCacheSets - 1u)) * kTexCacheWays;
+    const u64 tick = ++tex_cache_tick;
     GLuint tex = 0;
-    for (unsigned k = 0; k < 8u; ++k) {
+    for (unsigned k = 0; k < kTexCacheWays; ++k) {
         auto& e = tex_cache[set_base + k];
         if (e.valid && e.hash == h && e.bytes == sampler.storage_bytes &&
             !std::memcmp(&e.desc, &sampler.fetch, sizeof(e.desc))) {
+            e.last_used = tick;
             tex = e.gl_tex;
             break;
         }
     }
     if (!tex) {
-        unsigned victim = set_base + (tex_cache_next++ & 7u);
-        for (unsigned k = 0; k < 8u; ++k) {
-            if (!tex_cache[set_base + k].valid) { victim = set_base + k; break; }
+        unsigned victim = set_base;
+        u64 oldest = UINT64_MAX;
+        for (unsigned k = 0; k < kTexCacheWays; ++k) {
+            const auto& cand = tex_cache[set_base + k];
+            if (!cand.valid) { victim = set_base + k; break; }
+            if (cand.last_used < oldest) { oldest = cand.last_used; victim = set_base + k; }
         }
         auto& e = tex_cache[victim];
         if (!e.gl_tex) glGenTextures(1, &e.gl_tex);
         tex = e.gl_tex;
         e.desc = sampler.fetch;
         e.hash = h;
+        e.last_used = tick;
         e.bytes = sampler.storage_bytes;
         e.valid = true;
         for (unsigned y = 0; y < sampler.height; ++y) {
@@ -1160,7 +1170,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     gnm_vs::NativeVSCity2 nvs_city2{};
     enum class NativeVS { None, Depth, Color, Uber, Env, City1, City2 } native_vs = NativeVS::None;
     if (vs_hash == 0x8a1c9e502f5da0e5ull && stage_depth && nvs_depth.init()) native_vs = NativeVS::Depth;
-    else if ((vs_hash == 0x2f27433c74ff92aaull || vs_hash == 0x50f856c61cce2fc8ull) && (stage_color || stage_diffuse) && nvs_color.init()) native_vs = NativeVS::Color;
+    else if ((vs_hash == 0x2f27433c74ff92aaull || vs_hash == 0x50f856c61cce2fc8ull) && (stage_color || stage_diffuse) && nvs_color.init(true)) native_vs = NativeVS::Color;
+    else if (vs_hash == 0x91402b0b65013b9dull && stage_diffuse && nvs_color.init(false)) native_vs = NativeVS::Color;
     else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
     else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
     else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_diffuse && nvs_city1.init()) native_vs = NativeVS::City1;

@@ -191,9 +191,9 @@ struct NativeVSColor {
     VSConsts vc;
     const float *c0, *c1, *c2, *c3, *c4, *c5, *c6;
     const float *c196, *c197, *c198, *c199, *c200, *c201, *c202, *c255;
-    bool static_mesh, use_model_mat;
+    bool static_mesh, use_model_mat, mul_c198;
 
-    bool init() {
+    bool init(bool multiply_c198 = true) {
         if (!vf0.init(0)) return false;
         vc.init();
         c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3);
@@ -203,6 +203,7 @@ struct NativeVSColor {
         c255 = vc.c(255);
         static_mesh = (c255[1] == c196[0]);
         use_model_mat = (c255[1] == c202[0]);
+        mul_c198 = multiply_c198;
         return true;
     }
 
@@ -265,10 +266,17 @@ struct NativeVSColor {
         out[6] = 0.f;
         out[7] = 0.f;
         // o1
-        out[8]  = col[0] * c198[0];
-        out[9]  = col[1] * c198[1];
-        out[10] = col[2] * c198[2];
-        out[11] = col[3] * c198[3];
+        if (mul_c198) {
+            out[8]  = col[0] * c198[0];
+            out[9]  = col[1] * c198[1];
+            out[10] = col[2] * c198[2];
+            out[11] = col[3] * c198[3];
+        } else {
+            out[8]  = col[0];
+            out[9]  = col[1];
+            out[10] = col[2];
+            out[11] = col[3];
+        }
     }
 };
 
