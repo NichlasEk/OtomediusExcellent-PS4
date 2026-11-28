@@ -1,5 +1,27 @@
 namespace {
-constexpr char storage_root[] = "/otosave";
+const char* resolve_storage_root() {
+    static const char* cached = nullptr;
+    if (cached) return cached;
+    int fd = sceKernelOpen("/otosave", O_RDONLY | O_DIRECTORY, 0);
+    if (fd >= 0) {
+        sceKernelClose(fd);
+        cached = "/otosave";
+        return cached;
+    }
+    fd = sceKernelOpen("/data/otomedius", O_RDONLY | O_DIRECTORY, 0);
+    if (fd >= 0) {
+        sceKernelClose(fd);
+        sceKernelMkdir("/data/otomedius/save", 0777);
+        fd = sceKernelOpen("/data/otomedius/save", O_RDONLY | O_DIRECTORY, 0);
+        if (fd >= 0) {
+            sceKernelClose(fd);
+            cached = "/data/otomedius/save";
+            return cached;
+        }
+    }
+    cached = "/otosave";
+    return cached;
+}
 constexpr unsigned content_record_size = 0x134;
 struct ContentEnum {
     u32 handle, type, batch;
@@ -39,7 +61,7 @@ void content_result(PPCContext& ctx, KernelLock& guard, u32 ov_addr, u32 result,
 }
 
 bool local_storage() {
-    const int fd = sceKernelOpen(storage_root,O_RDONLY|O_DIRECTORY,0);
+    const int fd = sceKernelOpen(resolve_storage_root(),O_RDONLY|O_DIRECTORY,0);
     if (fd < 0) return false;
     sceKernelClose(fd);
     return true;
@@ -82,7 +104,7 @@ REX_EXTERN(__imp__XamContentCreateEnumerator) {
     ctx.r3.u64 = X_ERROR_NOT_ENOUGH_MEMORY;
     for (auto& e : content_enums) {
         if (e.handle) continue;
-        const int fd = sceKernelOpen(storage_root,O_RDONLY|O_DIRECTORY,0);
+        const int fd = sceKernelOpen(resolve_storage_root(),O_RDONLY|O_DIRECTORY,0);
         if (fd < 0) { ctx.r3.u64 = X_ERROR_DEVICE_NOT_CONNECTED; break; }
         e = {next_handle,type,batch,fd,0,0,{}};
         write_word(handle,next_handle);
@@ -116,7 +138,7 @@ REX_EXTERN(__imp__XamEnumerate) {
             e->offset += length;
             if (!save_component(entry+8,n)) continue;
             char path[128];
-            std::snprintf(path,sizeof(path),"%s/%.*s/.content",storage_root,int(n),entry+8);
+            std::snprintf(path,sizeof(path),"%s/%.*s/.content",resolve_storage_root(),int(n),entry+8);
             const int fd = sceKernelOpen(path,O_RDONLY,0);
             if (fd < 0) continue;
             u8 record[content_record_size];
@@ -136,14 +158,20 @@ REX_EXTERN(__imp__XamEnumerate) {
 REX_EXTERN(__imp__XamContentGetDeviceData) {
     using namespace rex::kernel;
     if (ctx.r3.u32 != 1 || !ctx.r4.u32) { ctx.r3.u64 = X_ERROR_DEVICE_NOT_CONNECTED; return; }
-    const int fd = sceKernelOpen("/otosave/.capacity",O_RDONLY,0);
-    if (fd < 0) { ctx.r3.u64 = X_ERROR_DEVICE_NOT_CONNECTED; return; }
-    char text[80]{};
-    const auto n = sceKernelPread(fd,text,sizeof(text)-1,0);
-    sceKernelClose(fd);
-    unsigned long long total, available;
-    if (n >= sizeof(text) || std::sscanf(text,"%llu %llu",&total,&available) != 2) {
-        ctx.r3.u64 = X_ERROR_FUNCTION_FAILED;
+    char cap_path[128];
+    std::snprintf(cap_path, sizeof(cap_path), "%s/.capacity", resolve_storage_root());
+    unsigned long long total = 16ull << 30, available = 1ull << 30;
+    const int fd = sceKernelOpen(cap_path,O_RDONLY,0);
+    if (fd >= 0) {
+        char text[80]{};
+        const auto n = sceKernelPread(fd,text,sizeof(text)-1,0);
+        sceKernelClose(fd);
+        if (n >= sizeof(text) || std::sscanf(text,"%llu %llu",&total,&available) != 2) {
+            ctx.r3.u64 = X_ERROR_FUNCTION_FAILED;
+            return;
+        }
+    } else if (!local_storage()) {
+        ctx.r3.u64 = X_ERROR_DEVICE_NOT_CONNECTED;
         return;
     }
     u8* out = checked(ctx.r4.u32,0x50);
@@ -179,7 +207,7 @@ bool container_path(const u8* record, char (&path)[128]) {
     const char* name = reinterpret_cast<const char*>(record+264);
     const size_t n = strnlen(name,42);
     if (read_word(record+4) != 1 || !save_component(name,n)) return false;
-    std::snprintf(path,sizeof(path),"%s/%.*s",storage_root,int(n),name);
+    std::snprintf(path,sizeof(path),"%s/%.*s",resolve_storage_root(),int(n),name);
     return true;
 }
 bool store_content_file(const char* root,const char* name,const u8* bytes,u32 size) {
@@ -288,7 +316,7 @@ REX_EXTERN(__imp__XMsgStartIORequest) {
                     if (read_word(list+8*i)) { result = X_ERROR_NO_SUCH_USER; break; }
                     char name[32];
                     std::snprintf(name,sizeof(name),".achievement-%08x",read_word(list+8*i+4));
-                    if (!store_content_file(storage_root,name,list+8*i,8)) result = X_E_FAIL;
+                    if (!store_content_file(resolve_storage_root(),name,list+8*i,8)) result = X_E_FAIL;
                 }
             }
         }

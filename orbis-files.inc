@@ -18,8 +18,107 @@ GuestFile* find_file(u32 handle) {
     return nullptr;
 }
 
+const char* resolve_data_root() {
+    static const char* cached = nullptr;
+    if (cached) return cached;
+    static constexpr const char* kCandidates[]{
+        "/otodata/",
+        "/data/otomedius/",
+        "/app0/otodata/",
+    };
+    for (const char* cand : kCandidates) {
+        char probe[64];
+        const size_t n = std::strlen(cand);
+        if (n < 2 || n >= sizeof(probe)) continue;
+        std::memcpy(probe, cand, n - 1);
+        probe[n - 1] = 0;
+        const int fd = sceKernelOpen(probe, O_RDONLY | O_DIRECTORY, 0);
+        if (fd >= 0) {
+            sceKernelClose(fd);
+            cached = cand;
+            trace("OTOMEDIUS DATA ROOT %s", cached);
+            return cached;
+        }
+    }
+    cached = "/otodata/";
+    return cached;
+}
+
+int open_guest_readonly(const char* path) {
+    int fd = sceKernelOpen(path, O_RDONLY, 0);
+    if (fd >= 0 || static_cast<u32>(fd) != ORBIS_KERNEL_ERROR_ENOENT) return fd;
+    const char* root = resolve_data_root();
+    const size_t root_len = std::strlen(root);
+    if (std::strncmp(path, root, root_len) != 0) return fd;
+
+    char resolved[512];
+    if (root_len == 0 || root_len >= sizeof(resolved)) return fd;
+    // Strip trailing slash for directory traversal.
+    std::memcpy(resolved, root, root_len - 1);
+    size_t rlen = root_len - 1;
+    resolved[rlen] = 0;
+
+    const char* p = path + root_len;
+    alignas(8) char dent_buf[4096];
+    while (*p) {
+        const char* slash = std::strchr(p, '/');
+        const size_t clen = slash ? size_t(slash - p) : std::strlen(p);
+        if (!clen) { p = slash ? slash + 1 : p; continue; }
+        if (rlen + 1 + clen >= sizeof(resolved)) return fd;
+
+        // First try the exact component name.
+        resolved[rlen] = '/';
+        std::memcpy(resolved + rlen + 1, p, clen);
+        resolved[rlen + 1 + clen] = 0;
+        if (slash) {
+            const int dfd = sceKernelOpen(resolved, O_RDONLY | O_DIRECTORY, 0);
+            if (dfd >= 0) {
+                sceKernelClose(dfd);
+                rlen += 1 + clen;
+                p = slash + 1;
+                continue;
+            }
+        } else {
+            const int ffd = sceKernelOpen(resolved, O_RDONLY, 0);
+            if (ffd >= 0) return ffd;
+        }
+
+        // Case-insensitive scan of the current directory via sceKernelGetdents.
+        resolved[rlen] = 0;
+        const int dir_fd = sceKernelOpen(resolved, O_RDONLY | O_DIRECTORY, 0);
+        if (dir_fd < 0) return fd;
+        bool matched = false;
+        for (;;) {
+            const int nread = sceKernelGetdents(dir_fd, dent_buf, sizeof(dent_buf));
+            if (nread <= 0) break;
+            for (int off = 0; off + 8 <= nread;) {
+                const char* entry = dent_buf + off;
+                u16 reclen = 0;
+                std::memcpy(&reclen, entry + 4, 2);
+                const unsigned namlen = static_cast<u8>(entry[7]);
+                if (reclen < 8 + namlen || off + reclen > nread) break;
+                off += reclen;
+                if (namlen == clen && strncasecmp(entry + 8, p, clen) == 0) {
+                    resolved[rlen] = '/';
+                    std::memcpy(resolved + rlen + 1, entry + 8, clen);
+                    rlen += 1 + clen;
+                    resolved[rlen] = 0;
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) break;
+        }
+        sceKernelClose(dir_fd);
+        if (!matched) return fd;
+        if (!slash) return sceKernelOpen(resolved, O_RDONLY, 0);
+        p = slash + 1;
+    }
+    return fd;
+}
+
 bool guest_file_path(u32 attributes, char (&path)[512], bool& save) {
-    constexpr char mount[] = "/otodata/";
+    const char* mount = resolve_data_root();
     constexpr char prefix[] = "GAME:\\";
     const u8* object = checked(attributes, 12);
     const u32 root = read_word(object);
@@ -95,7 +194,7 @@ REX_EXTERN(__imp__NtCreateFile) {
         } else {
             constexpr int modes[]{O_CREAT|O_TRUNC,0,O_CREAT|O_EXCL,O_CREAT,O_TRUNC,O_CREAT|O_TRUNC};
             const int flags = save ? (write_access ? O_RDWR : O_RDONLY) | O_NOFOLLOW | modes[disposition] : O_RDONLY;
-            const int fd = sceKernelOpen(path, flags, save ? 0600 : 0);
+            const int fd = save ? sceKernelOpen(path, flags, 0600) : open_guest_readonly(path);
             // Keep the file length in bytes. The SDK's libc stat layout and the
             // kernel ABI used by shadPS4 disagree on the offset of st_size.
             // Reads use pread, so seeking does not change the guest file position.
