@@ -70,6 +70,7 @@ static GLint u_movie_c0 = -1, u_movie_c1 = -1, u_movie_c2 = -1;
 // Per-frame state tracking for seamless transition between CPU menus and GPU Stage 1.
 static bool scene_cleared_this_frame = false;
 bool scene_drawn_this_frame = false;
+static bool had_scene_prev_frame = false;
 static bool refl_cleared_this_frame = false;
 bool refl_drawn_this_frame = false;
 static bool active_is_refl = false;
@@ -2448,7 +2449,7 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
     if (offset.window_y_offset < 0) return true;
     const u64 sq0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     ensure_init();
-    const bool to_scene = scene_drawn_this_frame && !scene_resolved_addr;
+    const bool to_scene = !scene_resolved_addr && (scene_drawn_this_frame || had_scene_prev_frame);
     if (!to_scene) presenting_on_gpu = true;
     VertexFetch fetch{};
     std::memcpy(&fetch, xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_31_4), sizeof(fetch));
@@ -2489,8 +2490,8 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
         flush_uber_batch();
         flush_diff_batch();
         flush_depth_batch();
-        glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
-        glViewport(0, 0, 1280, 720);
+        active_is_refl = false;
+        begin_scene_if_needed();
     } else {
         int gw = 0, gh = 0;
         cordial_gl_geometry(&gw, &gh);
@@ -2499,6 +2500,7 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
     }
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2534,7 +2536,7 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
     const unsigned n_quads = count / 6;
     if (count % 6 || n_quads == 0 || n_quads > 2048) return false;
     ensure_init();
-    const bool to_scene = scene_drawn_this_frame && !scene_resolved_addr;
+    const bool to_scene = !scene_resolved_addr && (scene_drawn_this_frame || had_scene_prev_frame);
     if (!to_scene) presenting_on_gpu = true;
 
     const auto viewport = xenos_reg<reg::PA_CL_VTE_CNTL>();
@@ -2604,8 +2606,8 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
         flush_uber_batch();
         flush_diff_batch();
         flush_depth_batch();
-        glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
-        glViewport(0, 0, 1280, 720);
+        active_is_refl = false;
+        begin_scene_if_needed();
     } else {
         int gw = 0, gh = 0;
         cordial_gl_geometry(&gw, &gh);
@@ -2614,6 +2616,7 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
     }
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2836,6 +2839,7 @@ void end_frame() {
     depth_batch_indices = 0;
     for (auto& ub : uber_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& db : diff_buckets) { db.verts = 0; db.indices = 0; }
+    had_scene_prev_frame = (scene_resolved_addr != 0);
     scene_cleared_this_frame = false;
     scene_drawn_this_frame = false;
     refl_cleared_this_frame = false;
