@@ -1046,4 +1046,46 @@ struct NativeVSCity2 {
     }
 };
 
+// 7. vs=59dc7cd9c0bf8d9f (Stage 1+ projectiles / bullets / beams, 9 ucode instrs, stride=7)
+struct NativeVS59dc {
+    VStream vf0;
+    VSConsts vc;
+    const float *c0, *c1, *c2, *c3, *c4;
+
+    bool init() {
+        if (!vf0.init(0)) return false;
+        vc.init();
+        c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3); c4 = vc.c(4);
+        return true;
+    }
+
+    inline void eval_pos(u32 vid, float* out_pos) const {
+        const u32 off = vid * 7u;
+        const float px = std::bit_cast<float>(vf0.load(off + 0));
+        const float py = std::bit_cast<float>(vf0.load(off + 1));
+        const float pz = std::bit_cast<float>(vf0.load(off + 2));
+        const float pw = std::bit_cast<float>(vf0.load(off + 3));
+        out_pos[0] = c0[0] * px + c0[1] * py + c0[2] * pz + c0[3] * pw;
+        out_pos[1] = c1[0] * px + c1[1] * py + c1[2] * pz + c1[3] * pw;
+        out_pos[2] = c2[0] * px + c2[1] * py + c2[2] * pz + c2[3] * pw;
+        out_pos[3] = c3[0] * px + c3[1] * py + c3[2] * pz + c3[3] * pw;
+    }
+
+    inline void eval(u32 vid, float* out) const {
+        const u32 off = vid * 7u;
+        const float px = std::bit_cast<float>(vf0.load(off + 0));
+        const float py = std::bit_cast<float>(vf0.load(off + 1));
+        const float pz = std::bit_cast<float>(vf0.load(off + 2));
+        const float pw = std::bit_cast<float>(vf0.load(off + 3));
+        out[0] = c0[0] * px + c0[1] * py + c0[2] * pz + c0[3] * pw;
+        out[1] = c1[0] * px + c1[1] * py + c1[2] * pz + c1[3] * pw;
+        out[2] = c2[0] * px + c2[1] * py + c2[2] * pz + c2[3] * pw;
+        out[3] = c3[0] * px + c3[1] * py + c3[2] * pz + c3[3] * pw;
+        const float u = std::bit_cast<float>(vf0.load(off + 5));
+        const float v = std::bit_cast<float>(vf0.load(off + 6));
+        out[4] = u + c4[0]; out[5] = v + c4[1]; out[6] = 0.f; out[7] = 0.f;
+        unpack_u8_8_8_8_norm_bgra(vf0.load(off + 4), out + 8);
+    }
+};
+
 } // namespace gnm_vs

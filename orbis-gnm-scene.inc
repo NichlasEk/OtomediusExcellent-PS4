@@ -2150,13 +2150,15 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     if (!indices) return false;
 
     const u64 vs_hash = xenos_shaders[0].hash;
+    const bool is_particle_ps = xenos_shaders[1].hash == 0xdd43f200c67b6563ull;
     gnm_vs::NativeVSDepth nvs_depth{};
     gnm_vs::NativeVSColor nvs_color{};
     gnm_vs::NativeVSUber  nvs_uber{};
     gnm_vs::NativeVSEnv   nvs_env{};
     gnm_vs::NativeVSCity1 nvs_city1{};
     gnm_vs::NativeVSCity2 nvs_city2{};
-    enum class NativeVS { None, Depth, Color, Uber, Env, City1, City2 } native_vs = NativeVS::None;
+    gnm_vs::NativeVS59dc  nvs_59dc{};
+    enum class NativeVS { None, Depth, Color, Uber, Env, City1, City2, Particle } native_vs = NativeVS::None;
     if (vs_hash == 0x8a1c9e502f5da0e5ull && stage_depth && nvs_depth.init()) native_vs = NativeVS::Depth;
     else if ((vs_hash == 0x2f27433c74ff92aaull || vs_hash == 0x50f856c61cce2fc8ull) && (stage_color || stage_diffuse) && nvs_color.init(true)) native_vs = NativeVS::Color;
     else if (vs_hash == 0x91402b0b65013b9dull && (stage_diffuse || stage_unlit) && nvs_color.init(false)) native_vs = NativeVS::Color;
@@ -2164,6 +2166,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
     else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_water && nvs_city1.init()) native_vs = NativeVS::City1;
     else if (vs_hash == 0xb94771958ceb468full && stage_parallax && nvs_city2.init()) native_vs = NativeVS::City2;
+    else if (vs_hash == 0x59dc7cd9c0bf8d9full && is_particle_ps && nvs_59dc.init()) native_vs = NativeVS::Particle;
     {
         static unsigned logged_mask = 0;
         const unsigned bit = 1u << unsigned(native_vs);
@@ -2703,6 +2706,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                     nvs_city1.eval(vid, dst);
                 } else if (native_vs == NativeVS::City2) {
                     nvs_city2.eval(vid, dst);
+                } else if (native_vs == NativeVS::Particle) {
+                    nvs_59dc.eval(vid, dst);
                 } else {
                     MeshVertex v{};
                     vs_interp->SetExportSink(&v);
@@ -3056,7 +3061,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (cur_opaque && native_vs != NativeVS::City1 && (stage_diffuse || stage_color) &&
+    if (cur_opaque && !is_particle_ps && native_vs != NativeVS::City1 && (stage_diffuse || stage_color) &&
         unique_count <= kDiffBucketMaxVerts && out_indices <= kDiffBucketMaxIdx) {
         ensure_init();
         const GLuint tex0 = stage_diffuse ? bind_xenos_texture(0, 0, true) : zero_tex;
@@ -3140,11 +3145,18 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         glUseProgram(prog);
         if (stage_diffuse) bind_xenos_texture(0, 0, true);
         else { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, zero_tex); }
-        float c0[4], c2[4], c255[4];
-        load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(255, c255);
-        glUniform4fv(u_diff_tint, 1, c0);
-        const float params[4]{c255[0] - c2[0], atest, aref, stage_color ? 1.f : 0.f};
-        glUniform4fv(u_diff_params, 1, params);
+        if (is_particle_ps) {
+            static constexpr float kOne[4]{1.f, 1.f, 1.f, 1.f};
+            glUniform4fv(u_diff_tint, 1, kOne);
+            const float params[4]{1.f, atest, aref, 0.f};
+            glUniform4fv(u_diff_params, 1, params);
+        } else {
+            float c0[4], c2[4], c255[4];
+            load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(255, c255);
+            glUniform4fv(u_diff_tint, 1, c0);
+            const float params[4]{c255[0] - c2[0], atest, aref, stage_color ? 1.f : 0.f};
+            glUniform4fv(u_diff_params, 1, params);
+        }
     } else if (stage_uber) {
         prog = uber_pack == 2 ? prog_uber_tiny : uber_pack == 1 ? prog_uber_simple : uber_pack == 3 ? prog_uber_norm : prog_uber;
         glUseProgram(prog);
@@ -3873,6 +3885,56 @@ static bool draw_quad_list_gpu(u32 count) {
         prof.quad_verts += count;
         prof.last_quad_vs = xenos_shaders[0].hash;
     }
+    return true;
+}
+
+static bool draw_particle_strip_gpu(u32 count) {
+    using namespace rex::xenos;
+    if (count < 3u || count > 16384u) return false;
+    const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
+    const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
+    if (color_base != 0 || surf_pitch < 1280u) return true;
+    const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
+    if (win_off.window_y_offset < 0) return true;
+    gnm_vs::NativeVS59dc nvs{};
+    if (!nvs.init()) return false;
+    flush_uber_batch();
+    flush_diff_batch();
+    flush_depth_batch();
+    flush_quad_batch();
+    ensure_init();
+    static float ps_vbuf[16384 * 12];
+    static u16 ps_ibuf[16384 * 3];
+    const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+    for (u32 i = 0; i < count; ++i) {
+        float* dst = ps_vbuf + i * 12u;
+        nvs.eval((i + indx_offset) & 0xffffffu, dst);
+        for (int k = 0; k < 4; ++k) if (!std::isfinite(dst[k])) return false;
+    }
+    unsigned nidx = 0;
+    for (u32 i = 0; i + 2u < count; ++i) {
+        if (i & 1u) {
+            ps_ibuf[nidx++] = u16(i + 1u);
+            ps_ibuf[nidx++] = u16(i);
+            ps_ibuf[nidx++] = u16(i + 2u);
+        } else {
+            ps_ibuf[nidx++] = u16(i);
+            ps_ibuf[nidx++] = u16(i + 1u);
+            ps_ibuf[nidx++] = u16(i + 2u);
+        }
+    }
+    begin_scene_if_needed();
+    apply_mesh_state();
+    glUseProgram(prog_diffuse);
+    bind_xenos_texture(0, 0, true);
+    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+    const float atest = cc.alpha_test_enable ? 1.f : 0.f;
+    static constexpr float kOne[4]{1.f, 1.f, 1.f, 1.f};
+    const float params[4]{1.f, atest, aref, 0.f};
+    glUniform4fv(u_diff_tint, 1, kOne);
+    glUniform4fv(u_diff_params, 1, params);
+    draw_interleaved_f4(prog_diffuse, ps_vbuf, count, 3u, ps_ibuf, nidx);
     return true;
 }
 

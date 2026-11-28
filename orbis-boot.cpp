@@ -2975,6 +2975,12 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                         const bool drawn = gnm_scene::draw_quad_list_gpu(draw.num_indices);
                         if (drawn) break;
                     }
+                    if (mode == 4 && draw.prim_type == PrimitiveType::kTriangleStrip &&
+                        draw.source_select == SourceSelect::kAutoIndex && draw.num_indices >= 3 &&
+                        xenos_shaders[0].hash == 0x59dc7cd9c0bf8d9full &&
+                        xenos_shaders[1].hash == 0xdd43f200c67b6563ull) {
+                        if (gnm_scene::draw_particle_strip_gpu(draw.num_indices)) break;
+                    }
 #endif
                     if (sprite_list) {
                         TextureSampler check;
