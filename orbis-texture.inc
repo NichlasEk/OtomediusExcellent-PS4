@@ -20,12 +20,17 @@ struct TextureSampler {
             (fetch.format != TextureFormat::k_8 && fetch.format != TextureFormat::k_8_8_8_8 && fetch.format != TextureFormat::k_DXT1 &&
              fetch.format != TextureFormat::k_DXT2_3 && fetch.format != TextureFormat::k_DXT4_5 &&
              fetch.format != TextureFormat::k_CTX1) ||
-            fetch.stacked || fetch.exp_adjust || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
+            fetch.stacked || fetch.num_format || fetch.sign_x != TextureSign::kUnsigned ||
             fetch.sign_y != TextureSign::kUnsigned || fetch.sign_z != TextureSign::kUnsigned ||
-            fetch.sign_w != TextureSign::kUnsigned || fetch.mag_filter != fetch.min_filter ||
+            fetch.sign_w != TextureSign::kUnsigned ||
+#ifndef OTOMEDIUS_GNM
+            fetch.exp_adjust || fetch.mag_filter != fetch.min_filter ||
             unsigned(fetch.mag_filter) > 1 ||
             (fetch.clamp_x != ClampMode::kClampToEdge && fetch.clamp_x != ClampMode::kRepeat) ||
             (fetch.clamp_y != ClampMode::kClampToEdge && fetch.clamp_y != ClampMode::kRepeat))
+#else
+            unsigned(fetch.mag_filter) > 2 || unsigned(fetch.min_filter) > 2)
+#endif
             return false;
         width = fetch.size_2d.width + 1;
         height = fetch.size_2d.height + 1;

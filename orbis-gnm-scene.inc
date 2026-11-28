@@ -1064,6 +1064,25 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
     if (!sampler.bind(xenos_slot, allow_invalid) || !sampler.bytes ||
         !sampler.width || !sampler.height ||
         sampler.width * sampler.height > 2048u * 2048u) {
+        const auto tf = register_file.GetTextureFetch(xenos_slot);
+        if (tf.type == FetchConstantType::kTexture) {
+            static u64 seen_rej[16];
+            static unsigned seen_rej_n = 0;
+            const u64 key = (u64(tf.base_address) << 24) | (u64(unsigned(tf.format)) << 16) |
+                            (u64(unsigned(tf.dimension)) << 8) | xenos_slot;
+            bool dup = false;
+            for (unsigned i = 0; i < seen_rej_n; ++i) if (seen_rej[i] == key) { dup = true; break; }
+            if (!dup && seen_rej_n < 16) {
+                seen_rej[seen_rej_n++] = key;
+                trace("OTOMEDIUS TEX REJECT slot=%u fmt=%u dim=%u size=%ux%u stacked=%u clamp=%u,%u filt=%u,%u exp=%d sign=%u%u%u%u addr=%08x",
+                      xenos_slot, unsigned(tf.format), unsigned(tf.dimension),
+                      unsigned(tf.size_2d.width + 1), unsigned(tf.size_2d.height + 1),
+                      unsigned(tf.stacked), unsigned(tf.clamp_x), unsigned(tf.clamp_y),
+                      unsigned(tf.mag_filter), unsigned(tf.min_filter), int(tf.exp_adjust),
+                      unsigned(tf.sign_x), unsigned(tf.sign_y), unsigned(tf.sign_z), unsigned(tf.sign_w),
+                      tf.base_address << 12);
+            }
+        }
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, zero_tex);
         if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
@@ -1111,13 +1130,17 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         }
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);
-        const GLint filt = sampler.fetch.mag_filter == TextureFilter::kPoint ? GL_NEAREST : GL_LINEAR;
-        const GLint wrap_s = sampler.fetch.clamp_x == ClampMode::kRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-        const GLint wrap_t = sampler.fetch.clamp_y == ClampMode::kRepeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
+        const GLint mag_f = sampler.fetch.mag_filter == TextureFilter::kPoint ? GL_NEAREST : GL_LINEAR;
+        const GLint min_f = sampler.fetch.min_filter == TextureFilter::kPoint ? GL_NEAREST : GL_LINEAR;
+        auto map_wrap = [](ClampMode m) -> GLint {
+            if (m == ClampMode::kRepeat) return GL_REPEAT;
+            if (m == ClampMode::kMirroredRepeat) return GL_MIRRORED_REPEAT;
+            return GL_CLAMP_TO_EDGE;
+        };
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_f);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_f);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, map_wrap(sampler.fetch.clamp_x));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_wrap(sampler.fetch.clamp_y));
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sampler.width, sampler.height, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
     } else {
