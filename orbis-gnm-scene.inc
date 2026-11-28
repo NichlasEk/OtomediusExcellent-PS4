@@ -1118,14 +1118,27 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         e.last_used = tick;
         e.bytes = sampler.storage_bytes;
         e.valid = true;
-        for (unsigned y = 0; y < sampler.height; ++y) {
-            for (unsigned x = 0; x < sampler.width; ++x) {
-                const Sample4 px = sampler.texel(int(x), int(y));
+        const unsigned step_x = sampler.width > 2048u ? ((sampler.width + 2047u) / 2048u) : 1u;
+        const unsigned step_y = sampler.height > 2048u ? ((sampler.height + 2047u) / 2048u) : 1u;
+        const unsigned up_w = sampler.width / step_x;
+        const unsigned up_h = sampler.height / step_y;
+        const float inv_n = 1.f / float(step_x * step_y);
+        for (unsigned y = 0; y < up_h; ++y) {
+            for (unsigned x = 0; x < up_w; ++x) {
+                Sample4 px{0.f, 0.f, 0.f, 0.f};
+                if (step_x == 1u && step_y == 1u) {
+                    px = sampler.texel(int(x), int(y));
+                } else {
+                    for (unsigned dy = 0; dy < step_y; ++dy)
+                        for (unsigned dx = 0; dx < step_x; ++dx)
+                            px += sampler.texel(int(x * step_x + dx), int(y * step_y + dy));
+                    px *= inv_n;
+                }
                 const u32 r = u32(std::clamp(px[0], 0.f, 1.f) * 255.f + 0.5f);
                 const u32 g = u32(std::clamp(px[1], 0.f, 1.f) * 255.f + 0.5f);
                 const u32 b = u32(std::clamp(px[2], 0.f, 1.f) * 255.f + 0.5f);
                 const u32 a = u32(std::clamp(px[3], 0.f, 1.f) * 255.f + 0.5f);
-                rgba_upload_buf[y * sampler.width + x] = r | (g << 8) | (b << 16) | (a << 24);
+                rgba_upload_buf[y * up_w + x] = r | (g << 8) | (b << 16) | (a << 24);
             }
         }
         glActiveTexture(GL_TEXTURE0 + gl_unit);
@@ -1141,7 +1154,7 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_f);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, map_wrap(sampler.fetch.clamp_x));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_wrap(sampler.fetch.clamp_y));
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sampler.width, sampler.height, 0,
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, up_w, up_h, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
     } else {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
