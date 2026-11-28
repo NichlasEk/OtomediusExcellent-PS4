@@ -32,6 +32,7 @@ static GLuint prog_uber_tiny = 0;
 static GLuint prog_uber_static = 0;
 static GLuint prog_env = 0;
 static GLuint prog_water = 0;
+static GLuint prog_unlit = 0;
 static GLuint prog_sprite = 0;
 static GLuint prog_movie = 0;
 static GLuint movie_tex[3]{};
@@ -60,6 +61,7 @@ static GLint u_ust_bools = -1, u_ust_c2 = -1, u_ust_c3 = -1;
 static GLint u_ust_c4567 = -1, u_ust_c8a = -1, u_ust_c254 = -1;
 static GLint u_env_c0 = -1, u_env_c1 = -1, u_env_c2345 = -1, u_env_c6a = -1, u_env_c254 = -1, u_env_c255 = -1;
 static GLint u_water_c0 = -1, u_water_c1 = -1, u_water_c234 = -1, u_water_c255 = -1;
+static GLint u_unlit_c0 = -1, u_unlit_c12 = -1, u_unlit_c3a = -1;
 static GLint u_sprite_alpha = -1;
 static GLint u_movie_c0 = -1, u_movie_c1 = -1, u_movie_c2 = -1;
 
@@ -817,6 +819,37 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_water, "u_tex5"), 2);
     }
 
+    // 4c. Unlit Fogged Cloud / Sky / Effect Shader (ps=7df5254ff3b3012f + vs=91402b0b65013b9d, exact 1:1)
+    {
+        const char* attribs[]{"a_pos", "a_v0", "a_v1"};
+        prog_unlit = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos; attribute vec4 a_v0; attribute vec4 a_v1;\n"
+            "varying vec4 v_v0; varying vec4 v_v1;\n"
+            "void main(){\n"
+            "  v_v0 = a_v0; v_v1 = a_v1;\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_v0; varying vec4 v_v1;\n"
+            "uniform sampler2D u_tex0;\n"
+            "uniform vec4 u_c0;\n"
+            "uniform vec4 u_c12;\n"
+            "uniform vec4 u_c3a;\n"
+            "void main(){\n"
+            "  vec4 t = texture2D(u_tex0, v_v0.xy) * u_c12;\n"
+            "  float alpha = t.a * v_v1.a;\n"
+            "  if (u_c3a.y > 0.5 && alpha < u_c3a.z) discard;\n"
+            "  vec3 col = mix(u_c0.rgb, t.rgb * v_v1.rgb, v_v0.z);\n"
+            "  if (u_c3a.x == 0.0) col *= 0.5;\n"
+            "  gl_FragColor = clamp(vec4(col, alpha), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 3);
+        glUseProgram(prog_unlit);
+        glUniform1i(glGetUniformLocation(prog_unlit, "u_tex0"), 0);
+    }
+
     // 5. 2D HUD Sprite (53b38b50a59b6c3c)
     {
         const char* attribs[]{"a_pos", "a_col", "a_uv"};
@@ -949,6 +982,9 @@ static void ensure_init() {
     u_water_c1 = glGetUniformLocation(prog_water, "u_c1");
     u_water_c234 = glGetUniformLocation(prog_water, "u_c234");
     u_water_c255 = glGetUniformLocation(prog_water, "u_c255");
+    u_unlit_c0 = glGetUniformLocation(prog_unlit, "u_c0");
+    u_unlit_c12 = glGetUniformLocation(prog_unlit, "u_c12");
+    u_unlit_c3a = glGetUniformLocation(prog_unlit, "u_c3a");
     u_sprite_alpha = glGetUniformLocation(prog_sprite, "u_alpha");
     u_movie_c0 = glGetUniformLocation(prog_movie, "u_c0");
     u_movie_c1 = glGetUniformLocation(prog_movie, "u_c1");
@@ -1404,7 +1440,7 @@ void flush_refl_if_active() {
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
                           rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
                           bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env,
-                          bool stage_color = false, bool stage_water = false) {
+                          bool stage_color = false, bool stage_water = false, bool stage_unlit = false) {
     using namespace rex::xenos;
     // Route 320x180 reflection pass to refl_fbo; skip other offscreen targets and Tile 1.
     const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
@@ -1444,7 +1480,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     enum class NativeVS { None, Depth, Color, Uber, Env, City1, City2 } native_vs = NativeVS::None;
     if (vs_hash == 0x8a1c9e502f5da0e5ull && stage_depth && nvs_depth.init()) native_vs = NativeVS::Depth;
     else if ((vs_hash == 0x2f27433c74ff92aaull || vs_hash == 0x50f856c61cce2fc8ull) && (stage_color || stage_diffuse) && nvs_color.init(true)) native_vs = NativeVS::Color;
-    else if (vs_hash == 0x91402b0b65013b9dull && stage_diffuse && nvs_color.init(false)) native_vs = NativeVS::Color;
+    else if (vs_hash == 0x91402b0b65013b9dull && (stage_diffuse || stage_unlit) && nvs_color.init(false)) native_vs = NativeVS::Color;
     else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
     else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
     else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_water && nvs_city1.init()) native_vs = NativeVS::City1;
@@ -1699,7 +1735,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             return true;
         }
     }
-    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color) ? 2u : (stage_env || stage_water) ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
+    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color || stage_unlit) ? 2u : (stage_env || stage_water) ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
@@ -2227,6 +2263,17 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                   tex5 == refl_color_tex ? 1 : 0, refl_resolved_addr, tf5.base_address << 12,
                   c1[0], c1[1], c1[2], c1[3], c2[0], c3[0], c4[0]);
         }
+    } else if (stage_unlit) {
+        prog = prog_unlit;
+        glUseProgram(prog);
+        bind_xenos_texture(0, 0, true);
+        float c0[4], c1[4], c2[4], c3[4];
+        load_ps_const(0, c0); load_ps_const(1, c1); load_ps_const(2, c2); load_ps_const(3, c3);
+        const float c12[4]{c1[0] * c2[0], c1[1] * c2[1], c1[2] * c2[2], c1[3] * c2[3]};
+        const float c3a[4]{c3[0], atest, aref, 0.f};
+        glUniform4fv(u_unlit_c0, 1, c0);
+        glUniform4fv(u_unlit_c12, 1, c12);
+        glUniform4fv(u_unlit_c3a, 1, c3a);
     }
 
     draw_interleaved_f4(prog, gpu_vtx_buf, unique_count, 1u + n_varyings, gpu_idx_buf, out_indices);

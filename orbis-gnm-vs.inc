@@ -190,7 +190,7 @@ struct NativeVSColor {
     VStream vf0;
     VSConsts vc;
     const float *c0, *c1, *c2, *c3, *c4, *c5, *c6;
-    const float *c196, *c197, *c198, *c199, *c200, *c201, *c202, *c255;
+    const float *c196, *c197, *c198, *c199, *c200, *c201, *c202, *c203, *c204, *c255;
     bool static_mesh, use_model_mat, mul_c198;
 
     bool init(bool multiply_c198 = true) {
@@ -200,10 +200,11 @@ struct NativeVSColor {
         c4 = vc.c(4); c5 = vc.c(5); c6 = vc.c(6);
         c196 = vc.c(196); c197 = vc.c(197); c198 = vc.c(198);
         c199 = vc.c(199); c200 = vc.c(200); c201 = vc.c(201); c202 = vc.c(202);
+        c203 = vc.c(203); c204 = vc.c(204);
         c255 = vc.c(255);
         static_mesh = (c255[1] == c196[0]);
-        use_model_mat = (c255[1] == c202[0]);
         mul_c198 = multiply_c198;
+        use_model_mat = mul_c198 ? (c255[1] == c202[0]) : (c255[1] == c204[0]);
         return true;
     }
 
@@ -250,20 +251,30 @@ struct NativeVSColor {
         float sx = r0[0] * px + r0[1] * py + r0[2] * pz + r0[3];
         float sy = r1[0] * px + r1[1] * py + r1[2] * pz + r1[3];
         float sz = r2[0] * px + r2[1] * py + r2[2] * pz + r2[3];
+        const float fog_y = sy;
         if (use_model_mat) {
-            const float mx = c199[0] * sx + c199[1] * sy + c199[2] * sz + c199[3];
-            const float my = c200[0] * sx + c200[1] * sy + c200[2] * sz + c200[3];
-            const float mz = c201[0] * sx + c201[1] * sy + c201[2] * sz + c201[3];
+            const float* m0 = mul_c198 ? c199 : c201;
+            const float* m1 = mul_c198 ? c200 : c202;
+            const float* m2 = mul_c198 ? c201 : c203;
+            const float mx = m0[0] * sx + m0[1] * sy + m0[2] * sz + m0[3];
+            const float my = m1[0] * sx + m1[1] * sy + m1[2] * sz + m1[3];
+            const float mz = m2[0] * sx + m2[1] * sy + m2[2] * sz + m2[3];
             sx = mx; sy = my; sz = mz;
         }
         out[0] = c0[0] * sx + c0[1] * sy + c0[2] * sz + c0[3];
         out[1] = c1[0] * sx + c1[1] * sy + c1[2] * sz + c1[3];
         out[2] = c2[0] * sx + c2[1] * sy + c2[2] * sz + c2[3];
         out[3] = c3[0] * sx + c3[1] * sy + c3[2] * sz + c3[3];
-        // o0
+        // o0 (+ fog factor in out[6] for vs_91402b0b65013b9d)
         out[4] = u + c197[0];
         out[5] = v + c197[1];
-        out[6] = 0.f;
+        float fog = 1.f;
+        if (!mul_c198 && c200[0] != 0.f) {
+            const float f0 = 1.f - dsat(out[2] * c198[1] + c198[0]);
+            const float f1 = 1.f - dsat(fog_y * c199[1] + c199[0]);
+            fog = f0 < f1 ? f0 : f1;
+        }
+        out[6] = fog;
         out[7] = 0.f;
         // o1
         if (mul_c198) {
