@@ -278,7 +278,20 @@ void commit(u32 address, u32 size) {
     if ((address | size) & (page - 1) || !size || u64(address) + size > address_space_size)
         stop("invalid mapping");
     void* target = guest_base + address;
-    const int result = sceKernelMapNamedFlexibleMemory(
+    off_t backing = 0;
+    int result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
+                                               size, page, 0, &backing);
+    if (!result) {
+        result = sceKernelMapNamedDirectMemory(
+            &target, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, backing, page, "Otomedius guest");
+        if (result || target != guest_base + address) {
+            sceKernelReleaseDirectMemory(backing, size);
+            target = guest_base + address;
+        } else {
+            return;
+        }
+    }
+    result = sceKernelMapNamedFlexibleMemory(
         &target, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, "Otomedius guest");
     if (result || target != guest_base + address) {
         trace("OTOMEDIUS MAP %08x size=%08x rc=%08x\n", address, size, unsigned(result));
