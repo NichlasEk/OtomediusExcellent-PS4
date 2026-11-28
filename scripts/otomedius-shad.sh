@@ -41,7 +41,7 @@ printf '%s\n' "$out/shad.log"
 export SDL_VIDEODRIVER=wayland QT_QPA_PLATFORM=wayland
 ulimit -c 0
 status=0
-systemd-run --user --scope --quiet -p MemoryMax=3G -p MemorySwapMax=0 \
+systemd-run --user --scope --quiet -p MemoryMax=6G -p MemorySwapMax=0 \
     "${limit[@]}" "$shad" --override-root "$out/profile" -g "$eboot" --mount "$game_root" /otodata --mount "$save_root" /otosave \
     > "$out/shad.log" 2>&1 || status=$?
 if "$play"; then

@@ -4,6 +4,7 @@
 namespace gnm_scene {
 extern bool scene_drawn_this_frame;
 extern bool refl_drawn_this_frame;
+extern bool refl_resolved_this_frame;
 extern bool presenting_on_gpu;
 extern u32 scene_resolved_addr;
 extern u32 refl_resolved_addr;

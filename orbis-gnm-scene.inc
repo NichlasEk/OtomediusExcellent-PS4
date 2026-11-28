@@ -97,6 +97,8 @@ static bool scene_presented_this_frame = false;
 static bool had_scene_prev_frame = false;
 static bool refl_cleared_this_frame = false;
 bool refl_drawn_this_frame = false;
+bool refl_resolved_this_frame = false;
+static unsigned refl_frame_counter = 0;
 static bool active_is_refl = false;
 bool presenting_on_gpu = false;
 u32 scene_resolved_addr = 0;
@@ -1485,7 +1487,7 @@ static void ensure_init() {
 static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid) {
     using namespace rex::xenos;
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
-    if (refl_drawn_this_frame && refl_resolved_addr) {
+    if (refl_resolved_addr && !active_is_refl) {
         const auto tf = register_file.GetTextureFetch(xenos_slot);
         if (tf.base_address && (tf.base_address << 12) == refl_resolved_addr) {
             glActiveTexture(GL_TEXTURE0 + gl_unit);
@@ -2142,12 +2144,29 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                           bool stage_color = false, bool stage_water = false, bool stage_unlit = false,
                           bool stage_parallax = false) {
     using namespace rex::xenos;
-    // Skip offscreen EDRAM targets (bloom / shadow maps) and Tile 1 of Xenos predicated tiling.
+    // Route first 320x180 reflection pass to refl_fbo (updated at 30 Hz, opaque/sky only);
+    // skip later 320x180 bloom passes, other offscreen targets, and Tile 1.
     const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
     const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
-    if (color_base != 0 || surf_pitch < 1280u) {
+    const bool is_refl = (color_base == 0 && surf_pitch == 320u && !refl_resolved_this_frame &&
+                          (!refl_resolved_addr || (refl_frame_counter & 1u) == 0u));
+    if (!is_refl && (color_base != 0 || surf_pitch < 1280u)) {
         visible = 0;
         return true;
+    }
+    if (is_refl) {
+        const bool z_wr = xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable;
+        if (stage_depth || stage_water || (!z_wr && !stage_unlit && !stage_parallax && !stage_env)) {
+            visible = 0;
+            return true;
+        }
+    }
+    if (is_refl != active_is_refl) {
+        flush_uber_batch();
+        flush_diff_batch();
+        flush_depth_batch();
+        flush_quad_batch();
+        active_is_refl = is_refl;
     }
     const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
     if (win_off.window_y_offset < 0) {
@@ -2331,6 +2350,15 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             ps4glBindInterleavedFloat4VBO(entry->vbo, 1u);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
             glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
+            {
+                static int ws_logged = 0;
+                const int rb = (tex5 == refl_color_tex) ? 1 : 0;
+                if (ws_logged < 2 && (ws_logged == 0 || rb == 1)) {
+                    ++ws_logged;
+                    trace("OTOMEDIUS WATER STATIC refl_bound=%d refl_addr=%08x count=%u c1=%.2f,%.2f,%.2f,%.2f c234=%.2f,%.2f,%.2f",
+                          rb, refl_resolved_addr, count, c1[0], c1[1], c1[2], c1[3], c2[0], c3[0], c4[0]);
+                }
+            }
             if (prof.enabled) { prof.gl_draw_us += sceKernelGetProcessTime() - gl0; ++prof.draws; ++prof.draws_static; }
             visible = entry->n_indices / 3;
             return true;
@@ -3782,9 +3810,13 @@ static void flush_quad_batch() {
 static bool draw_quad_list_gpu(u32 count) {
     using namespace rex::xenos;
     if (!count || (count & 3u) || count > 16384u) return false;
+    const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
+    const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
+    if (color_base != 0 || surf_pitch < 1280u) return true;
     const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
     if (win_off.window_y_offset < 0) return true;
 
+    flush_refl_if_active();
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
@@ -3922,6 +3954,7 @@ static bool draw_particle_strip_gpu(u32 count) {
     if (win_off.window_y_offset < 0) return true;
     gnm_vs::NativeVS59dc nvs{};
     if (!nvs.init()) return false;
+    flush_refl_if_active();
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
@@ -3984,10 +4017,11 @@ void end_frame() {
     scene_presented_this_frame = false;
     refl_cleared_this_frame = false;
     refl_drawn_this_frame = false;
+    refl_resolved_this_frame = false;
+    ++refl_frame_counter;
     active_is_refl = false;
     presenting_on_gpu = false;
     scene_resolved_addr = 0;
-    refl_resolved_addr = 0;
     invalidate_gl_state();
 }
 

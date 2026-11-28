@@ -81,7 +81,10 @@ bool resolve_color_surface() {
         } else if (pitch.copy_dest_pitch == 320 &&
                    pitch.copy_dest_height >= 180 && pitch.copy_dest_height <= 192) {
             gnm_scene::flush_refl_if_active();
-            if (gnm_scene::refl_drawn_this_frame) gnm_scene::refl_resolved_addr = address;
+            if (!gnm_scene::refl_resolved_this_frame && gnm_scene::refl_drawn_this_frame) {
+                gnm_scene::refl_resolved_addr = address;
+                gnm_scene::refl_resolved_this_frame = true;
+            }
         }
     }
     return true;
