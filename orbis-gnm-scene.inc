@@ -3340,6 +3340,10 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     invalidate_gl_state();
     glViewport(0, 0, gw, gh);
     glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    if (auto clear_depth = reinterpret_cast<void (*)(double)>(cordial_gl_proc("glClearDepth")))
+        clear_depth(0.0); // Reverse-Z clear on FBO 0 so post-scene depth-tested projectiles pass GL_GEQUAL.
+    glClear(GL_DEPTH_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
@@ -3712,6 +3716,10 @@ static bool draw_movie_gpu() {
     invalidate_gl_state();
     glViewport(0, 0, gw, gh);
     glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    if (auto clear_depth = reinterpret_cast<void (*)(double)>(cordial_gl_proc("glClearDepth")))
+        clear_depth(0.0); // Reverse-Z clear on FBO 0 so post-scene depth-tested projectiles pass GL_GEQUAL.
+    glClear(GL_DEPTH_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);

@@ -1504,6 +1504,25 @@ REX_EXTERN(__imp__XamUserGetSigninState) {
     reached("XamUserGetSigninState", ctx);
 }
 
+REX_EXTERN(__imp__XamUserGetName) {
+    using namespace rex::kernel;
+    const u32 user = ctx.r3.u32;
+    const u32 buf_addr = ctx.r4.u32;
+    const u32 buf_len = ctx.r5.u32;
+    if (user >= 4 || !buf_addr || !buf_len) {
+        ctx.r3.u64 = X_ERROR_INVALID_PARAMETER;
+    } else if (user != 0) {
+        ctx.r3.u64 = X_ERROR_NO_SUCH_USER;
+    } else {
+        u8* out = checked(buf_addr, buf_len);
+        const u32 copy_len = std::min<u32>(buf_len - 1, sizeof(offline_name) - 1);
+        std::memcpy(out, offline_name, copy_len);
+        out[copy_len] = 0;
+        ctx.r3.u64 = 0;
+    }
+    reached("XamUserGetName", ctx);
+}
+
 REX_EXTERN(__imp__XMsgInProcessCall) {
     using namespace rex::kernel;
     const u32 message = ctx.r4.u32;
