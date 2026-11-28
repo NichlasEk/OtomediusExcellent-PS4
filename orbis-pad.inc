@@ -69,7 +69,7 @@ std::atomic<int> dev_shield{0};      // 0=OFF, 1=NO DEATH, 2=NO HIT (Konami @ 0x
 std::atomic<int> stage_select{0};    // 0=OFF, 1..8=ST1..ST8, 9..11=EX1..EX3 (playlist[0] @ 0x845884d0)
 std::atomic<int> power_shot{0};      // 0..3 (Konami @ 0x8270722c)
 std::atomic<bool> konami_debug{false}; // 0/1 (Konami @ 0x8448e9e0)
-std::atomic<int> refl_mode{0};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF
+std::atomic<int> refl_mode{3};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF (default OFF for real PS4 GNM)
 std::atomic<bool> quad_no_depth{false};
 std::atomic<int> cursor{0};
 std::atomic<unsigned> last_fps_x10{0};
@@ -185,6 +185,10 @@ REX_EXTERN(__imp__XamInputGetState) {
         if (f) std::fclose(f);
     }
     if (autopad_checked > 0 && !state.buttons) {
+        if (debug_menu::dev_shield.load(std::memory_order_relaxed) != 2) {
+            debug_menu::dev_shield.store(2, std::memory_order_relaxed);
+            debug_menu::sync_konami_flags();
+        }
         const u32 f = otomedius_video_frame_count();
         if (f >= 120 && f < 720 && (f % 30) < 4) state.buttons = 0x0010;      // Start
         else if (f >= 740 && f < 2400 && (f % 30) < 4) state.buttons = 0x1000; // A
