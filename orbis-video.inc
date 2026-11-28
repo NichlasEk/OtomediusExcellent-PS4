@@ -10,6 +10,7 @@ extern u32 refl_resolved_addr;
 extern float scene_clear_rgb[3];
 extern float refl_clear_rgb[3];
 void flush_refl_if_active();
+void flush_before_present();
 void end_frame();
 bool prof_is_enabled();
 void prof_add_swap_us(u64 us);
@@ -138,6 +139,7 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
 
 #ifdef OTOMEDIUS_GNM
     if (gnm_scene::presenting_on_gpu) {
+        gnm_scene::flush_before_present();
         const u64 st0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
         if (cordial_gl_present()) stop("Orbis GNM/GL GPU scene present failed");
         if (gnm_scene::prof_is_enabled()) gnm_scene::prof_add_swap_us(sceKernelGetProcessTime() - st0);

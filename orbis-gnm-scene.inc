@@ -93,6 +93,7 @@ static GLint u_movie_c0 = -1, u_movie_c1 = -1, u_movie_c2 = -1;
 // Per-frame state tracking for seamless transition between CPU menus and GPU Stage 1.
 static bool scene_cleared_this_frame = false;
 bool scene_drawn_this_frame = false;
+static bool scene_presented_this_frame = false;
 static bool had_scene_prev_frame = false;
 static bool refl_cleared_this_frame = false;
 bool refl_drawn_this_frame = false;
@@ -1678,6 +1679,20 @@ static void invalidate_gl_state() {
 
 static void begin_scene_if_needed() {
     ensure_init();
+    if (scene_presented_this_frame) {
+        if (cached_fbo != 0) {
+            int gw = 1280, gh = 720;
+            cordial_gl_geometry(&gw, &gh);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, gw, gh);
+            glDisable(GL_SCISSOR_TEST);
+            cached_fbo = 0;
+            mesh_state_valid = false;
+        }
+        static unsigned post_logs = 0;
+        if (++post_logs <= 3) trace("OTOMEDIUS POST-PRESENT DRAW #%u routed to FBO 0", post_logs);
+        return;
+    }
     if (active_is_refl) {
         if (cached_fbo != 2) {
             glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
@@ -3353,6 +3368,7 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     presenting_on_gpu = true;
+    scene_presented_this_frame = true;
     static unsigned scene_presents = 0;
     if (++scene_presents <= 3)
         trace("OTOMEDIUS GNM SCENE PRESENT #%u tex_addr=%08x", scene_presents, tex_addr);
@@ -3938,6 +3954,13 @@ static bool draw_particle_strip_gpu(u32 count) {
     return true;
 }
 
+void flush_before_present() {
+    flush_uber_batch();
+    flush_diff_batch();
+    flush_depth_batch();
+    flush_quad_batch();
+}
+
 void end_frame() {
     depth_batch_verts = 0;
     depth_batch_indices = 0;
@@ -3950,12 +3973,14 @@ void end_frame() {
     had_scene_prev_frame = (scene_resolved_addr != 0);
     scene_cleared_this_frame = false;
     scene_drawn_this_frame = false;
+    scene_presented_this_frame = false;
     refl_cleared_this_frame = false;
     refl_drawn_this_frame = false;
     active_is_refl = false;
     presenting_on_gpu = false;
     scene_resolved_addr = 0;
     refl_resolved_addr = 0;
+    invalidate_gl_state();
 }
 
 } // namespace gnm_scene
