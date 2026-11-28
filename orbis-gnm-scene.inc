@@ -33,6 +33,7 @@ static GLuint prog_uber_static = 0;
 static GLuint prog_env = 0;
 static GLuint prog_water = 0;
 static GLuint prog_unlit = 0;
+static GLuint prog_parallax = 0;
 static GLuint prog_sprite = 0;
 static GLuint prog_movie = 0;
 static GLuint movie_tex[3]{};
@@ -62,6 +63,7 @@ static GLint u_ust_c4567 = -1, u_ust_c8a = -1, u_ust_c254 = -1;
 static GLint u_env_c0 = -1, u_env_c1 = -1, u_env_c2345 = -1, u_env_c6a = -1, u_env_c254 = -1, u_env_c255 = -1;
 static GLint u_water_c0 = -1, u_water_c1 = -1, u_water_c234 = -1, u_water_c255 = -1;
 static GLint u_unlit_c0 = -1, u_unlit_c12 = -1, u_unlit_c3a = -1;
+static GLint u_plx_c0 = -1, u_plx_c1 = -1, u_plx_c234 = -1, u_plx_c255 = -1;
 static GLint u_sprite_alpha = -1;
 static GLint u_movie_c0 = -1, u_movie_c1 = -1, u_movie_c2 = -1;
 
@@ -850,6 +852,47 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_unlit, "u_tex0"), 0);
     }
 
+    // 4d. Parallax Cloud / Sky / Building Shader (ps=e0431ef410324219 + vs=b94771958ceb468f, exact 1:1)
+    {
+        const char* attribs[]{"a_pos", "a_uv01", "a_uv34", "a_fog"};
+        prog_parallax = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos; attribute vec4 a_uv01; attribute vec4 a_uv34; attribute vec4 a_fog;\n"
+            "varying vec4 v_uv01; varying vec4 v_uv34; varying vec4 v_fog;\n"
+            "void main(){\n"
+            "  v_uv01 = a_uv01; v_uv34 = a_uv34; v_fog = a_fog;\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_uv01; varying vec4 v_uv34; varying vec4 v_fog;\n"
+            "uniform sampler2D u_tex0;\n"
+            "uniform sampler2D u_tex2;\n"
+            "uniform sampler2D u_tex5;\n"
+            "uniform vec4 u_c0;\n"
+            "uniform vec4 u_c1;\n"
+            "uniform vec4 u_c234;\n"
+            "uniform vec4 u_c255;\n"
+            "void main(){\n"
+            "  float h = texture2D(u_tex0, v_uv01.xy).a;\n"
+            "  vec2 uv0 = v_uv01.xy + (v_uv34.zw * u_c234.w) * h;\n"
+            "  vec4 t2 = texture2D(u_tex2, v_uv01.zw);\n"
+            "  vec3 t0 = texture2D(u_tex0, uv0).rgb;\n"
+            "  vec4 t5 = texture2D(u_tex5, v_uv34.xy);\n"
+            "  vec3 base = mix(t0, t2.rgb, t2.a);\n"
+            "  vec3 rgb = (base * u_c255.w + t5.rgb * t5.a) * (u_c1.rgb * u_c234.z);\n"
+            "  vec3 col = mix(u_c0.rgb, rgb, v_fog.w);\n"
+            "  if (u_c234.y == 0.0) col *= u_c255.x;\n"
+            "  float alpha = u_c234.x * u_c1.a;\n"
+            "  gl_FragColor = clamp(vec4(col, alpha), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 4);
+        glUseProgram(prog_parallax);
+        glUniform1i(glGetUniformLocation(prog_parallax, "u_tex0"), 0);
+        glUniform1i(glGetUniformLocation(prog_parallax, "u_tex2"), 1);
+        glUniform1i(glGetUniformLocation(prog_parallax, "u_tex5"), 2);
+    }
+
     // 5. 2D HUD Sprite (53b38b50a59b6c3c)
     {
         const char* attribs[]{"a_pos", "a_col", "a_uv"};
@@ -985,6 +1028,10 @@ static void ensure_init() {
     u_unlit_c0 = glGetUniformLocation(prog_unlit, "u_c0");
     u_unlit_c12 = glGetUniformLocation(prog_unlit, "u_c12");
     u_unlit_c3a = glGetUniformLocation(prog_unlit, "u_c3a");
+    u_plx_c0 = glGetUniformLocation(prog_parallax, "u_c0");
+    u_plx_c1 = glGetUniformLocation(prog_parallax, "u_c1");
+    u_plx_c234 = glGetUniformLocation(prog_parallax, "u_c234");
+    u_plx_c255 = glGetUniformLocation(prog_parallax, "u_c255");
     u_sprite_alpha = glGetUniformLocation(prog_sprite, "u_alpha");
     u_movie_c0 = glGetUniformLocation(prog_movie, "u_c0");
     u_movie_c1 = glGetUniformLocation(prog_movie, "u_c1");
@@ -1440,21 +1487,15 @@ void flush_refl_if_active() {
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
                           rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
                           bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env,
-                          bool stage_color = false, bool stage_water = false, bool stage_unlit = false) {
+                          bool stage_color = false, bool stage_water = false, bool stage_unlit = false,
+                          bool stage_parallax = false) {
     using namespace rex::xenos;
-    // Route 320x180 reflection pass to refl_fbo; skip other offscreen targets and Tile 1.
+    // Skip offscreen EDRAM targets (bloom / shadow maps) and Tile 1 of Xenos predicated tiling.
     const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
     const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
-    const bool is_refl = (color_base == 0 && surf_pitch == 320u);
-    if (!is_refl && (color_base != 0 || surf_pitch < 1280u)) {
+    if (color_base != 0 || surf_pitch < 1280u) {
         visible = 0;
         return true;
-    }
-    if (is_refl != active_is_refl) {
-        flush_uber_batch();
-        flush_diff_batch();
-        flush_depth_batch();
-        active_is_refl = is_refl;
     }
     const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
     if (win_off.window_y_offset < 0) {
@@ -1484,7 +1525,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
     else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
     else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_water && nvs_city1.init()) native_vs = NativeVS::City1;
-    else if (vs_hash == 0xb94771958ceb468full && stage_diffuse && nvs_city2.init()) native_vs = NativeVS::City2;
+    else if (vs_hash == 0xb94771958ceb468full && stage_parallax && nvs_city2.init()) native_vs = NativeVS::City2;
     {
         static unsigned logged_mask = 0;
         const unsigned bit = 1u << unsigned(native_vs);
@@ -1735,7 +1776,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             return true;
         }
     }
-    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color || stage_unlit) ? 2u : (stage_env || stage_water) ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
+    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color || stage_unlit) ? 2u : (stage_env || stage_water || stage_parallax) ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
@@ -2274,6 +2315,21 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         glUniform4fv(u_unlit_c0, 1, c0);
         glUniform4fv(u_unlit_c12, 1, c12);
         glUniform4fv(u_unlit_c3a, 1, c3a);
+    } else if (stage_parallax) {
+        prog = prog_parallax;
+        glUseProgram(prog);
+        bind_xenos_texture(0, 0, true);
+        bind_xenos_texture(2, 1, true);
+        bind_xenos_texture(5, 2, true);
+        float c0[4], c1[4], c2[4], c3[4], c4[4], c5[4], c255[4];
+        load_ps_const(0, c0); load_ps_const(1, c1); load_ps_const(2, c2);
+        load_ps_const(3, c3); load_ps_const(4, c4); load_ps_const(5, c5); load_ps_const(255, c255);
+        if (c255[3] == 0.f) { c255[0] = 0.5f; c255[1] = 0.f; c255[2] = -1.f; c255[3] = 0.45f; }
+        const float c234[4]{c2[3], c3[0], c4[0], c5[2]};
+        glUniform4fv(u_plx_c0, 1, c0);
+        glUniform4fv(u_plx_c1, 1, c1);
+        glUniform4fv(u_plx_c234, 1, c234);
+        glUniform4fv(u_plx_c255, 1, c255);
     }
 
     draw_interleaved_f4(prog, gpu_vtx_buf, unique_count, 1u + n_varyings, gpu_idx_buf, out_indices);

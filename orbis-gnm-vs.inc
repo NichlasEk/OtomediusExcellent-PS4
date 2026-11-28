@@ -960,21 +960,24 @@ struct NativeVSCity1 {
     }
 };
 
-// 6. vs=b94771958ceb468f (Stage 1 city parallax/normal building shader, 60 ucode instrs, no skinning)
+// 6. vs=b94771958ceb468f (Stage 1 parallax cloud/sky/building shader, 60 ucode instrs, no skinning)
 struct NativeVSCity2 {
     VStream vf0, vf1;
     VSConsts vc;
-    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c7, *c8, *c12, *c13, *c14, *c15;
+    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c7, *c8, *c9, *c10, *c11, *c12, *c13, *c14, *c15, *c255;
 
     bool init() {
         if (!vf0.init(0) || !vf1.init(1)) return false;
         vc.init();
         c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3);
         c4 = vc.c(4); c5 = vc.c(5); c6 = vc.c(6); c7 = vc.c(7);
-        c8 = vc.c(8); c12 = vc.c(12); c13 = vc.c(13); c14 = vc.c(14); c15 = vc.c(15);
+        c8 = vc.c(8); c9 = vc.c(9); c10 = vc.c(10); c11 = vc.c(11);
+        c12 = vc.c(12); c13 = vc.c(13); c14 = vc.c(14); c15 = vc.c(15);
+        c255 = vc.c(255);
         return true;
     }
 
+    // Outputs 4 vec4s (a_pos, a_uv01, a_uv34, a_fog) for prog_parallax (exact 1:1 with vs_b94771958ceb468f).
     inline void eval(u32 vid, float* out) const {
         const u32 off0 = vid * 8u;
         u32 rw0, rw1, rw2, rw7;
@@ -992,10 +995,11 @@ struct NativeVSCity2 {
         const float wx = c4[0] * px + c4[1] * py + c4[2] * pz + c4[3];
         const float wy = c5[0] * px + c5[1] * py + c5[2] * pz + c5[3];
         const float wz = c6[0] * px + c6[1] * py + c6[2] * pz + c6[3];
-        out[0] = c0[0] * wx + c0[1] * wy + c0[2] * wz + c0[3];
-        out[1] = c1[0] * wx + c1[1] * wy + c1[2] * wz + c1[3];
-        out[2] = c2[0] * wx + c2[1] * wy + c2[2] * wz + c2[3];
-        out[3] = c3[0] * wx + c3[1] * wy + c3[2] * wz + c3[3];
+        const float cx = c0[0] * wx + c0[1] * wy + c0[2] * wz + c0[3];
+        const float cy = c1[0] * wx + c1[1] * wy + c1[2] * wz + c1[3];
+        const float cz = c2[0] * wx + c2[1] * wy + c2[2] * wz + c2[3];
+        const float cw = c3[0] * wx + c3[1] * wy + c3[2] * wz + c3[3];
+        out[0] = cx; out[1] = cy; out[2] = cz; out[3] = cw;
 
         const float u = rex::xenos::HalfToFloat(u16(rw7 >> 16));
         const float v = rex::xenos::HalfToFloat(u16(rw7 & 0xffffu));
@@ -1021,14 +1025,24 @@ struct NativeVSCity2 {
         const float ts_x = vb[0] * vx + vb[1] * vy + vb[2] * vz;
         const float ts_y = vt[0] * vx + vt[1] * vy + vt[2] * vz;
         const float bu = u + c8[0], bv = v + c8[1];
+        // a_uv01: o0.xy, o1.xy
         out[4] = ts_y * c15[0] + bu + c8[0];
         out[5] = ts_x * c15[0] + bv + c8[1];
-        out[6] = 0.f;
-        out[7] = 0.f;
-        out[8] = ts_y * c15[1] + bu;
-        out[9] = ts_x * c15[1] + bv;
-        out[10] = 0.f;
-        out[11] = 0.f;
+        out[6] = ts_y * c15[1] + bu;
+        out[7] = ts_x * c15[1] + bv;
+        // a_uv34: o3.xy, o4.xy
+        out[8]  = v + c8[1] * c255[2];
+        out[9]  = u + u;
+        out[10] = ts_y;
+        out[11] = ts_x;
+        // a_fog: o5.w
+        float fog = 1.f;
+        if (c11[0] != 0.f) {
+            const float f0 = 1.f - dsat(cz * c9[1] + c9[0]);
+            const float f1 = 1.f - dsat(wy * c10[1] + c10[0]);
+            fog = f0 < f1 ? f0 : f1;
+        }
+        out[12] = 0.f; out[13] = 0.f; out[14] = 0.f; out[15] = fog;
     }
 };
 
