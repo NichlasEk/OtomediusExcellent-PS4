@@ -188,6 +188,8 @@ u32 next_handle = first_handle;
 u32 event_handle_table[page / event_stride];
 pthread_mutex_t kernel_lock;
 pthread_cond_t kernel_changed;
+pthread_cond_t xenos_ring_cond;
+bool xenos_ring_waiting;
 bool worker_checkpoint;
 
 struct Worker {
@@ -429,6 +431,8 @@ u8* tls_slot(const PPCContext& ctx, u32 slot) {
     return checked(read_word(checked(ctx.r13.u32, 4)) + slot * 4, 4);
 }
 
+void notify_all_events();
+
 struct KernelLock {
     KernelLock() { acquire(); }
     ~KernelLock() { release(); }
@@ -440,7 +444,10 @@ struct KernelLock {
         if (result && result != ETIMEDOUT) stop("timed kernel wait failed");
         return result == 0;
     }
-    void notify() { if (pthread_cond_broadcast(&kernel_changed)) stop("kernel wake failed"); }
+    void notify() {
+        if (pthread_cond_broadcast(&kernel_changed)) stop("kernel wake failed");
+        notify_all_events();
+    }
 };
 
 u32 optional_word(const u8* header, u32 key) {
@@ -1151,14 +1158,17 @@ REX_EXTERN(__imp__VdEnableRingBufferRPtrWriteBack) {
 }
 
 namespace {
-// Spin locks and critical sections sleep on their own address bucket so an
-// uncontended guest unlock doesn't wake all dispatcher and audio threads.
+// Spin locks and critical sections use their own per-bucket mutex + condvar so
+// they never contend on global kernel_lock or wake dispatcher/audio threads.
 struct LockWaiters {
+    pthread_mutex_t mutex{};
     pthread_cond_t condition{};
     unsigned count{};
+    void lock() { if (pthread_mutex_lock(&mutex)) stop("guest lock acquire failed"); }
+    void unlock() { pthread_mutex_unlock(&mutex); }
     void wait() {
         ++count;
-        if (pthread_cond_wait(&condition, &kernel_lock)) stop("guest lock wait failed");
+        if (pthread_cond_wait(&condition, &mutex)) stop("guest lock wait failed");
         --count;
     }
     void notify() {
@@ -1169,20 +1179,27 @@ LockWaiters lock_waiters[64];
 LockWaiters& waiters_for(const u8* address) {
     return lock_waiters[(static_cast<u32>(address-guest_base) >> 2) % std::size(lock_waiters)];
 }
+struct BucketLock {
+    LockWaiters& bucket;
+    explicit BucketLock(LockWaiters& b) : bucket(b) { bucket.lock(); }
+    ~BucketLock() { bucket.unlock(); }
+};
 void lock_guest_spin(PPCContext& ctx) {
-    KernelLock guard;
     u8* lock = checked(ctx.r3.u32, 4);
+    auto& bucket = waiters_for(lock);
+    BucketLock guard(bucket);
     if (read_word(lock) == ctx.r13.u32) unbound("recursive guest spin lock", ctx);
-    while (read_word(lock)) waiters_for(lock).wait();
+    while (read_word(lock)) bucket.wait();
     write_word(lock, ctx.r13.u32);
 }
 
 void unlock_guest_spin(PPCContext& ctx) {
-    KernelLock guard;
     u8* lock = checked(ctx.r3.u32, 4);
+    auto& bucket = waiters_for(lock);
+    BucketLock guard(bucket);
     if (read_word(lock) != ctx.r13.u32) unbound("guest spin lock owner mismatch", ctx);
     write_word(lock, 0);
-    waiters_for(lock).notify();
+    bucket.notify();
 }
 } // namespace
 
@@ -1255,12 +1272,13 @@ void enter_critical_section(u8* cs, u32 owner) {
 REX_EXTERN(__imp__RtlEnterCriticalSection) {
     const bool is_main = ctx.r13.u32 == pcr_address;
     if (is_main) main_cs_calls.fetch_add(1, std::memory_order_relaxed);
-    KernelLock guard;
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
+    auto& bucket = waiters_for(cs);
+    BucketLock guard(bucket);
     if (read_word(cs + 24) && read_word(cs + 24) != owner) {
         const u64 wt0 = is_main ? sceKernelGetProcessTime() : 0;
-        while (read_word(cs + 24) && read_word(cs + 24) != owner) waiters_for(cs).wait();
+        while (read_word(cs + 24) && read_word(cs + 24) != owner) bucket.wait();
         if (wt0) main_cs_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
     }
     enter_critical_section(cs, owner);
@@ -1268,9 +1286,10 @@ REX_EXTERN(__imp__RtlEnterCriticalSection) {
 }
 
 REX_EXTERN(__imp__RtlTryEnterCriticalSection) {
-    KernelLock guard;
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
+    auto& bucket = waiters_for(cs);
+    BucketLock guard(bucket);
     const u32 held_by = read_word(cs + 24);
     const bool acquired = !held_by || held_by == owner;
     if (acquired) enter_critical_section(cs, owner);
@@ -1279,17 +1298,19 @@ REX_EXTERN(__imp__RtlTryEnterCriticalSection) {
 }
 
 REX_EXTERN(__imp__RtlLeaveCriticalSection) {
-    KernelLock guard;
     u8* cs = checked(ctx.r3.u32, 28);
+    const u32 owner = thread_address(ctx);
+    auto& bucket = waiters_for(cs);
+    BucketLock guard(bucket);
     const u32 depth = read_word(cs + 20);
-    if (!depth || read_word(cs + 24) != thread_address(ctx))
+    if (!depth || read_word(cs + 24) != owner)
         stop("unexpected critical section owner");
     const i32 count = static_cast<i32>(depth) - 2;
     std::memcpy(cs + 16, &count, 4);
     write_word(cs + 20, depth - 1);
     if (depth == 1) {
         write_word(cs + 24, 0);
-        waiters_for(cs).notify();
+        bucket.notify();
     }
     reached("RtlLeaveCriticalSection", ctx);
 }
@@ -1675,9 +1696,17 @@ struct GuestTimer {
 GuestTimer timers[page / event_stride];
 
 unsigned event_waiters[page / event_stride]{};
+constexpr unsigned kEventCondPool = 64;
+pthread_cond_t event_cond_pool[kEventCondPool];
+u64 event_cond_in_use = 0;
 struct WaitingEvents {
     u8* const* events;
     u32 count;
+    unsigned cond_slot;
+    pthread_cond_t* cond;
+    WaitingEvents* prev{};
+    WaitingEvents* next{};
+    static inline WaitingEvents* head = nullptr;
     void update(bool waiting) {
         for (u32 i = 0; i < count; ++i) {
             const auto offset = events[i] - (guest_base + event_objects);
@@ -1688,9 +1717,50 @@ struct WaitingEvents {
             }
         }
     }
-    WaitingEvents(u8* const* objects, u32 n) : events(objects), count(n) { update(true); }
-    ~WaitingEvents() { update(false); }
+    WaitingEvents(u8* const* objects, u32 n) : events(objects), count(n) {
+        const u64 free_mask = ~event_cond_in_use;
+        if (!free_mask) stop("event cond pool exhausted");
+        cond_slot = static_cast<unsigned>(__builtin_ctzll(free_mask));
+        event_cond_in_use |= (1ull << cond_slot);
+        cond = &event_cond_pool[cond_slot];
+        update(true);
+        next = head;
+        if (head) head->prev = this;
+        head = this;
+    }
+    ~WaitingEvents() {
+        if (prev) prev->next = next;
+        else head = next;
+        if (next) next->prev = prev;
+        event_cond_in_use &= ~(1ull << cond_slot);
+        update(false);
+    }
+    bool watches(const u8* event) const {
+        for (u32 i = 0; i < count; ++i)
+            if (events[i] == event) return true;
+        return false;
+    }
+    void wait() {
+        if (pthread_cond_wait(cond, &kernel_lock)) stop("event wait failed");
+    }
+    bool wait_until(const timespec& deadline) {
+        const int result = pthread_cond_timedwait(cond, &kernel_lock, &deadline);
+        if (result && result != ETIMEDOUT) stop("event timed wait failed");
+        return result == 0;
+    }
 };
+void notify_event(const u8* event) {
+    for (WaitingEvents* w = WaitingEvents::head; w; w = w->next) {
+        if (w->watches(event)) {
+            if (pthread_cond_signal(w->cond)) stop("event wake failed");
+        }
+    }
+}
+void notify_all_events() {
+    for (WaitingEvents* w = WaitingEvents::head; w; w = w->next) {
+        if (pthread_cond_signal(w->cond)) stop("event wake all failed");
+    }
+}
 
 u32 allocate_event(u8 type, u32 initial) {
     unsigned slot = 0;
@@ -1778,7 +1848,7 @@ void finish_worker(Worker& worker, u32 status, KernelLock& guard) {
     write_word(object + offsetof(X_KTHREAD,exit_status), status);
     write_word(object + 4,1);
     worker.finished = true;
-    guard.notify();
+    notify_event(object);
 }
 
 u8* find_wait_object(u32 handle) {
@@ -2098,7 +2168,7 @@ REX_EXTERN(__imp__NtSetTimerEx) {
     timer->due = ticks >> 63 ? realtime_ticks() + (0 - ticks) : ticks > epoch ? ticks - epoch : 1;
     timer->period = u64(ctx.r9.u32) * 10000;
     write_word(event + 4, 0);
-    guard.notify();
+    notify_event(event);
     ctx.r3.u64 = 0;
     reached("NtSetTimerEx", ctx);
 }
@@ -2110,7 +2180,7 @@ REX_EXTERN(__imp__NtCancelTimer) {
     if (!timer) { ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE; return; }
     if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), 0);
     *timer = {};
-    guard.notify();
+    notify_event(event);
     ctx.r3.u64 = 0;
     reached("NtCancelTimer", ctx);
 }
@@ -2202,11 +2272,11 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
         if (wake) {
             timespec next{static_cast<time_t>(wake / 10000000), static_cast<long>(wake % 10000000 * 100)};
             const u64 wt0 = thread_address(ctx) == main_thread_object ? sceKernelGetProcessTime() : 0;
-            guard.wait_until(next);
+            pins.wait_until(next);
             if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
         } else {
             const u64 wt0 = thread_address(ctx) == main_thread_object ? sceKernelGetProcessTime() : 0;
-            guard.wait();
+            pins.wait();
             if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
         }
     }
@@ -2226,10 +2296,10 @@ REX_EXTERN(__imp__KeWaitForSingleObject) {
     while (!read_word(event + 4)) {
         const u64 wt0 = thread_address(ctx) == main_thread_object ? sceKernelGetProcessTime() : 0;
         if (!timeout_addr) {
-            guard.wait();
+            pin.wait();
             if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
         } else {
-            const bool woken = guard.wait_until(deadline);
+            const bool woken = pin.wait_until(deadline);
             if (wt0) main_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
             if (!woken && !read_word(event + 4)) {
                 ctx.r3.u64 = X_STATUS_TIMEOUT;
@@ -2366,7 +2436,7 @@ REX_EXTERN(__imp__NtSetEvent) {
     if (u8* event = find_event(ctx.r3.u32)) {
         if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), read_word(event + 4));
         write_word(event + 4, 1);
-        guard.notify();
+        notify_event(event);
         ctx.r3.u64 = 0;
     } else {
         ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
@@ -2381,7 +2451,7 @@ REX_EXTERN(__imp__KeSetEvent) {
         unbound("unsupported dispatcher signal", ctx);
     ctx.r3.u64 = read_word(event + 4);
     write_word(event + 4, 1);
-    guard.notify();
+    notify_event(event);
     reached("KeSetEvent", ctx);
 }
 
@@ -3028,7 +3098,11 @@ void* run_xenos_ring(void*) {
 #ifdef OTOMEDIUS_GNM
         const u64 it0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
 #endif
-        while (!xenos_ring.data || xenos_ring.read == xenos_registers[reg]) guard.wait();
+        while (!xenos_ring.data || xenos_ring.read == xenos_registers[reg]) {
+            xenos_ring_waiting = true;
+            if (pthread_cond_wait(&xenos_ring_cond, &kernel_lock)) stop("xenos ring wait failed");
+            xenos_ring_waiting = false;
+        }
 #ifdef OTOMEDIUS_GNM
         if (it0) gnm_scene::prof_add_idle_us(sceKernelGetProcessTime() - it0);
 #endif
@@ -3199,7 +3273,7 @@ void MMIOStore32(u32 address, u32 value) {
     write_xenos_register(reg, value);
     if (reg == static_cast<u32>(xenos::Register::CP_RB_WPTR)) {
         if (!xenos_ring.data || value >= xenos_ring.words) stop("invalid Xenos write pointer");
-        guard.notify();
+        if (xenos_ring_waiting && pthread_cond_signal(&xenos_ring_cond)) stop("xenos ring wake failed");
     }
 #ifdef OTOMEDIUS_GNM
     if (mt0) { main_mmio_calls.fetch_add(1, std::memory_order_relaxed); main_mmio_us.fetch_add(sceKernelGetProcessTime() - mt0, std::memory_order_relaxed); }
@@ -3217,8 +3291,13 @@ extern "C" void __assert_fail(const char*, const char*, int, const char*) {
 int main() {
     trace("OTOMEDIUS Orbis entry diagnostic");
     for (auto& bucket : lock_waiters)
-        if (pthread_cond_init(&bucket.condition,nullptr)) stop("guest lock condition initialization failed");
-    if (pthread_mutex_init(&kernel_lock, nullptr) || pthread_cond_init(&kernel_changed, nullptr))
+        if (pthread_mutex_init(&bucket.mutex, nullptr) || pthread_cond_init(&bucket.condition, nullptr))
+            stop("guest lock condition initialization failed");
+    for (auto& cond : event_cond_pool)
+        if (pthread_cond_init(&cond, nullptr))
+            stop("event condition initialization failed");
+    if (pthread_mutex_init(&kernel_lock, nullptr) || pthread_cond_init(&kernel_changed, nullptr) ||
+        pthread_cond_init(&xenos_ring_cond, nullptr))
         stop("kernel synchronization initialization failed");
     void* address = nullptr;
     const int result = sceKernelReserveVirtualRange(&address, address_space_size, 0, page);
