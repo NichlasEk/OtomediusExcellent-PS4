@@ -150,6 +150,7 @@ static DiffBucket diff_buckets[kDiffBuckets]{};
 static void flush_depth_batch();
 static void flush_uber_batch();
 static void flush_diff_batch();
+static void flush_quad_batch();
 
 struct TexCacheEntry {
     rex::xenos::TextureFetch desc{};
@@ -1598,6 +1599,7 @@ void flush_refl_if_active() {
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
+    flush_quad_batch();
     active_is_refl = false;
 }
 
@@ -1619,6 +1621,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         visible = count / 3;
         return true;
     }
+    flush_quad_batch();
 
     const u64 prof_t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     if (prof.enabled) ++prof.mesh_draws;
@@ -2546,6 +2549,7 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
+    flush_quad_batch();
     active_is_refl = false;
     if (!scene_drawn_this_frame || !tex_addr || tex_addr != scene_resolved_addr)
         return false;
@@ -2942,6 +2946,44 @@ static bool draw_movie_gpu() {
     return true;
 }
 
+static float quad_batch_vbuf[16384 * 12]; // pos(4) + v0(4) + v1(4)
+static u16 quad_batch_ibuf[24576];
+static unsigned quad_batch_verts = 0;
+static unsigned quad_batch_indices = 0;
+static GLuint quad_batch_tex = 0;
+static u32 quad_batch_state[3]{}; // depthcontrol, color_mask, blend0
+static float quad_batch_params[4]{};
+
+static void flush_quad_batch() {
+    if (!quad_batch_indices) return;
+    using namespace rex::xenos;
+    begin_scene_if_needed();
+    reg::RB_DEPTHCONTROL depth{}; depth.value = quad_batch_state[0];
+    const u32 mask = quad_batch_state[1];
+    const u32 blend0 = quad_batch_state[2];
+    glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
+    if (depth.z_enable) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(map_compare(unsigned(depth.zfunc)));
+        glDepthMask(depth.z_write_enable ? GL_TRUE : GL_FALSE);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+    }
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    apply_xenos_blend(blend0);
+    glUseProgram(prog_diffuse);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, quad_batch_tex);
+    static constexpr float kOne[4]{1.f, 1.f, 1.f, 1.f};
+    glUniform4fv(u_diff_tint, 1, kOne);
+    glUniform4fv(u_diff_params, 1, quad_batch_params);
+    draw_interleaved_f4(prog_diffuse, quad_batch_vbuf, quad_batch_verts, 3u, quad_batch_ibuf, quad_batch_indices);
+    quad_batch_verts = 0;
+    quad_batch_indices = 0;
+}
+
 static bool draw_quad_list_gpu(u32 count) {
     using namespace rex::xenos;
     if (!count || (count & 3u) || count > 16384u) return false;
@@ -2963,11 +3005,39 @@ static bool draw_quad_list_gpu(u32 count) {
     }
     auto& vs = *cached_quad_vs;
 
-    const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
-    static float quad_vbuf[16384 * 12]; // pos(4) + v0(4) + v1(4)
-    static u16 quad_ibuf[24576];
-    unsigned out_idx = 0;
+    flush_uber_batch();
+    flush_diff_batch();
+    flush_depth_batch();
+    ensure_init();
 
+    const GLuint qtex = bind_xenos_texture(0, 0, true);
+    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+    const float atest = cc.alpha_test_enable ? 1.f : 0.f;
+    float c0[4];
+    load_ps_const(0, c0);
+    const float c0_sum = std::fabs(c0[0]) + std::fabs(c0[1]) + std::fabs(c0[2]) + std::fabs(c0[3]);
+    if (c0_sum < 0.0001f) { c0[0] = c0[1] = c0[2] = c0[3] = 1.f; }
+    const u32 st[3]{
+        xenos_registers[unsigned(Register::RB_DEPTHCONTROL)],
+        xenos_registers[unsigned(Register::RB_COLOR_MASK)],
+        xenos_registers[unsigned(Register::RB_BLENDCONTROL0)],
+    };
+    const float params[4]{1.f, atest, aref, 0.f};
+    if (quad_batch_indices &&
+        (quad_batch_tex != qtex || std::memcmp(quad_batch_state, st, sizeof(st)) != 0 ||
+         std::memcmp(quad_batch_params, params, sizeof(params)) != 0 ||
+         quad_batch_verts + count > 16384u || quad_batch_indices + (count / 4u) * 6u > 24576u)) {
+        flush_quad_batch();
+    }
+    if (!quad_batch_indices) {
+        quad_batch_tex = qtex;
+        std::memcpy(quad_batch_state, st, sizeof(st));
+        std::memcpy(quad_batch_params, params, sizeof(params));
+    }
+
+    const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+    const u16 vbase = u16(quad_batch_verts);
     for (u32 i = 0; i < count; ++i) {
         MeshVertex v{};
         vs.SetExportSink(&v);
@@ -2979,50 +3049,29 @@ static bool draw_quad_list_gpu(u32 count) {
             v.position[2] += 1600.f;
             v.position[3] = 1600.f;
         }
-        float* dst = quad_vbuf + i * 12;
+        float* dst = quad_batch_vbuf + (quad_batch_verts + i) * 12;
         std::memcpy(dst, v.position, 16);
         std::memcpy(dst + 4, v.varyings[0], 16);
-        // If VS didn't export a color in v1, default to white.
         const float v1_sum = std::fabs(v.varyings[1][0]) + std::fabs(v.varyings[1][1]) +
                              std::fabs(v.varyings[1][2]) + std::fabs(v.varyings[1][3]);
         if (v1_sum > 0.0001f) {
-            std::memcpy(dst + 8, v.varyings[1], 16);
+            dst[8]  = v.varyings[1][0] * c0[0];
+            dst[9]  = v.varyings[1][1] * c0[1];
+            dst[10] = v.varyings[1][2] * c0[2];
+            dst[11] = v.varyings[1][3] * c0[3];
         } else {
-            dst[8] = dst[9] = dst[10] = dst[11] = 1.f;
+            dst[8] = c0[0]; dst[9] = c0[1]; dst[10] = c0[2]; dst[11] = c0[3];
         }
     }
     for (u32 q = 0; q < count; q += 4) {
-        quad_ibuf[out_idx++] = u16(q + 0);
-        quad_ibuf[out_idx++] = u16(q + 1);
-        quad_ibuf[out_idx++] = u16(q + 2);
-        quad_ibuf[out_idx++] = u16(q + 0);
-        quad_ibuf[out_idx++] = u16(q + 2);
-        quad_ibuf[out_idx++] = u16(q + 3);
+        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 0);
+        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 1);
+        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 2);
+        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 0);
+        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 2);
+        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 3);
     }
-
-    flush_uber_batch();
-    flush_diff_batch();
-    flush_depth_batch();
-    begin_scene_if_needed();
-    apply_mesh_state();
-    glDisable(GL_CULL_FACE);
-
-    const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
-    const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
-    const float atest = cc.alpha_test_enable ? 1.f : 0.f;
-    const float afunc = float(unsigned(cc.alpha_func));
-
-    glUseProgram(prog_diffuse);
-    const GLuint qtex = bind_xenos_texture(0, 0, true);
-    float c0[4];
-    load_ps_const(0, c0);
-    const float c0_sum = std::fabs(c0[0]) + std::fabs(c0[1]) + std::fabs(c0[2]) + std::fabs(c0[3]);
-    if (c0_sum < 0.0001f) { c0[0] = c0[1] = c0[2] = c0[3] = 1.f; }
-    glUniform4fv(u_diff_tint, 1, c0);
-    const float params[4]{1.f, atest, aref, 0.f};
-    glUniform4fv(u_diff_params, 1, params);
-
-    draw_interleaved_f4(prog_diffuse, quad_vbuf, count, 3u, quad_ibuf, out_idx);
+    quad_batch_verts += count;
     if (prof.enabled) {
         prof.quad_us += sceKernelGetProcessTime() - qt0;
         ++prof.quad_draws;
@@ -3035,6 +3084,8 @@ static bool draw_quad_list_gpu(u32 count) {
 void end_frame() {
     depth_batch_verts = 0;
     depth_batch_indices = 0;
+    quad_batch_verts = 0;
+    quad_batch_indices = 0;
     for (auto& ub : uber_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& ub : uber_norm_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& ub : uber_simple_buckets) { ub.verts = 0; ub.indices = 0; }
