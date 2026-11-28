@@ -65,9 +65,9 @@ static u32 depth_batch_state[4]{}; // depthcontrol, mode_cntl, color_mask, blend
 
 // Multi-bucket uber-tiny draw batcher (batches opaque prog_uber_tiny draws by texture/state across the frame,
 // baking c3/c4[3]/c7[0] per-vertex so material tints never break batching).
-static constexpr unsigned kUberBuckets = 8;
-static constexpr unsigned kUberBucketMaxVerts = 8192;
-static constexpr unsigned kUberBucketMaxIdx = 24576;
+static constexpr unsigned kUberBuckets = 16;
+static constexpr unsigned kUberBucketMaxVerts = 4096;
+static constexpr unsigned kUberBucketMaxIdx = 12288;
 struct UberBucket {
     GLuint tex0{};
     u32 state[5]{}; // depthcontrol, mode_cntl, color_mask, blend0, uber_bools
@@ -80,9 +80,9 @@ struct UberBucket {
 static UberBucket uber_buckets[kUberBuckets]{};
 
 // Multi-bucket uber-norm draw batcher (batches opaque prog_uber_norm draws by textures/state/uniforms).
-static constexpr unsigned kUberNormBuckets = 8;
-static constexpr unsigned kUberNormMaxVerts = 8192;
-static constexpr unsigned kUberNormMaxIdx = 24576;
+static constexpr unsigned kUberNormBuckets = 16;
+static constexpr unsigned kUberNormMaxVerts = 4096;
+static constexpr unsigned kUberNormMaxIdx = 12288;
 struct UberNormBucket {
     GLuint tex[4]{};
     u32 state[5]{}; // depthcontrol, mode_cntl, color_mask, blend0, uber_bools
@@ -95,9 +95,9 @@ struct UberNormBucket {
 static UberNormBucket uber_norm_buckets[kUberNormBuckets]{};
 
 // Multi-bucket diffuse/color draw batcher (batches stage_diffuse / stage_color by texture/state).
-static constexpr unsigned kDiffBuckets = 4;
-static constexpr unsigned kDiffBucketMaxVerts = 8192;
-static constexpr unsigned kDiffBucketMaxIdx = 24576;
+static constexpr unsigned kDiffBuckets = 16;
+static constexpr unsigned kDiffBucketMaxVerts = 4096;
+static constexpr unsigned kDiffBucketMaxIdx = 12288;
 struct DiffBucket {
     GLuint tex0{};
     u32 state[4]{}; // depthcontrol, mode_cntl, color_mask, blend0
@@ -1252,7 +1252,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 } else if (native_vs == NativeVS::Color) {
                     nvs_color.eval(vid, dst);
                 } else if (native_vs == NativeVS::Uber) {
-                    nvs_uber.eval(vid, dst, uber_pack);
+                    env_vids[vidx] = vid;
+                    nvs_uber.eval_pos(vid, dst);
                 } else if (native_vs == NativeVS::Env) {
                     env_vids[vidx] = vid;
                     nvs_env.eval_pos(vid, dst);
@@ -1316,7 +1317,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         }
     }
     if (!out_indices) return true;
-    if (native_vs == NativeVS::Env) {
+    if (native_vs == NativeVS::Env || native_vs == NativeVS::Uber) {
         if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
         unsigned compact = 0;
         for (unsigned k = 0; k < out_indices; ++k) {
@@ -1325,7 +1326,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 vis_gen_arr[old_i] = cur_vis_gen;
                 const u16 ni = u16(compact++);
                 vis_remap[old_i] = ni;
-                nvs_env.eval(env_vids[old_i], gpu_vtx_buf + size_t(ni) * stride_floats, 1);
+                float* dst = gpu_vtx_buf + size_t(ni) * stride_floats;
+                if (native_vs == NativeVS::Env) nvs_env.eval(env_vids[old_i], dst, 1);
+                else nvs_uber.eval(env_vids[old_i], dst, uber_pack);
             }
             gpu_idx_buf[k] = vis_remap[old_i];
         }
@@ -1382,10 +1385,10 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    const u32 cur_blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
-    const bool cur_blend_off = (cur_blend0 == 0u) ||
-        ((cur_blend0 & 31u) == 1u && ((cur_blend0 >> 8) & 31u) == 0u && ((cur_blend0 >> 5) & 7u) == 0u);
-    const bool cur_opaque = xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable && cur_blend_off;
+    // In Otomedius, opaque & alpha-tested buildings/trees have z_write_enable=1 (even with
+    // RB_BLENDCONTROL0 enabled), whereas true transparent layers (water/trails/explosions)
+    // have z_write_enable=0 and must flush opaque buckets first to preserve draw order.
+    const bool cur_opaque = xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable;
 
     if (cur_opaque && stage_uber && uber_pack == 2 && unique_count <= kUberBucketMaxVerts && out_indices <= kUberBucketMaxIdx) {
         ensure_init();

@@ -367,6 +367,46 @@ struct NativeVSUber {
         return true;
     }
 
+    inline void eval_pos(u32 vid, float* out_pos) const {
+        const u32 off0 = vid * 8u;
+        u32 w0, w1, w2, w3 = 0, w4 = 0;
+        if (vf0.is_bswap32 && off0 + 5u <= vf0.size_words) {
+            const u32* p = vf0.base_words + off0;
+            w0 = __builtin_bswap32(p[0]); w1 = __builtin_bswap32(p[1]); w2 = __builtin_bswap32(p[2]);
+            if (!static_mesh) { w3 = __builtin_bswap32(p[3]); w4 = __builtin_bswap32(p[4]); }
+        } else {
+            w0 = vf0.load(off0 + 0); w1 = vf0.load(off0 + 1); w2 = vf0.load(off0 + 2);
+            if (!static_mesh) { w3 = vf0.load(off0 + 3); w4 = vf0.load(off0 + 4); }
+        }
+        const float px = std::bit_cast<float>(w0);
+        const float py = std::bit_cast<float>(w1);
+        const float pz = std::bit_cast<float>(w2);
+        float m0_buf[4], m1_buf[4], m2_buf[4];
+        const float *m0 = c4, *m1 = c5, *m2 = c6;
+        if (!static_mesh) {
+            float w[3];
+            unpack_u2_10_10_10(w3, w);
+            int bi[4];
+            unpack_u8_8_8_8_int(w4, bi);
+            const float wb3 = c255[3] - w[0] - w[1] - w[2];
+            blend_bones(vc, bone_stride, bi, w[0], w[1], w[2], wb3, m0_buf, m1_buf, m2_buf);
+            m0 = m0_buf; m1 = m1_buf; m2 = m2_buf;
+        }
+        const float wx = m0[0] * px + m0[1] * py + m0[2] * pz + m0[3];
+        const float wy = m1[0] * px + m1[1] * py + m1[2] * pz + m1[3];
+        const float wz = m2[0] * px + m2[1] * py + m2[2] * pz + m2[3];
+        float cx = wx, cy = wy, cz = wz;
+        if (!no_model_mat) {
+            cx = c206[0] * wx + c206[1] * wy + c206[2] * wz + c206[3];
+            cy = c207[0] * wx + c207[1] * wy + c207[2] * wz + c207[3];
+            cz = c208[0] * wx + c208[1] * wy + c208[2] * wz + c208[3];
+        }
+        out_pos[0] = c0[0] * cx + c0[1] * cy + c0[2] * cz + c0[3];
+        out_pos[1] = c1[0] * cx + c1[1] * cy + c1[2] * cz + c1[3];
+        out_pos[2] = c2[0] * cx + c2[1] * cy + c2[2] * cz + c2[3];
+        out_pos[3] = c3[0] * cx + c3[1] * cy + c3[2] * cz + c3[3];
+    }
+
     inline void eval(u32 vid, float* out, int pack_mode = 0) const {
         const u32 off0 = vid * 8u;
         u32 w0, w1, w2, w3 = 0, w4 = 0, w5, w6, w7;
@@ -866,10 +906,16 @@ struct NativeVSCity1 {
         out[5] = wz * c14[2] + c10[1];
         out[6] = 0.f;
         out[7] = 0.f;
-        out[8] = wx * c14[3] + c9[0];
-        out[9] = wz * c14[3] + c9[1];
-        out[10] = 0.f;
-        out[11] = 0.f;
+        // vs_2cfee0e29cc382f0 is the Stage 1 ocean/water surface; o1 is a secondary ripple UV
+        // (with w=0) while the real vertex color is in vf0 offset 6 (exported to o6).
+        // Pass the water vertex color (or an ocean blue-white fallback) to prog_diffuse's v_color!
+        float col[4];
+        unpack_u8_8_8_8_norm_bgra(vf0.load(off + 6), col);
+        if (col[3] > 0.01f) {
+            out[8] = col[0]; out[9] = col[1]; out[10] = col[2]; out[11] = col[3];
+        } else {
+            out[8] = 0.40f; out[9] = 0.72f; out[10] = 0.92f; out[11] = 0.85f;
+        }
     }
 };
 
