@@ -1820,6 +1820,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
 
     const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
     const auto clip = xenos_reg<reg::PA_CL_CLIP_CNTL>();
+    const auto mesh_dc = xenos_reg<reg::RB_DEPTHCONTROL>();
+    const bool no_z_clamp = !mesh_dc.z_enable && !mesh_dc.z_write_enable;
     unsigned unique_count = 0;
     unsigned out_indices = 0;
     if (count > 65536) return false;
@@ -1878,10 +1880,13 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                     }
                 }
                 for (int k = 0; k < 4; ++k) if (!std::isfinite(dst[k])) return false;
+                if (no_z_clamp && dst[3] > 0.f && dst[2] > dst[3] * 0.9999f)
+                    dst[2] = dst[3] * 0.9999f;
                 unsigned flags =
                     (dst[0] < -dst[3]) | ((dst[0] > dst[3]) << 1) | ((dst[1] < -dst[3]) << 2) | ((dst[1] > dst[3]) << 3);
                 if (!clip.clip_disable)
-                    flags |= ((dst[2] < (clip.dx_clip_space_def ? 0.f : -dst[3])) << 4) | ((dst[2] > dst[3]) << 5);
+                    flags |= ((dst[2] < (clip.dx_clip_space_def ? 0.f : -dst[3])) << 4) |
+                             ((!no_z_clamp && dst[2] > dst[3]) << 5);
                 outside &= flags;
                 map_gen[slot] = cur_gen;
                 map_vid[slot] = vid;
