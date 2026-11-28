@@ -2914,6 +2914,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                             bool ok = false;
 #ifdef OTOMEDIUS_GNM
                             ok = gnm_scene::present_scene_filter_gpu(scene_addr) ||
+                                 gnm_scene::presenting_on_gpu ||
                                  gnm_scene::clear_backbuffer_gpu(true);
 #endif
                             if (!ok) {
@@ -2928,7 +2929,8 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                             tf.type == FetchConstantType::kInvalidTexture) {
                             bool ok = false;
 #ifdef OTOMEDIUS_GNM
-                            ok = gnm_scene::clear_backbuffer_gpu(true);
+                            ok = gnm_scene::presenting_on_gpu ||
+                                 gnm_scene::clear_backbuffer_gpu(true);
 #endif
                             if (!ok) ok = draw_solid_rect(true);
                             if (ok) break;

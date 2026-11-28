@@ -2168,12 +2168,11 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                           bool stage_color = false, bool stage_water = false, bool stage_unlit = false,
                           bool stage_parallax = false) {
     using namespace rex::xenos;
-    // Route first 320x180 reflection pass to refl_fbo (updated at 15 Hz, sky + major buildings only);
+    // Route first 320x180 reflection pass to refl_fbo (60 Hz, sky + major buildings only);
     // skip later 320x180 bloom passes, other offscreen targets, and Tile 1.
     const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
     const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
-    const bool is_refl = (color_base == 0 && surf_pitch == 320u && !refl_resolved_this_frame &&
-                          (!refl_resolved_addr || (refl_frame_counter & 3u) == 0u));
+    const bool is_refl = (color_base == 0 && surf_pitch == 320u && !refl_resolved_this_frame);
     if (!is_refl && (color_base != 0 || surf_pitch < 1280u)) {
         visible = 0;
         return true;
