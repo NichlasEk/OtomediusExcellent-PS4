@@ -1558,23 +1558,23 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         const unsigned step_y = sampler.height > 2048u ? ((sampler.height + 2047u) / 2048u) : 1u;
         const unsigned up_w = sampler.width / step_x;
         const unsigned up_h = sampler.height / step_y;
-        const float inv_n = 1.f / float(step_x * step_y);
-        for (unsigned y = 0; y < up_h; ++y) {
-            for (unsigned x = 0; x < up_w; ++x) {
-                Sample4 px{0.f, 0.f, 0.f, 0.f};
-                if (step_x == 1u && step_y == 1u) {
-                    px = sampler.texel(int(x), int(y));
-                } else {
+        if (step_x == 1u && step_y == 1u) {
+            sampler.decode_rgba8(rgba_upload_buf);
+        } else {
+            const float inv_n = 1.f / float(step_x * step_y);
+            for (unsigned y = 0; y < up_h; ++y) {
+                for (unsigned x = 0; x < up_w; ++x) {
+                    Sample4 px{0.f, 0.f, 0.f, 0.f};
                     for (unsigned dy = 0; dy < step_y; ++dy)
                         for (unsigned dx = 0; dx < step_x; ++dx)
                             px += sampler.texel(int(x * step_x + dx), int(y * step_y + dy));
                     px *= inv_n;
+                    const u32 r = u32(std::clamp(px[0], 0.f, 1.f) * 255.f + 0.5f);
+                    const u32 g = u32(std::clamp(px[1], 0.f, 1.f) * 255.f + 0.5f);
+                    const u32 b = u32(std::clamp(px[2], 0.f, 1.f) * 255.f + 0.5f);
+                    const u32 a = u32(std::clamp(px[3], 0.f, 1.f) * 255.f + 0.5f);
+                    rgba_upload_buf[y * up_w + x] = r | (g << 8) | (b << 16) | (a << 24);
                 }
-                const u32 r = u32(std::clamp(px[0], 0.f, 1.f) * 255.f + 0.5f);
-                const u32 g = u32(std::clamp(px[1], 0.f, 1.f) * 255.f + 0.5f);
-                const u32 b = u32(std::clamp(px[2], 0.f, 1.f) * 255.f + 0.5f);
-                const u32 a = u32(std::clamp(px[3], 0.f, 1.f) * 255.f + 0.5f);
-                rgba_upload_buf[y * up_w + x] = r | (g << 8) | (b << 16) | (a << 24);
             }
         }
         glActiveTexture(GL_TEXTURE0 + gl_unit);
@@ -2144,19 +2144,20 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                           bool stage_color = false, bool stage_water = false, bool stage_unlit = false,
                           bool stage_parallax = false) {
     using namespace rex::xenos;
-    // Route first 320x180 reflection pass to refl_fbo (updated at 30 Hz, opaque/sky only);
+    // Route first 320x180 reflection pass to refl_fbo (updated at 15 Hz, sky + major buildings only);
     // skip later 320x180 bloom passes, other offscreen targets, and Tile 1.
     const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
     const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
     const bool is_refl = (color_base == 0 && surf_pitch == 320u && !refl_resolved_this_frame &&
-                          (!refl_resolved_addr || (refl_frame_counter & 1u) == 0u));
+                          (!refl_resolved_addr || (refl_frame_counter & 3u) == 0u));
     if (!is_refl && (color_base != 0 || surf_pitch < 1280u)) {
         visible = 0;
         return true;
     }
     if (is_refl) {
         const bool z_wr = xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable;
-        if (stage_depth || stage_water || (!z_wr && !stage_unlit && !stage_parallax && !stage_env)) {
+        if (stage_depth || stage_water ||
+            (!stage_unlit && !stage_parallax && !stage_env && (!z_wr || count < 600u))) {
             visible = 0;
             return true;
         }

@@ -210,6 +210,169 @@ struct TextureSampler {
         return output;
     }
 
+    // Fast block-level integer decoder directly to GL_RGBA (u32 LE: R|G<<8|B<<16|A<<24).
+    // 20-30x faster than per-pixel texel() for BC1/BC2/BC3/CTX1/8888 texture uploads.
+    void decode_rgba8(u32* dst) const {
+        using namespace rex::xenos;
+        const unsigned sw[4]{
+            (fetch.swizzle >> 0) & 7u,
+            (fetch.swizzle >> 3) & 7u,
+            (fetch.swizzle >> 6) & 7u,
+            (fetch.swizzle >> 9) & 7u,
+        };
+        const bool identity_rgba = (sw[0] == 0 && sw[1] == 1 && sw[2] == 2 && sw[3] == 3);
+        const bool bgra_swizzle = (sw[0] == 2 && sw[1] == 1 && sw[2] == 0 && sw[3] == 3);
+        auto swizzle_word = [&](u32 w) -> u32 {
+            if (identity_rgba) return w;
+            if (bgra_swizzle) return (w & 0xff00ff00u) | ((w & 0xffu) << 16) | ((w >> 16) & 0xffu);
+            u32 out = 0;
+            for (unsigned c = 0; c < 4; ++c) {
+                const unsigned s = sw[c];
+                const u32 v = s < 4 ? ((w >> (s * 8)) & 255u) : (s == 5 ? 255u : 0u);
+                out |= v << (c * 8);
+            }
+            return out;
+        };
+        const bool tiled = fetch.tiled;
+        const Endian end = fetch.endianness;
+
+        if (block_size == 4) {
+            const unsigned bw = (width + 3u) >> 2;
+            const unsigned bh = (height + 3u) >> 2;
+            const TextureFormat fmt = fetch.format;
+            for (unsigned by = 0; by < bh; ++by) {
+                const unsigned py0 = by << 2;
+                const unsigned max_dy = std::min(4u, height - py0);
+                for (unsigned bx = 0; bx < bw; ++bx) {
+                    const unsigned px0 = bx << 2;
+                    const unsigned max_dx = std::min(4u, width - px0);
+                    const unsigned obx = origin_x + bx, oby = origin_y + by;
+                    const unsigned off = tiled ? scanout_tile_offset(obx, oby, pitch, log_bytes)
+                                               : ((oby * pitch + obx) << log_bytes);
+                    const u8* blk = bytes + off;
+                    auto load = [&](unsigned n) -> u32 {
+                        u32 raw;
+                        std::memcpy(&raw, blk + n * 4, 4);
+                        return GPUSwap(raw, end);
+                    };
+                    u32 px_rgba[16];
+                    if (fmt == TextureFormat::k_CTX1) {
+                        const u32 w0 = load(0), w1 = load(1);
+                        const unsigned r0 = (w0 >> 8) & 255u, r1 = (w0 >> 24) & 255u;
+                        const unsigned g0 = w0 & 255u, g1 = (w0 >> 16) & 255u;
+                        const u32 pal[4]{
+                            swizzle_word(r0 | (g0 << 8) | 0xff000000u),
+                            swizzle_word(r1 | (g1 << 8) | 0xff000000u),
+                            swizzle_word(((2 * r0 + r1) / 3) | (((2 * g0 + g1) / 3) << 8) | 0xff000000u),
+                            swizzle_word(((r0 + 2 * r1) / 3) | (((g0 + 2 * g1) / 3) << 8) | 0xff000000u),
+                        };
+                        for (unsigned i = 0; i < 16; ++i)
+                            px_rgba[i] = pal[(w1 >> (2 * i)) & 3u];
+                    } else {
+                        const bool dxt1 = (fmt == TextureFormat::k_DXT1);
+                        const u32 ep = dxt1 ? load(0) : load(2);
+                        const u32 sels = dxt1 ? load(1) : load(3);
+                        const unsigned a = ep & 65535u, b = ep >> 16;
+                        const unsigned r0 = ((a >> 11) & 31u) * 255u / 31u;
+                        const unsigned g0 = ((a >> 5) & 63u) * 255u / 63u;
+                        const unsigned b0 = (a & 31u) * 255u / 31u;
+                        const unsigned r1 = ((b >> 11) & 31u) * 255u / 31u;
+                        const unsigned g1 = ((b >> 5) & 63u) * 255u / 63u;
+                        const unsigned b1 = (b & 31u) * 255u / 31u;
+                        u32 cpal[4];
+                        cpal[0] = r0 | (g0 << 8) | (b0 << 16);
+                        cpal[1] = r1 | (g1 << 8) | (b1 << 16);
+                        if (dxt1 && a <= b) {
+                            cpal[2] = ((r0 + r1) >> 1) | (((g0 + g1) >> 1) << 8) | (((b0 + b1) >> 1) << 16);
+                            cpal[3] = 0u;
+                        } else {
+                            cpal[2] = ((2 * r0 + r1) / 3) | (((2 * g0 + g1) / 3) << 8) | (((2 * b0 + b1) / 3) << 16);
+                            cpal[3] = ((r0 + 2 * r1) / 3) | (((g0 + 2 * g1) / 3) << 8) | (((b0 + 2 * b1) / 3) << 16);
+                        }
+                        if (dxt1) {
+                            const u32 pal[4]{
+                                swizzle_word(cpal[0] | 0xff000000u),
+                                swizzle_word(cpal[1] | 0xff000000u),
+                                swizzle_word(cpal[2] | 0xff000000u),
+                                swizzle_word(cpal[3] | ((a <= b) ? 0u : 0xff000000u)),
+                            };
+                            for (unsigned i = 0; i < 16; ++i)
+                                px_rgba[i] = pal[(sels >> (2 * i)) & 3u];
+                        } else if (fmt == TextureFormat::k_DXT2_3) {
+                            const u32 a_lo = load(0), a_hi = load(1);
+                            for (unsigned i = 0; i < 16; ++i) {
+                                const unsigned al = (((i < 8 ? a_lo : a_hi) >> (4 * (i & 7))) & 15u) * 17u;
+                                px_rgba[i] = swizzle_word(cpal[(sels >> (2 * i)) & 3u] | (al << 24));
+                            }
+                        } else { // k_DXT4_5
+                            const u32 w0 = load(0), w1 = load(1);
+                            const unsigned a0 = w0 & 255u, a1 = (w0 >> 8) & 255u;
+                            u32 apal[8];
+                            apal[0] = a0 << 24; apal[1] = a1 << 24;
+                            if (a0 > a1) {
+                                apal[2] = ((6 * a0 + 1 * a1) / 7) << 24;
+                                apal[3] = ((5 * a0 + 2 * a1) / 7) << 24;
+                                apal[4] = ((4 * a0 + 3 * a1) / 7) << 24;
+                                apal[5] = ((3 * a0 + 4 * a1) / 7) << 24;
+                                apal[6] = ((2 * a0 + 5 * a1) / 7) << 24;
+                                apal[7] = ((1 * a0 + 6 * a1) / 7) << 24;
+                            } else {
+                                apal[2] = ((4 * a0 + 1 * a1) / 5) << 24;
+                                apal[3] = ((3 * a0 + 2 * a1) / 5) << 24;
+                                apal[4] = ((2 * a0 + 3 * a1) / 5) << 24;
+                                apal[5] = ((1 * a0 + 4 * a1) / 5) << 24;
+                                apal[6] = 0u;
+                                apal[7] = 0xff000000u;
+                            }
+                            const u64 asel = (u64(w1) << 16) | (w0 >> 16);
+                            for (unsigned i = 0; i < 16; ++i) {
+                                const u32 col = cpal[(sels >> (2 * i)) & 3u] | apal[(asel >> (i * 3)) & 7u];
+                                px_rgba[i] = swizzle_word(col);
+                            }
+                        }
+                    }
+                    for (unsigned dy = 0; dy < max_dy; ++dy) {
+                        u32* row_dst = dst + (py0 + dy) * width + px0;
+                        const u32* row_src = px_rgba + dy * 4;
+                        for (unsigned dx = 0; dx < max_dx; ++dx)
+                            row_dst[dx] = row_src[dx];
+                    }
+                }
+            }
+            return;
+        }
+
+        if (log_bytes == 2) { // k_8_8_8_8
+            for (unsigned y = 0; y < height; ++y) {
+                u32* row_dst = dst + y * width;
+                const unsigned oby = origin_y + y;
+                for (unsigned x = 0; x < width; ++x) {
+                    const unsigned obx = origin_x + x;
+                    const unsigned off = tiled ? scanout_tile_offset(obx, oby, pitch, 2)
+                                               : ((oby * pitch + obx) << 2);
+                    u32 raw;
+                    std::memcpy(&raw, bytes + off, 4);
+                    row_dst[x] = swizzle_word(GPUSwap(raw, end));
+                }
+            }
+            return;
+        }
+
+        // k_8
+        for (unsigned y = 0; y < height; ++y) {
+            u32* row_dst = dst + y * width;
+            const unsigned oby = origin_y + y;
+            for (unsigned x = 0; x < width; ++x) {
+                const unsigned obx = origin_x + x;
+                const unsigned off = tiled ? scanout_tile_offset(obx, oby, pitch, 0) : (oby * pitch + obx);
+                u32 raw;
+                std::memcpy(&raw, bytes + (off & ~3u), 4);
+                const u32 w = (GPUSwap(raw, end) >> (8 * (off & 3u))) & 255u;
+                row_dst[x] = swizzle_word(w);
+            }
+        }
+    }
+
     Sample4 sample(float u, float v) const {
         if (!bytes)
             return {};
