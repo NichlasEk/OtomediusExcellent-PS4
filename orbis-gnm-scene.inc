@@ -2179,7 +2179,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     std::optional<rex::gpu::ShaderInterpreter> vs_interp;
     if (native_vs == NativeVS::None) {
         for (u32 w = 0; w < xenos_shaders[0].words; ++w)
-            program[w] = read_word(xenos_shaders[0].code + 4 * w);
+            program[w] = read_word(xenos_shaders[0].data() + 4 * w);
         vs_interp.emplace(register_file, [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
         vs_interp->SetShader(ShaderType::kVertex, program);
         vs_interp->SetTextureRead(read_mesh_texture);
@@ -3761,7 +3761,7 @@ static bool draw_quad_list_gpu(u32 count) {
     if (xenos_shaders[0].hash != 0x2e6276f399f0694full &&
         (!cached_quad_vs || cached_quad_hash != xenos_shaders[0].hash)) {
         for (u32 w = 0; w < xenos_shaders[0].words; ++w)
-            program[w] = read_word(xenos_shaders[0].code + 4 * w);
+            program[w] = read_word(xenos_shaders[0].data() + 4 * w);
         cached_quad_vs.emplace(register_file,
                                [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
         cached_quad_vs->SetShader(ShaderType::kVertex, program);

@@ -443,7 +443,7 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
         return false;
     static u32 program[65536];
     for (u32 w = 0; w < xenos_shaders[0].words; ++w)
-        program[w] = read_word(xenos_shaders[0].code + 4 * w);
+        program[w] = read_word(xenos_shaders[0].data() + 4 * w);
     rex::gpu::ShaderInterpreter vs(register_file,
                                    [](u32 a, u32 n) -> const u8 * { return gpu_memory(a, n); });
     vs.SetShader(ShaderType::kVertex, program);
@@ -451,7 +451,7 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
     mesh_textures = {};
     static u32 pixel_program[65536];
     for (u32 w = 0; w < xenos_shaders[1].words; ++w)
-        pixel_program[w] = read_word(xenos_shaders[1].code + w * 4);
+        pixel_program[w] = read_word(xenos_shaders[1].data() + w * 4);
     rex::gpu::ShaderInterpreter ps(register_file,
                                    [](u32 a, u32 n) -> const u8 * { return gpu_memory(a, n); });
     if (!stage_diffuse && !stage_depth && !stage_uber && !stage_env) {

@@ -245,7 +245,9 @@ u64 xenos_bin_select = 0xffffffff;
 struct XenosShader {
     u32 words;
     u64 hash;
+    const u8* src;
     u8 code[0xffff * 4];
+    const u8* data() const { return src ? src : code; }
 };
 XenosShader xenos_shaders[2];
 rex::xenos::RegisterFile register_file;
@@ -2608,8 +2610,9 @@ u32 xenos_constant_register(u32 type_offset) {
 bool vertex_exports_only_to_rasterizer(const XenosShader& shader) {
     using namespace rex::xenos::ucode;
     u32 limit = shader.words / 3;
+    const u8* base_code = shader.data();
     for (u32 i = 0; i < limit; ++i) {
-        const u8* code = shader.code + i * 12;
+        const u8* code = base_code + i * 12;
         const u32 words[]{read_word(code), read_word(code + 4), read_word(code + 8)};
         ControlFlowInstruction pair[2];
         UnpackControlFlowInstructions(words, pair);
@@ -2734,7 +2737,19 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
             case PM4_SET_SHADER_CONSTANTS: {
                 const u32 offset = stream.word(1);
                 const u32 first = opcode == PM4_SET_CONSTANT ? xenos_constant_register(offset) : offset & 0xffff;
-                for (u32 i = 1; i < payload; ++i) write_xenos_register(first + i - 1, stream.word(i + 1));
+                const u32 count = payload - 1;
+                if (first >= 0x4000u && first + count <= rex::xenos::RegisterFile::kRegisterCount) {
+                    u32* dst = xenos_registers + first;
+                    const u32 start_idx = (stream.offset + 2) & stream.mask;
+                    if (stream.mask == UINT32_MAX || start_idx + count <= stream.mask + 1) {
+                        const u32* src = reinterpret_cast<const u32*>(stream.data + size_t(start_idx) * 4);
+                        for (u32 i = 0; i < count; ++i) dst[i] = __builtin_bswap32(src[i]);
+                    } else {
+                        for (u32 i = 0; i < count; ++i) dst[i] = stream.word(i + 2);
+                    }
+                } else {
+                    for (u32 i = 1; i < payload; ++i) write_xenos_register(first + i - 1, stream.word(i + 1));
+                }
                 break;
             }
             case PM4_IM_LOAD_IMMEDIATE: {
@@ -2742,6 +2757,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 const u32 stage = stream.word(1);
                 const u32 words = stream.word(2);
                 if (stage >= 2 || words != payload - 2) stop("invalid Xenos shader range");
+                xenos_shaders[stage].src = nullptr;
                 for (u32 i = 0; i < words; ++i) write_word(xenos_shaders[stage].code + i * 4, stream.word(i + 3));
                 finish_xenos_shader_load(stage, words);
                 break;
@@ -2753,11 +2769,41 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 const u32 words = stream.word(2);
                 if (stage >= 2 || words > 0xffff) stop("invalid Xenos shader load range");
                 if (words) {
-                    const u8* shader = gpu_memory(location & ~3u, words * 4);
+                    const u32 gpu_addr = location & ~3u;
+                    const u8* shader = gpu_memory(gpu_addr, words * 4);
                     if (!shader) stop("unmapped Xenos shader source");
-                    std::memcpy(xenos_shaders[stage].code, shader, words * 4);
+                    struct ShaderHashSlot {
+                        u32 addr, words, w0, wmid, wlast;
+                        u64 hash;
+                    };
+                    static ShaderHashSlot shader_hash_cache[64]{};
+                    const u32 w0 = read_word(shader);
+                    const u32 wmid = read_word(shader + (words >> 1) * 4);
+                    const u32 wlast = read_word(shader + (words - 1) * 4);
+                    auto& slot = shader_hash_cache[((gpu_addr >> 4) ^ (words * 17u)) & 63u];
+                    u64 h;
+                    if (slot.addr == gpu_addr && slot.words == words &&
+                        slot.w0 == w0 && slot.wmid == wmid && slot.wlast == wlast) {
+                        h = slot.hash;
+                    } else {
+                        h = 14695981039346656037ull;
+                        const u32 nbytes = words * 4;
+                        for (u32 i = 0; i < nbytes; ++i) {
+                            h ^= shader[i];
+                            h *= 1099511628211ull;
+                        }
+                        slot = {gpu_addr, words, w0, wmid, wlast, h};
+                    }
+                    xenos_shaders[stage].words = words;
+                    xenos_shaders[stage].hash = h;
+                    xenos_shaders[stage].src = shader;
+                    if (xenos_ring.submissions < 10)
+                        trace("OTOMEDIUS XENOS SHADER stage=%u words=%u hash=%016llx",
+                              stage, words, static_cast<unsigned long long>(h));
+                } else {
+                    xenos_shaders[stage].src = nullptr;
+                    finish_xenos_shader_load(stage, 0);
                 }
-                finish_xenos_shader_load(stage, words);
                 break;
             }
             case PM4_WAIT_FOR_IDLE:
