@@ -820,4 +820,121 @@ struct NativeVSEnv {
     }
 };
 
+// 5. vs=2cfee0e29cc382f0 (Stage 1 city skyline / water reflection shader, 51 ucode instrs, no skinning)
+struct NativeVSCity1 {
+    VStream vf0;
+    VSConsts vc;
+    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c9, *c10, *c14;
+
+    bool init() {
+        if (!vf0.init(0)) return false;
+        vc.init();
+        c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3);
+        c4 = vc.c(4); c5 = vc.c(5); c6 = vc.c(6);
+        c9 = vc.c(9); c10 = vc.c(10); c14 = vc.c(14);
+        return true;
+    }
+
+    inline void eval(u32 vid, float* out) const {
+        const u32 off = vid * 8u;
+        u32 rw0, rw1, rw2;
+        if (vf0.is_bswap32 && off + 3u <= vf0.size_words) {
+            const u32* p = vf0.base_words + off;
+            rw0 = __builtin_bswap32(p[0]); rw1 = __builtin_bswap32(p[1]); rw2 = __builtin_bswap32(p[2]);
+        } else {
+            rw0 = vf0.load(off + 0); rw1 = vf0.load(off + 1); rw2 = vf0.load(off + 2);
+        }
+        const float px = std::bit_cast<float>(rw0);
+        const float py = std::bit_cast<float>(rw1);
+        const float pz = std::bit_cast<float>(rw2);
+        const float wx = c4[0] * px + c4[1] * py + c4[2] * pz + c4[3];
+        const float wy = c5[0] * px + c5[1] * py + c5[2] * pz + c5[3];
+        const float wz = c6[0] * px + c6[1] * py + c6[2] * pz + c6[3];
+        out[0] = c0[0] * wx + c0[1] * wy + c0[2] * wz + c0[3];
+        out[1] = c1[0] * wx + c1[1] * wy + c1[2] * wz + c1[3];
+        out[2] = c2[0] * wx + c2[1] * wy + c2[2] * wz + c2[3];
+        out[3] = c3[0] * wx + c3[1] * wy + c3[2] * wz + c3[3];
+        out[4] = wx * c14[2] + c10[0];
+        out[5] = wz * c14[2] + c10[1];
+        out[6] = 0.f;
+        out[7] = 0.f;
+        out[8] = wx * c14[3] + c9[0];
+        out[9] = wz * c14[3] + c9[1];
+        out[10] = 0.f;
+        out[11] = 0.f;
+    }
+};
+
+// 6. vs=b94771958ceb468f (Stage 1 city parallax/normal building shader, 60 ucode instrs, no skinning)
+struct NativeVSCity2 {
+    VStream vf0, vf1;
+    VSConsts vc;
+    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c7, *c8, *c12, *c13, *c14, *c15;
+
+    bool init() {
+        if (!vf0.init(0) || !vf1.init(1)) return false;
+        vc.init();
+        c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3);
+        c4 = vc.c(4); c5 = vc.c(5); c6 = vc.c(6); c7 = vc.c(7);
+        c8 = vc.c(8); c12 = vc.c(12); c13 = vc.c(13); c14 = vc.c(14); c15 = vc.c(15);
+        return true;
+    }
+
+    inline void eval(u32 vid, float* out) const {
+        const u32 off0 = vid * 8u;
+        u32 rw0, rw1, rw2, rw7;
+        if (vf0.is_bswap32 && off0 + 8u <= vf0.size_words) {
+            const u32* p = vf0.base_words + off0;
+            rw0 = __builtin_bswap32(p[0]); rw1 = __builtin_bswap32(p[1]); rw2 = __builtin_bswap32(p[2]);
+            rw7 = __builtin_bswap32(p[7]);
+        } else {
+            rw0 = vf0.load(off0 + 0); rw1 = vf0.load(off0 + 1); rw2 = vf0.load(off0 + 2);
+            rw7 = vf0.load(off0 + 7);
+        }
+        const float px = std::bit_cast<float>(rw0);
+        const float py = std::bit_cast<float>(rw1);
+        const float pz = std::bit_cast<float>(rw2);
+        const float wx = c4[0] * px + c4[1] * py + c4[2] * pz + c4[3];
+        const float wy = c5[0] * px + c5[1] * py + c5[2] * pz + c5[3];
+        const float wz = c6[0] * px + c6[1] * py + c6[2] * pz + c6[3];
+        out[0] = c0[0] * wx + c0[1] * wy + c0[2] * wz + c0[3];
+        out[1] = c1[0] * wx + c1[1] * wy + c1[2] * wz + c1[3];
+        out[2] = c2[0] * wx + c2[1] * wy + c2[2] * wz + c2[3];
+        out[3] = c3[0] * wx + c3[1] * wy + c3[2] * wz + c3[3];
+
+        const float u = rex::xenos::HalfToFloat(u16(rw7 >> 16));
+        const float v = rex::xenos::HalfToFloat(u16(rw7 & 0xffffu));
+        float tan_in[3], bin_in[3];
+        const u32 off1 = vid * 2u;
+        unpack_s2_10_10_10(vf1.load(off1 + 0), tan_in);
+        unpack_s2_10_10_10(vf1.load(off1 + 1), bin_in);
+
+        auto xform_dir = [&](const float d[3], float o[3]) {
+            const float ax = c4[0] * d[0] + c4[1] * d[1] + c4[2] * d[2];
+            const float ay = c5[0] * d[0] + c5[1] * d[1] + c5[2] * d[2];
+            const float az = c6[0] * d[0] + c6[1] * d[1] + c6[2] * d[2];
+            o[0] = c12[0] * ax + c12[1] * ay + c12[2] * az;
+            o[1] = c13[0] * ax + c13[1] * ay + c13[2] * az;
+            o[2] = c14[0] * ax + c14[1] * ay + c14[2] * az;
+        };
+        float vt[3], vb[3];
+        xform_dir(tan_in, vt);
+        xform_dir(bin_in, vb);
+        const float vx = c7[0] - (c12[0] * wx + c12[1] * wy + c12[2] * wz + c12[3]);
+        const float vy = c7[1] - (c13[0] * wx + c13[1] * wy + c13[2] * wz + c13[3]);
+        const float vz = c7[2] - (c14[0] * wx + c14[1] * wy + c14[2] * wz + c14[3]);
+        const float ts_x = vb[0] * vx + vb[1] * vy + vb[2] * vz;
+        const float ts_y = vt[0] * vx + vt[1] * vy + vt[2] * vz;
+        const float bu = u + c8[0], bv = v + c8[1];
+        out[4] = ts_y * c15[0] + bu + c8[0];
+        out[5] = ts_x * c15[0] + bv + c8[1];
+        out[6] = 0.f;
+        out[7] = 0.f;
+        out[8] = ts_y * c15[1] + bu;
+        out[9] = ts_x * c15[1] + bv;
+        out[10] = 0.f;
+        out[11] = 0.f;
+    }
+};
+
 } // namespace gnm_vs

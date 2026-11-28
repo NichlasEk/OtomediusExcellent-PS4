@@ -1156,11 +1156,15 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     gnm_vs::NativeVSColor nvs_color{};
     gnm_vs::NativeVSUber  nvs_uber{};
     gnm_vs::NativeVSEnv   nvs_env{};
-    enum class NativeVS { None, Depth, Color, Uber, Env } native_vs = NativeVS::None;
+    gnm_vs::NativeVSCity1 nvs_city1{};
+    gnm_vs::NativeVSCity2 nvs_city2{};
+    enum class NativeVS { None, Depth, Color, Uber, Env, City1, City2 } native_vs = NativeVS::None;
     if (vs_hash == 0x8a1c9e502f5da0e5ull && stage_depth && nvs_depth.init()) native_vs = NativeVS::Depth;
     else if ((vs_hash == 0x2f27433c74ff92aaull || vs_hash == 0x50f856c61cce2fc8ull) && (stage_color || stage_diffuse) && nvs_color.init()) native_vs = NativeVS::Color;
     else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
     else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
+    else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_diffuse && nvs_city1.init()) native_vs = NativeVS::City1;
+    else if (vs_hash == 0xb94771958ceb468full && stage_diffuse && nvs_city2.init()) native_vs = NativeVS::City2;
     {
         static unsigned logged_mask = 0;
         const unsigned bit = 1u << unsigned(native_vs);
@@ -1257,6 +1261,10 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 } else if (native_vs == NativeVS::Env) {
                     env_vids[vidx] = vid;
                     nvs_env.eval_pos(vid, dst);
+                } else if (native_vs == NativeVS::City1) {
+                    nvs_city1.eval(vid, dst);
+                } else if (native_vs == NativeVS::City2) {
+                    nvs_city2.eval(vid, dst);
                 } else {
                     MeshVertex v{};
                     vs_interp->SetExportSink(&v);
