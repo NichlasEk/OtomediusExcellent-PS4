@@ -10,6 +10,7 @@ static bool initialized = false;
 static GLuint scene_fbo = 0;
 static GLuint scene_color_tex = 0;
 static GLuint zero_tex = 0;
+static GLuint black_opaque_tex = 0;
 static GLuint mesh_vbo = 0;
 static GLuint mesh_ibo = 0;
 static GLuint sprite_vbo = 0;
@@ -66,7 +67,7 @@ struct TexCacheEntry {
 static constexpr unsigned kTexCacheSlots = 256;
 static TexCacheEntry tex_cache[kTexCacheSlots]{};
 static unsigned tex_cache_next = 0;
-static u32 rgba_upload_buf[1024 * 1024];
+static u32 rgba_upload_buf[2048 * 2048];
 
 static u64 fast_hash_bytes(const u8* data, u32 len) {
     // Sample up to 64 evenly-spaced 64-bit words plus length so static 1024x1024
@@ -147,6 +148,15 @@ static void ensure_init() {
     const u32 zero_px = 0;
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &zero_px);
 
+    glGenTextures(1, &black_opaque_tex);
+    glBindTexture(GL_TEXTURE_2D, black_opaque_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const u32 black_opaque_px = 0xff000000u;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &black_opaque_px);
+
     glGenBuffers(1, &mesh_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
     glBufferData(GL_ARRAY_BUFFER, 16384 * 14 * 4 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
@@ -166,7 +176,7 @@ static void ensure_init() {
         prog_depth = compile_program(
             "#version 100\n"
             "attribute vec4 a_pos;\n"
-            "void main(){ gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w); }\n",
+            "void main(){ gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w); }\n",
             "#version 100\n"
             "precision highp float;\n"
             "uniform vec4 u_c0;\n"
@@ -181,7 +191,7 @@ static void ensure_init() {
             "#version 100\n"
             "attribute vec4 a_pos; attribute vec4 a_v0; attribute vec4 a_v1;\n"
             "varying vec4 v_v0; varying vec4 v_v1;\n"
-            "void main(){ v_v0 = a_v0; v_v1 = a_v1; gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w); }\n",
+            "void main(){ v_v0 = a_v0; v_v1 = a_v1; gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w); }\n",
             "#version 100\n"
             "precision highp float;\n"
             "varying vec4 v_v0; varying vec4 v_v1;\n"
@@ -216,7 +226,7 @@ static void ensure_init() {
             "void main(){\n"
             "  v0=a_v0; v1=a_v1; v2=a_v2; v3=a_v3; v4=a_v4; v5=a_v5; v6=a_v6;\n"
             "  v7=a_v7; v8=a_v8; v9=a_v9; v10=a_v10; v11=a_v11; v12=a_v12;\n"
-            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
             "}\n",
             "#version 100\n"
             "precision highp float;\n"
@@ -289,7 +299,7 @@ static void ensure_init() {
             "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
             "void main(){\n"
             "  v_uv=a_uv; v6=a_v6; v7=a_v7; v8=a_v8; v10=a_v10; v12=a_v12;\n"
-            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
             "}\n",
             "#version 100\n"
             "precision highp float;\n"
@@ -342,7 +352,7 @@ static void ensure_init() {
             "varying vec4 v_uv; varying vec4 v_lit; varying vec4 v_add;\n"
             "void main(){\n"
             "  v_uv=a_uv; v_lit=a_lit; v_add=a_add;\n"
-            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
             "}\n",
             "#version 100\n"
             "precision highp float;\n"
@@ -386,7 +396,7 @@ static void ensure_init() {
             "varying vec4 v3; varying vec4 v4; varying vec4 v5;\n"
             "void main(){\n"
             "  v0=a_v0; v1=a_v1; v2=a_v2; v3=a_v3; v4=a_v4; v5=a_v5;\n"
-            "  gl_Position = vec4(a_pos.x, a_pos.y, 2.0*a_pos.z - a_pos.w, a_pos.w);\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
             "}\n",
             "#version 100\n"
             "precision highp float;\n"
@@ -518,7 +528,7 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
     using namespace rex::xenos;
     TextureSampler sampler;
     if (!sampler.bind(xenos_slot, allow_invalid) || !sampler.bytes ||
-        sampler.width * sampler.height > 1024u * 1024u) {
+        sampler.width * sampler.height > 2048u * 2048u) {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, zero_tex);
         return zero_tex;
@@ -596,6 +606,52 @@ static void load_ps_const(unsigned i, float* dst, unsigned n = 4) {
                     4 * (range.base + i), n * sizeof(float));
 }
 
+static GLenum map_blend_factor(unsigned f) {
+    switch (f & 31u) {
+    case 0:  return GL_ZERO;
+    case 1:  return GL_ONE;
+    case 4:  return GL_SRC_COLOR;
+    case 5:  return GL_ONE_MINUS_SRC_COLOR;
+    case 6:  return GL_SRC_ALPHA;
+    case 7:  return GL_ONE_MINUS_SRC_ALPHA;
+    case 8:  return GL_DST_COLOR;
+    case 9:  return GL_ONE_MINUS_DST_COLOR;
+    case 10: return GL_DST_ALPHA;
+    case 11: return GL_ONE_MINUS_DST_ALPHA;
+    case 12: return GL_CONSTANT_COLOR;
+    case 13: return GL_ONE_MINUS_CONSTANT_COLOR;
+    case 14: return GL_CONSTANT_ALPHA;
+    case 15: return GL_ONE_MINUS_CONSTANT_ALPHA;
+    case 16: return GL_SRC_ALPHA_SATURATE;
+    default: return GL_ONE;
+    }
+}
+
+static GLenum map_blend_eq(unsigned op) {
+    switch (op & 7u) {
+    case 1:  return GL_FUNC_SUBTRACT;
+    case 2:  return GL_FUNC_REVERSE_SUBTRACT;
+    default: return GL_FUNC_ADD;
+    }
+}
+
+static void apply_xenos_blend(u32 blend0) {
+    const unsigned c_src = blend0 & 31u;
+    const unsigned c_op  = (blend0 >> 5) & 7u;
+    const unsigned c_dst = (blend0 >> 8) & 31u;
+    const unsigned a_src = (blend0 >> 16) & 31u;
+    const unsigned a_op  = (blend0 >> 21) & 7u;
+    const unsigned a_dst = (blend0 >> 24) & 31u;
+    if (blend0 == 0u || (c_src == 1u && c_dst == 0u && c_op == 0u && a_src == 1u && a_dst == 0u && a_op == 0u)) {
+        glDisable(GL_BLEND);
+    } else {
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(map_blend_factor(c_src), map_blend_factor(c_dst),
+                            map_blend_factor(a_src), map_blend_factor(a_dst));
+        glBlendEquationSeparate(map_blend_eq(c_op), map_blend_eq(a_op));
+    }
+}
+
 static void begin_scene_if_needed() {
     ensure_init();
     glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
@@ -604,7 +660,7 @@ static void begin_scene_if_needed() {
     if (!scene_cleared_this_frame) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);
-        glClearColor(0.55f, 0.55f, 0.55f, 1.0f);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         auto clear_depth = reinterpret_cast<void (*)(double)>(cordial_gl_proc("glClearDepth"));
         if (clear_depth) clear_depth(0.0); // Reverse-Z clear
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -630,15 +686,7 @@ static void apply_mesh_state() {
         glDepthMask(GL_FALSE);
     }
     glDisable(GL_STENCIL_TEST);
-    if (blend0 == 0x07060706) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else if (blend0 == 0x01060106) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    } else {
-        glDisable(GL_BLEND);
-    }
+    apply_xenos_blend(blend0);
     if (mode.cull_front && mode.cull_back) {
         glEnable(GL_CULL_FACE);
         glCullFace(GL_FRONT_AND_BACK);
@@ -933,7 +981,10 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         prog = prog_env;
         glUseProgram(prog);
         bind_xenos_texture(0, 0, true);
-        bind_xenos_texture(1, 1, true);
+        if (bind_xenos_texture(1, 1, true) == zero_tex) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, black_opaque_tex);
+        }
         bind_xenos_texture(2, 2, true);
         bind_xenos_texture(5, 3, false);
         float c0[4], c1[4], c2[4], c3[4], c4[4], c5[4], c6[4], c254[4], c255[4];
@@ -1056,14 +1107,27 @@ static bool clear_backbuffer_gpu(bool force_black = false) {
 static bool draw_sprite_quad_gpu(u32 vertex_offset) {
     using namespace rex::xenos;
     if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0) return true; // Offscreen EDRAM target unused in GNM mode.
+    const auto offset = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
+    if (offset.window_y_offset < 0) return true;
     ensure_init();
-    presenting_on_gpu = true;
+    const bool to_scene = scene_drawn_this_frame && !scene_resolved_addr;
+    if (!to_scene) presenting_on_gpu = true;
     VertexFetch fetch{};
     std::memcpy(&fetch, xenos_registers + unsigned(Register::SHADER_CONSTANT_FETCH_31_4), sizeof(fetch));
     const u64 first = u64(xenos_registers[unsigned(Register::VGT_INDX_OFFSET)]) + vertex_offset;
     if (fetch.type != FetchConstantType::kVertex || (first + 4) * 7 > fetch.size) return false;
     const u8* data = gpu_memory(fetch.address * 4 + first * 28, 4 * 28);
     if (!data) return false;
+
+    const auto viewport = xenos_reg<reg::PA_CL_VTE_CNTL>();
+    const bool offset_enabled = xenos_reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
+    auto reg_float = [](Register reg) { return std::bit_cast<float>(xenos_registers[unsigned(reg)]); };
+    const float scale_x = viewport.vport_x_scale_ena ? reg_float(Register::PA_CL_VPORT_XSCALE) : 1.f;
+    const float scale_y = viewport.vport_y_scale_ena ? reg_float(Register::PA_CL_VPORT_YSCALE) : 1.f;
+    const float bias_x = (viewport.vport_x_offset_ena ? reg_float(Register::PA_CL_VPORT_XOFFSET) : 0.f) +
+                         (offset_enabled ? float(offset.window_x_offset) : 0.f);
+    const float bias_y = (viewport.vport_y_offset_ena ? reg_float(Register::PA_CL_VPORT_YOFFSET) : 0.f) +
+                         (offset_enabled ? float(offset.window_y_offset) : 0.f);
 
     float vbuf[4 * 8]; // x, y, r, g, b, a, u, v
     for (unsigned i = 0; i < 4; ++i) {
@@ -1072,8 +1136,8 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
             std::memcpy(&raw, data + (i * 7 + c) * 4, 4);
             return GPUSwap(raw, fetch.endian);
         };
-        vbuf[i * 8 + 0] = std::bit_cast<float>(w(0));
-        vbuf[i * 8 + 1] = std::bit_cast<float>(w(1));
+        vbuf[i * 8 + 0] = std::bit_cast<float>(w(0)) * scale_x + bias_x;
+        vbuf[i * 8 + 1] = std::bit_cast<float>(w(1)) * scale_y + bias_y;
         const u32 argb = w(4);
         vbuf[i * 8 + 2] = float((argb >> 16) & 255) / 255.f;
         vbuf[i * 8 + 3] = float((argb >> 8) & 255) / 255.f;
@@ -1083,31 +1147,28 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
         vbuf[i * 8 + 7] = std::bit_cast<float>(w(6));
     }
 
-    int gw = 0, gh = 0;
-    cordial_gl_geometry(&gw, &gh);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, gw, gh);
+    if (to_scene) {
+        flush_depth_batch();
+        glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
+        glViewport(0, 0, 1280, 720);
+    } else {
+        int gw = 0, gh = 0;
+        cordial_gl_geometry(&gw, &gh);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, gw, gh);
+    }
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    const u32 blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
-    if (blend0 == 0x07060706) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else if (blend0 == 0x01060106) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    } else {
-        glDisable(GL_BLEND);
-    }
+    apply_xenos_blend(xenos_registers[unsigned(Register::RB_BLENDCONTROL0)]);
     glUseProgram(prog_sprite);
     const GLuint t = bind_xenos_texture(0, 0, false);
     const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
     const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
-    const float alpha_params[4]{cc.alpha_test_enable ? 1.f : 0.f, aref, t != zero_tex ? 1.f : 0.f, 0.f};
-    glUniform4fv(glGetUniformLocation(prog_sprite, "u_alpha"), 1, alpha_params);
+    const float alpha_params[4]{cc.alpha_test_enable ? 1.f : 0.f, aref, 1.f, 0.f};
+    glUniform4fv(u_sprite_alpha, 1, alpha_params);
 
     glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vbuf), vbuf);
@@ -1126,11 +1187,24 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
                                      rex::xenos::reg::VGT_DMA_SIZE dma) {
     using namespace rex::xenos;
     if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0) return true; // Offscreen EDRAM target unused in GNM mode.
+    const auto offset = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
+    if (offset.window_y_offset < 0) return true;
     if (!count || count % 3 || count > dma.num_words) return false;
     const unsigned n_quads = count / 6;
     if (count % 6 || n_quads == 0 || n_quads > 2048) return false;
     ensure_init();
-    presenting_on_gpu = true;
+    const bool to_scene = scene_drawn_this_frame && !scene_resolved_addr;
+    if (!to_scene) presenting_on_gpu = true;
+
+    const auto viewport = xenos_reg<reg::PA_CL_VTE_CNTL>();
+    const bool offset_enabled = xenos_reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
+    auto reg_float = [](Register reg) { return std::bit_cast<float>(xenos_registers[unsigned(reg)]); };
+    const float scale_x = viewport.vport_x_scale_ena ? reg_float(Register::PA_CL_VPORT_XSCALE) : 1.f;
+    const float scale_y = viewport.vport_y_scale_ena ? reg_float(Register::PA_CL_VPORT_YSCALE) : 1.f;
+    const float bias_x = (viewport.vport_x_offset_ena ? reg_float(Register::PA_CL_VPORT_XOFFSET) : 0.f) +
+                         (offset_enabled ? float(offset.window_x_offset) : 0.f);
+    const float bias_y = (viewport.vport_y_offset_ena ? reg_float(Register::PA_CL_VPORT_YOFFSET) : 0.f) +
+                         (offset_enabled ? float(offset.window_y_offset) : 0.f);
 
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     const unsigned bytes = ((address & 3) + count * width + 3) & ~3u;
@@ -1169,8 +1243,8 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
                 return GPUSwap(raw, fetch.endian);
             };
             float* dst = batch_vbuf + v_out * 8;
-            dst[0] = std::bit_cast<float>(w(0));
-            dst[1] = std::bit_cast<float>(w(1));
+            dst[0] = std::bit_cast<float>(w(0)) * scale_x + bias_x;
+            dst[1] = std::bit_cast<float>(w(1)) * scale_y + bias_y;
             const u32 argb = w(4);
             dst[2] = float((argb >> 16) & 255) / 255.f;
             dst[3] = float((argb >> 8) & 255) / 255.f;
@@ -1184,31 +1258,28 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
             batch_ibuf[i_out++] = u16(vbase + std::min(quad[j] - base, 3u));
     }
 
-    int gw = 0, gh = 0;
-    cordial_gl_geometry(&gw, &gh);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, gw, gh);
+    if (to_scene) {
+        flush_depth_batch();
+        glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
+        glViewport(0, 0, 1280, 720);
+    } else {
+        int gw = 0, gh = 0;
+        cordial_gl_geometry(&gw, &gh);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, gw, gh);
+    }
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    const u32 blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
-    if (blend0 == 0x07060706) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else if (blend0 == 0x01060106) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    } else {
-        glDisable(GL_BLEND);
-    }
+    apply_xenos_blend(xenos_registers[unsigned(Register::RB_BLENDCONTROL0)]);
     glUseProgram(prog_sprite);
     const GLuint t = bind_xenos_texture(0, 0, false);
     const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
     const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
-    const float alpha_params[4]{cc.alpha_test_enable ? 1.f : 0.f, aref, t != zero_tex ? 1.f : 0.f, 0.f};
-    glUniform4fv(glGetUniformLocation(prog_sprite, "u_alpha"), 1, alpha_params);
+    const float alpha_params[4]{cc.alpha_test_enable ? 1.f : 0.f, aref, 1.f, 0.f};
+    glUniform4fv(u_sprite_alpha, 1, alpha_params);
 
     glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, GLsizeiptr(v_out * 8 * sizeof(float)), batch_vbuf);

@@ -219,6 +219,16 @@ void commit(u32 address, u32 size) {
     }
 }
 
+bool uncommit_guest(u32 address, u32 size) {
+    if (sceKernelMunmap(guest_base + address, size)) return false;
+    // Immediately re-reserve the unmapped hole inside the 4 GiB guest VA range so
+    // non-fixed PS4 allocations (ps4gl VBOs/textures, Vulkan-PS4 GCN shader code)
+    // can never be placed inside guest virtual memory and later overwritten.
+    void* target = guest_base + address;
+    const int rc = sceKernelReserveVirtualRange(&target, size, MAP_FIXED, page);
+    return rc == 0 && target == guest_base + address;
+}
+
 bool contains(u32 address, u32 size, u32 start, u32 length) {
     return address >= start && u64(address) + size <= u64(start) + length;
 }
@@ -478,7 +488,7 @@ void free_pool(u32 address, bool tagged, PPCContext& ctx) {
     const u32 pages = (bytes + prefix + page - 1) / page;
     if (pool_owner[first] != first + 1 || address % page != prefix)
         unbound("invalid pool allocation base", ctx);
-    if (sceKernelMunmap(guest_base + pool_base + first * page, pages * page))
+    if (!uncommit_guest(pool_base + first * page, pages * page))
         unbound("pool unmap failed", ctx);
     for (u32 i = first; i < first + pages; ++i) pool_owner[i] = 0;
     pool_bytes[first] = 0;
@@ -579,7 +589,7 @@ REX_EXTERN(__imp__NtFreeVirtualMemory) {
             if (head && tail && count == std::size(heap_regions)) { ctx.r3.u64 = X_STATUS_NO_MEMORY; return; }
             for (u32 p=first; p<end; p+=heap_granularity) {
                 auto& state = heap_pages[(p-heap_address)/heap_granularity];
-                if (state != unmapped_page && sceKernelMunmap(guest_base+p,heap_granularity))
+                if (state != unmapped_page && !uncommit_guest(p, heap_granularity))
                     unbound("guest heap release failed",ctx);
                 state = unmapped_page;
             }

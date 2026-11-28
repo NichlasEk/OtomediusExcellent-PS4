@@ -428,6 +428,8 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
     if (stage_diffuse || stage_depth || stage_uber || stage_env || stage_color)
         return gnm_scene::draw_mesh_gpu(address, count, format, dma, visible,
                                         stage_diffuse, stage_depth, stage_uber, stage_env, stage_color);
+    return gnm_scene::draw_mesh_gpu(address, count, format, dma, visible,
+                                    true, false, false, false, false);
 #endif
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     if (!count || count % 3 || count > dma.num_words)
@@ -524,6 +526,7 @@ bool draw_indexed_material(u32 address, u32 count, rex::xenos::IndexFormat forma
         {0x8a1c9e502f5da0e5ull, 0x7e5b32412ea3cd1bull, false},
         {0x1639c29e6440a3d3ull, 0xfb09318d7970ff0eull, false},
         {0x50f856c61cce2fc8ull, 0xea58fc1478f6e859ull, false},
+        {0x91402b0b65013b9dull, 0x7df5254ff3b3012full, false},
     };
     for (auto& material : materials) {
         if (material.vertex != xenos_shaders[0].hash || material.pixel != xenos_shaders[1].hash) continue;
