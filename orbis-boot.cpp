@@ -20,6 +20,38 @@
 #include <orbis/UserService.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
+#include <errno.h>
+
+// OpenOrbis libc's stub access() always returns 0, which tricks ps4gl/gl_bridge into
+// enabling slow diagnostic policies (scalar packing, native_vertex_fetch, disabled
+// descriptor/dispatch/packed caches) while also enabling fast policies (retained upload
+// pages, gpu_packed_cache, extended texture cache). Expose only the fast policies!
+extern "C" int access(const char* path, int) {
+    if (!path) { errno = EINVAL; return -1; }
+    if (std::strcmp(path, "/app0/client-frame-profile") == 0 ||
+        std::strcmp(path, "/data/cordial-frame-times-only") == 0 ||
+        std::strcmp(path, "/data/cordial-batch-policy-poll") == 0 ||
+        std::strcmp(path, "/data/cordial-frame-pipeline") == 0 ||
+        std::strcmp(path, "/data/cordial-defer-flip") == 0 ||
+        std::strcmp(path, "/data/cordial-upload-pages-retain") == 0 ||
+        std::strcmp(path, "/data/cordial-upload-pages-large") == 0 ||
+        std::strcmp(path, "/data/cordial-gpu-packed-cache") == 0 ||
+        std::strcmp(path, "/data/cordial-gpu-packed-recycle") == 0 ||
+        std::strcmp(path, "/data/cordial-gpu-packed-fit") == 0 ||
+        std::strcmp(path, "/data/cordial-gpu-packed-suffix") == 0 ||
+        std::strcmp(path, "/data/cordial-index-range-cache") == 0 ||
+        std::strcmp(path, "/data/cordial-texture-cache-extended") == 0 ||
+        std::strcmp(path, "/data/cordial-pack-skip-prefix-zero") == 0 ||
+        std::strcmp(path, "/data/cordial-profile-no-api-time") == 0)
+        return 0;
+    const int fd = sceKernelOpen(path, 0, 0);
+    if (fd >= 0) {
+        sceKernelClose(fd);
+        return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -636,11 +668,15 @@ REX_EXTERN(__imp__NtFreeVirtualMemory) {
 REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     KernelLock guard;
     const u32 requested = ctx.r4.u32;
-    const bool large = (ctx.r5.u32 & 0x20000000) != 0;
+    const bool req_large = (ctx.r5.u32 & 0x20000000) != 0;
     const u32 protection = ctx.r5.u32 & ~0x20000000u;
     const u32 alignment = ctx.r8.u32;
-    const u32 granularity = large ? 0x10000 : page;
-    const u32 bias = large ? 0 : physical_small_bias;
+    const u32 granularity = req_large ? 0x10000 : page;
+    // Always place physical allocations in the 0xA0000000 window (bias=0) so the
+    // 0xC0000000 read-only/uncached alias used by D3DTexture::LockRect(D3DLOCK_READONLY)
+    // is 16 KiB-aligned and shares the exact same direct-memory backing.
+    const bool large = true;
+    const u32 bias = 0;
     const unsigned index = physical_count.load();
     if (ctx.r3.u32 || !requested || requested > physical_end - physical_start ||
         (protection != 4 && protection != 0x204 && protection != 0x404) ||
@@ -2416,7 +2452,8 @@ void finish_xenos_shader_load(u32 stage, u32 words) {
               stage, words, static_cast<unsigned long long>(shader.hash));
 }
 
-void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, KernelLock& guard) {
+
+void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
     using namespace rex::xenos;
     if (depth > 4 || stream.words > budget) stop("Xenos indirect stream limit");
     budget -= stream.words;
@@ -2476,7 +2513,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 break;
             case PM4_INTERRUPT:
                 if (payload != 1) stop("invalid Xenos interrupt packet");
-                dispatch_xenos_interrupt(stream.word(1), 1, guard);
+                {
+                    KernelLock intr_guard;
+                    dispatch_xenos_interrupt(stream.word(1), 1, intr_guard);
+                }
                 break;
             case PM4_INVALIDATE_STATE:
                 // Register and shader state is read directly from this processor's storage.
@@ -2572,9 +2612,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     auto reg = [](Register r) { return xenos_registers[static_cast<u32>(r)]; };
                     if (draw.prim_type == PrimitiveType::kRectangleList && draw.num_indices == 3 &&
                         draw.source_select == SourceSelect::kAutoIndex) {
-                        guard.release();
                         const bool resolved = resolve_color_surface();
-                        guard.acquire();
                         if (resolved) break;
                     }
                     trace("OTOMEDIUS RESOLVE control=%08x dest=%08x info=%08x pitch=%08x clear=%08x depth=%08x window=%08x..%08x offset=%08x",
@@ -2585,13 +2623,11 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 if ((mode == 4 || mode == 5) && draw.prim_type == PrimitiveType::kRectangleList && draw.num_indices == 3 &&
                     draw.source_select == SourceSelect::kAutoIndex && xenos_shaders[0].hash == 0x539ea9e08aa83f0cull &&
                     xenos_shaders[1].hash == 0x438c2af84c78a133ull) {
-                    guard.release();
                     bool ok = false;
 #ifdef OTOMEDIUS_GNM
                     ok = gnm_scene::clear_backbuffer_gpu(false);
 #endif
                     if (!ok) ok = draw_solid_rect();
-                    guard.acquire();
                     if (ok) break;
                 }
                 {
@@ -2607,7 +2643,6 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         xenos_registers[static_cast<u32>(Register::RB_COLOR_MASK)] == 15) {
                         if (scene_filter && tf.base_address && tf.pitch) {
                             const u32 scene_addr = tf.base_address << 12;
-                            guard.release();
                             bool ok = false;
 #ifdef OTOMEDIUS_GNM
                             ok = gnm_scene::present_scene_filter_gpu(scene_addr) ||
@@ -2619,18 +2654,15 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                                 // antialiasing branch still needs a native implementation.
                                 ok = scene.bind(0, true) && scene.bytes && draw_solid_rect(false,&scene,0,false);
                             }
-                            guard.acquire();
                             if (ok) break;
                         }
                         if ((bloom_filter || (scene_filter && !tf.base_address)) &&
                             tf.type == FetchConstantType::kInvalidTexture) {
-                            guard.release();
                             bool ok = false;
 #ifdef OTOMEDIUS_GNM
                             ok = gnm_scene::clear_backbuffer_gpu(true);
 #endif
                             if (!ok) ok = draw_solid_rect(true);
-                            guard.acquire();
                             if (ok) break;
                         }
                     }
@@ -2652,7 +2684,6 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         draw.source_select == SourceSelect::kAutoIndex && draw.num_indices == 6 &&
                         xenos_shaders[0].hash == 0xfda03f2287ec351cull &&
                         xenos_shaders[1].hash == 0xc1849d826b3bdeb5ull) {
-                        guard.release();
                         bool ok = false;
 #ifdef OTOMEDIUS_GNM
                         ok = gnm_scene::draw_movie_gpu();
@@ -2662,7 +2693,6 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                             MovieSampler movie;
                             ok = movie.bind() && draw_solid_rect(false, &movie);
                         }
-                        guard.acquire();
                         if (ok) break;
                     }
                     const bool sprite_strip = draw.prim_type == PrimitiveType::kTriangleStrip && draw.num_indices == 4 &&
@@ -2675,7 +2705,6 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         const u32 idx_addr = sprite_list ? stream.word(index+1) : 0;
                         reg::VGT_DMA_SIZE dma{};
                         if (sprite_list) dma.value = stream.word(index+2);
-                        guard.release();
                         bool ok = false;
 #ifdef OTOMEDIUS_GNM
                         if (sprite_strip) ok = gnm_scene::draw_sprite_quad_gpu(0);
@@ -2689,24 +2718,19 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                                 else ok = draw_indexed_sprites(idx_addr, draw.num_indices, draw.index_size, dma, sampler);
                             }
                         }
-                        guard.acquire();
                         if (ok) break;
                     }
                     if (sprite_list && mode == 4) {
                         reg::VGT_DMA_SIZE dma{};
                         dma.value = stream.word(index+2);
                         const u32 idx_addr = stream.word(index+1);
-                        guard.release();
                         const bool drawn = draw_indexed_material(idx_addr,draw.num_indices,draw.index_size,dma);
-                        guard.acquire();
                         if (drawn) break;
                     }
 #ifdef OTOMEDIUS_GNM
                     if (mode == 4 && draw.prim_type == PrimitiveType::kQuadList &&
                         draw.source_select == SourceSelect::kAutoIndex && (draw.num_indices & 3u) == 0) {
-                        guard.release();
                         const bool drawn = gnm_scene::draw_quad_list_gpu(draw.num_indices);
-                        guard.acquire();
                         if (drawn) break;
                     }
 #endif
@@ -2786,9 +2810,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                 if (scanout.frame < 3) trace("OTOMEDIUS XENOS SWAP RECEIVED %ux%u gpu=%08x\n",
                             stream.word(3), stream.word(4), stream.word(2));
                 const u32 addr = stream.word(2), w = stream.word(3), h = stream.word(4);
-                guard.release();
                 present_xenos_scanout(addr, w, h);
-                guard.acquire();
                 break;
             }
             case PM4_COND_WRITE:
@@ -2833,9 +2855,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                         }
                     } else if (!matched[info & 7]) {
                         if (xenos_display_enabled && sceKernelGetProcessTime() < deadline) {
-                            guard.release();
                             sceKernelUsleep(250);
-                            guard.acquire();
                             continue;
                         }
                         trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
@@ -2855,7 +2875,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget, Kern
                     stop("invalid Xenos indirect range");
                 const u8* data = gpu_memory(address, count * 4);
                 if (!data) stop("unmapped Xenos indirect stream");
-                execute_xenos_stream({data, 0, UINT32_MAX, count}, depth + 1, budget, guard);
+                execute_xenos_stream({data, 0, UINT32_MAX, count}, depth + 1, budget);
                 break;
             }
             default:
@@ -2880,8 +2900,11 @@ void* run_xenos_ring(void*) {
             const u32 start = xenos_ring.read;
             const u32 end = xenos_registers[reg];
             const u32 pending = (end - start) & mask;
+            const u8* ring_data = xenos_ring.data;
+            guard.release();
             u32 budget = 0x40000;
-            execute_xenos_stream({xenos_ring.data, start, mask, pending}, 0, budget, guard);
+            execute_xenos_stream({ring_data, start, mask, pending}, 0, budget);
+            guard.acquire();
             xenos_ring.read = end;
             write_xenos_register(static_cast<u32>(rex::xenos::Register::CP_RB_RPTR), end);
             if (xenos_ring.writeback)

@@ -250,10 +250,13 @@ struct NativeVSUber {
     const float *c196, *c197, *c198, *c199, *c200, *c201, *c202, *c203, *c204, *c205;
     const float *c206, *c207, *c208, *c209, *c210, *c211;
     const float *c230, *c231, *c232, *c233, *c234, *c254, *c255;
-    bool static_mesh, no_model_mat, has_hemi, has_fog, has_rim, normal_map_branch;
+    bool static_mesh, no_model_mat, has_hemi, has_fog, has_rim, has_spec, normal_map_branch;
     int bone_stride;
     u32 i0_count, i0_start, i0_step;
     u32 i1_count, i1_start, i1_step;
+    bool nm_const_lights{};
+    float nm_l1[3]{}, nm_l2[3]{};
+    float nm_o8[4]{}, nm_o9[4]{}, nm_o10[4]{}, nm_o11[4]{};
 
     bool init() {
         if (!vf0.init(0) || !vf1.init(1)) return false;
@@ -272,24 +275,81 @@ struct NativeVSUber {
         has_hemi = (c254[0] != c210[0]);
         has_fog = (c202[0] != 0.f);
         has_rim = (c254[0] != c211[0]);
+        has_spec = (c205[0] != 0.f || c205[1] != 0.f || c205[2] != 0.f);
         normal_map_branch = (xenos_registers[unsigned(rex::xenos::Register::SHADER_CONSTANT_BOOL_000_031)] & 1u) != 0;
         const auto lc0 = register_file.Get<rex::xenos::LoopConstant>(unsigned(rex::xenos::Register::SHADER_CONSTANT_LOOP_00));
         const auto lc1 = register_file.Get<rex::xenos::LoopConstant>(unsigned(rex::xenos::Register::SHADER_CONSTANT_LOOP_01));
         i0_count = lc0.count; i0_start = lc0.start; i0_step = lc0.step;
         i1_count = lc1.count; i1_start = lc1.start; i1_step = lc1.step;
+        nm_const_lights = normal_map_branch && i1_count == 0;
+        if (nm_const_lights) {
+            float up_dir[3]{0.f, 0.f, 0.f}, dn_dir[3]{0.f, 0.f, 0.f};
+            float up_w = 0.f, dn_w = 0.f;
+            for (u32 it = 0; it < i0_count; ++it) {
+                const int aL = int(i0_start + it * i0_step);
+                const float* ld = vc.c(212 + aL);
+                const float* lc = vc.c(216 + aL);
+                const float lum = lc[0] * c255[0] + lc[1] * c255[1] + lc[2] * c255[2];
+                const float s_up = ld[1] >= 0.f ? 1.f : 0.f;
+                const float s_dn = (-ld[1]) >= 0.f ? 1.f : 0.f;
+                const float up_only = dsat(s_up - s_dn);
+                up_dir[0] += ld[0] * lum * up_only; up_dir[1] += ld[1] * lum * up_only; up_dir[2] += ld[2] * lum * up_only;
+                dn_dir[0] += ld[0] * lum * s_dn;    dn_dir[1] += ld[1] * lum * s_dn;    dn_dir[2] += ld[2] * lum * s_dn;
+                up_w += lum * up_only;
+                dn_w += lum * s_dn;
+            }
+            nm_l1[0] = up_dir[0] / up_w; nm_l1[1] = up_dir[1] / up_w; nm_l1[2] = up_dir[2] / up_w;
+            nm_l2[0] = dn_dir[0] / dn_w; nm_l2[1] = dn_dir[1] / dn_w; nm_l2[2] = dn_dir[2] / dn_w;
+            const float inv_l1 = drsq(nm_l1[0]*nm_l1[0] + nm_l1[1]*nm_l1[1] + nm_l1[2]*nm_l1[2]);
+            const float inv_l2 = drsq(nm_l2[0]*nm_l2[0] + nm_l2[1]*nm_l2[1] + nm_l2[2]*nm_l2[2]);
+            nm_l1[0] *= inv_l1; nm_l1[1] *= inv_l1; nm_l1[2] *= inv_l1;
+            nm_l2[0] *= inv_l2; nm_l2[1] *= inv_l2; nm_l2[2] *= inv_l2;
+            float d1[3]{0,0,0}, d2[3]{0,0,0}, s1[3]{0,0,0}, s2[3]{0,0,0};
+            for (u32 it = 0; it < i0_count; ++it) {
+                const int aL = int(i0_start + it * i0_step);
+                const float* ld = vc.c(212 + aL);
+                const float* lc = vc.c(216 + aL);
+                const float* ls = vc.c(220 + aL);
+                const float s_up = ld[1] >= 0.f ? 1.f : 0.f;
+                const float s_dn = (-ld[1]) >= 0.f ? 1.f : 0.f;
+                const float w1 = dmax(nm_l1[0]*ld[0] + nm_l1[1]*ld[1] + nm_l1[2]*ld[2], c254[0]) * s_up;
+                const float w2 = dmax(nm_l2[0]*ld[0] + nm_l2[1]*ld[1] + nm_l2[2]*ld[2], c254[0]) * s_dn;
+                for (int k = 0; k < 3; ++k) {
+                    d1[k] += lc[k] * w1; d2[k] += lc[k] * w2;
+                    s1[k] += ls[k] * s_up; s2[k] += ls[k] * s_dn;
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                nm_o8[k]  = c203[k] * d1[k];
+                nm_o9[k]  = c203[k] * d2[k];
+                nm_o10[k] = c205[k] * s1[k];
+                nm_o11[k] = c205[k] * s2[k];
+            }
+        }
         return true;
     }
 
     inline void eval(u32 vid, float* out, int pack_mode = 0) const {
         const u32 off0 = vid * 8u;
-        const float px = std::bit_cast<float>(vf0.load(off0 + 0));
-        const float py = std::bit_cast<float>(vf0.load(off0 + 1));
-        const float pz = std::bit_cast<float>(vf0.load(off0 + 2));
+        u32 w0, w1, w2, w3 = 0, w4 = 0, w5, w6, w7;
+        if (vf0.is_bswap32 && off0 + 8u <= vf0.size_words) {
+            const u32* p = vf0.base_words + off0;
+            w0 = __builtin_bswap32(p[0]); w1 = __builtin_bswap32(p[1]); w2 = __builtin_bswap32(p[2]);
+            if (!static_mesh) { w3 = __builtin_bswap32(p[3]); w4 = __builtin_bswap32(p[4]); }
+            w5 = __builtin_bswap32(p[5]); w6 = __builtin_bswap32(p[6]); w7 = __builtin_bswap32(p[7]);
+        } else {
+            w0 = vf0.load(off0 + 0); w1 = vf0.load(off0 + 1); w2 = vf0.load(off0 + 2);
+            if (!static_mesh) { w3 = vf0.load(off0 + 3); w4 = vf0.load(off0 + 4); }
+            w5 = vf0.load(off0 + 5); w6 = vf0.load(off0 + 6); w7 = vf0.load(off0 + 7);
+        }
+        const float px = std::bit_cast<float>(w0);
+        const float py = std::bit_cast<float>(w1);
+        const float pz = std::bit_cast<float>(w2);
         float nrm[3];
-        unpack_s2_10_10_10(vf0.load(off0 + 5), nrm);
+        unpack_s2_10_10_10(w5, nrm);
         float vcol[4];
-        unpack_u8_8_8_8_norm_bgra(vf0.load(off0 + 6), vcol);
-        const u32 uv_raw = vf0.load(off0 + 7);
+        unpack_u8_8_8_8_norm_bgra(w6, vcol);
+        const u32 uv_raw = w7;
         const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
         const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
 
@@ -301,9 +361,9 @@ struct NativeVSUber {
             std::memcpy(m2, c6, 16);
         } else {
             float w[3];
-            unpack_u2_10_10_10(vf0.load(off0 + 3), w);
+            unpack_u2_10_10_10(w3, w);
             int bi[4];
-            unpack_u8_8_8_8_int(vf0.load(off0 + 4), bi);
+            unpack_u8_8_8_8_int(w4, bi);
             const float w3 = c255[3] - w[0] - w[1] - w[2];
             const int a3 = bi[3] * bone_stride;
             const int a2 = bi[2] * bone_stride;
@@ -387,6 +447,23 @@ struct NativeVSUber {
             const float bx = m0[0] * bin_in[0] + m0[1] * bin_in[1] + m0[2] * bin_in[2];
             const float by = m1[0] * bin_in[0] + m1[1] * bin_in[1] + m1[2] * bin_in[2];
             const float bz = m2[0] * bin_in[0] + m2[1] * bin_in[1] + m2[2] * bin_in[2];
+            auto to_ts = [&](float vx_, float vy_, float vz_, float dst[3]) {
+                const float ax = vx_*tx + vy_*ty + vz_*tz;
+                const float ay = vx_*bx + vy_*by + vz_*bz;
+                const float az = vx_*r5x + vy_*r5y + vz_*r5z;
+                const float inv = drsq(ax*ax + ay*ay + az*az);
+                dst[0] = ax * inv; dst[1] = ay * inv; dst[2] = az * inv;
+            };
+            if (nm_const_lights) {
+                to_ts(-nm_l1[0], -nm_l1[1], -nm_l1[2], o3);
+                to_ts(-nm_l2[0], -nm_l2[1], -nm_l2[2], o4);
+                float v_ts[3];
+                to_ts(r16x, r16y, r16z, v_ts);
+                r16x = v_ts[0]; r16y = v_ts[1]; r16z = v_ts[2];
+                for (int k = 0; k < 3; ++k) {
+                    o8[k] = nm_o8[k]; o9[k] = nm_o9[k]; o10[k] = nm_o10[k]; o11[k] = nm_o11[k];
+                }
+            } else {
             // b0 == true: accumulate 2 dominant hemisphere lights + tangent-space transform
             float up_dir[3]{0.f, 0.f, 0.f}, dn_dir[3]{0.f, 0.f, 0.f};
             float up_w = 0.f, dn_w = 0.f;
@@ -471,14 +548,6 @@ struct NativeVSUber {
                     s2[k] += ls[k] * s_dn * att2;
                 }
             }
-            // Transform -l1, -l2, view to tangent space (T=r11, B=r4, N=r5) -> note output order (T, B, N)
-            auto to_ts = [&](float vx_, float vy_, float vz_, float dst[3]) {
-                const float ax = vx_*tx + vy_*ty + vz_*tz;
-                const float ay = vx_*bx + vy_*by + vz_*bz;
-                const float az = vx_*r5x + vy_*r5y + vz_*r5z;
-                const float inv = drsq(ax*ax + ay*ay + az*az);
-                dst[0] = ax * inv; dst[1] = ay * inv; dst[2] = az * inv;
-            };
             to_ts(-l1[0], -l1[1], -l1[2], o3);
             to_ts(-l2[0], -l2[1], -l2[2], o4);
             float v_ts[3];
@@ -490,6 +559,7 @@ struct NativeVSUber {
                 o10[k] = c205[k] * s1[k];
                 o11[k] = c205[k] * s2[k];
             }
+            }
         } else {
             // b0 == false: direct per-vertex Blinn-Phong diffuse (o8) and specular (o10)
             float dif[3]{0.f, 0.f, 0.f}, spc[3]{0.f, 0.f, 0.f};
@@ -498,14 +568,15 @@ struct NativeVSUber {
                 const float* ld = vc.c(212 + aL);
                 const float* lc = vc.c(216 + aL);
                 const float* ls = vc.c(220 + aL);
-                const float hx = r16x - ld[0], hy = r16y - ld[1], hz = r16z - ld[2];
-                const float inv_h = drsq(hx*hx + hy*hy + hz*hz);
                 const float ndl = dmax(-(r5x*ld[0] + r5y*ld[1] + r5z*ld[2]), c254[0]);
-                const float ndh = dmax((hx*r5x + hy*r5y + hz*r5z) * inv_h, c254[0]);
-                const float sp = std::exp2(std::log2(std::fabs(ndh)) * c205[3]);
-                for (int k = 0; k < 3; ++k) {
-                    dif[k] += lc[k] * ndl;
-                    spc[k] += ls[k] * sp;
+                dif[0] += lc[0] * ndl; dif[1] += lc[1] * ndl; dif[2] += lc[2] * ndl;
+                if (has_spec && (ls[0] != 0.f || ls[1] != 0.f || ls[2] != 0.f)) {
+                    const float hx = r16x - ld[0], hy = r16y - ld[1], hz = r16z - ld[2];
+                    const float ndh = dmax((hx*r5x + hy*r5y + hz*r5z) * drsq(hx*hx + hy*hy + hz*hz), c254[0]);
+                    if (ndh > 0.f) {
+                        const float sp = std::exp2(std::log2(ndh) * c205[3]);
+                        spc[0] += ls[0] * sp; spc[1] += ls[1] * sp; spc[2] += ls[2] * sp;
+                    }
                 }
             }
             for (u32 it = 0; it < i1_count; ++it) {
@@ -521,13 +592,15 @@ struct NativeVSUber {
                 const float att = dsat(c255[3] - (dist - lc[3]) / (lp[3] - lc[3]));
                 const float att2 = att * att;
                 const float ndl = dmax(-(ndx*r5x + ndy*r5y + ndz*r5z), c254[0]);
-                const float hx = r16x - ndx, hy = r16y - ndy, hz = r16z - ndz;
-                const float inv_h = drsq(hx*hx + hy*hy + hz*hz);
-                const float ndh = dmax((hx*r5x + hy*r5y + hz*r5z) * inv_h, c254[0]);
-                const float sp = std::exp2(std::log2(std::fabs(ndh)) * c205[3]);
-                for (int k = 0; k < 3; ++k) {
-                    dif[k] += lc[k] * att2 * ndl;
-                    spc[k] += ls[k] * sp * att2;
+                const float d_w = att2 * ndl;
+                dif[0] += lc[0] * d_w; dif[1] += lc[1] * d_w; dif[2] += lc[2] * d_w;
+                if (has_spec && att2 > 0.f && (ls[0] != 0.f || ls[1] != 0.f || ls[2] != 0.f)) {
+                    const float hx = r16x - ndx, hy = r16y - ndy, hz = r16z - ndz;
+                    const float ndh = dmax((hx*r5x + hy*r5y + hz*r5z) * drsq(hx*hx + hy*hy + hz*hz), c254[0]);
+                    if (ndh > 0.f) {
+                        const float sp_w = std::exp2(std::log2(ndh) * c205[3]) * att2;
+                        spc[0] += ls[0] * sp_w; spc[1] += ls[1] * sp_w; spc[2] += ls[2] * sp_w;
+                    }
                 }
             }
             for (int k = 0; k < 3; ++k) {
@@ -542,6 +615,16 @@ struct NativeVSUber {
             out[4] = u + c198[0]; out[5] = v + c198[1]; out[6] = vcol[3]; out[7] = r12[3];
             out[8]  = r12[0] + o8[0]; out[9]  = r12[1] + o8[1]; out[10] = r12[2] + o8[2]; out[11] = 0.f;
             out[12] = o10[0] + r13[0]; out[13] = o10[1] + r13[1]; out[14] = o10[2] + r13[2]; out[15] = 0.f;
+            return;
+        }
+        if (pack_mode == 3) {
+            // Compact normal-mapped uber (6 vec4s = 96 B/vert; GLSL VS computes euv from a_pos & uv1 from uv0 + u_uvoff!)
+            out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
+            out[4] = r16x; out[5] = r16y; out[6] = r16z; out[7] = vcol[3];
+            out[8] = o3[0]; out[9] = o3[1]; out[10] = o3[2]; out[11] = r12[3];
+            out[12] = o4[0]; out[13] = o4[1]; out[14] = o4[2]; out[15] = u + c198[0];
+            out[16] = r12[0]; out[17] = r12[1]; out[18] = r12[2]; out[19] = v + c198[1];
+            out[20] = r13[0]; out[21] = r13[1]; out[22] = r13[2]; out[23] = 0.f;
             return;
         }
         const float inv_w = 1.f / opw;
@@ -599,6 +682,20 @@ struct NativeVSEnv {
         c255 = vc.c(255);
         has_fog = (c11[0] != 0.f);
         return true;
+    }
+
+    inline void eval_pos(u32 vid, float* out) const {
+        const u32 off0 = vid * 8u;
+        const float px = std::bit_cast<float>(vf0.load(off0 + 0));
+        const float py = std::bit_cast<float>(vf0.load(off0 + 1));
+        const float pz = std::bit_cast<float>(vf0.load(off0 + 2));
+        const float wx = c4[0]*px + c4[1]*py + c4[2]*pz + c4[3];
+        const float wy = c5[0]*px + c5[1]*py + c5[2]*pz + c5[3];
+        const float wz = c6[0]*px + c6[1]*py + c6[2]*pz + c6[3];
+        out[0] = c0[0]*wx + c0[1]*wy + c0[2]*wz + c0[3];
+        out[1] = c1[0]*wx + c1[1]*wy + c1[2]*wz + c1[3];
+        out[2] = c2[0]*wx + c2[1]*wy + c2[2]*wz + c2[3];
+        out[3] = c3[0]*wx + c3[1]*wy + c3[2]*wz + c3[3];
     }
 
     inline void eval(u32 vid, float* out, int pack_mode = 0) const {
@@ -687,6 +784,14 @@ struct NativeVSEnv {
             fog = dmin(f0, f1);
         }
 
+        if (pack_mode == 1) {
+            // Compact 4 vec4s = 16 floats
+            out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
+            out[4] = o0x; out[5] = o0y; out[6] = r1x; out[7] = r1y;
+            out[8] = o2x; out[9] = o2y; out[10] = r1z; out[11] = r1w;
+            out[12] = te; out[13] = be; out[14] = ne; out[15] = fog;
+            return;
+        }
         // Pack pos + o0..o5 (7 * 4 = 28 floats)
         std::memset(out, 0, 28 * sizeof(float));
         out[0] = opx; out[1] = opy; out[2] = opz; out[3] = opw;
