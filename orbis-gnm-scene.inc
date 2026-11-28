@@ -775,7 +775,7 @@ static void ensure_init() {
             "varying vec4 v_view;\n"
             "varying vec4 v_refl;\n"
             "void main(){\n"
-            "  gl_Position = a_pos;\n"
+            "  gl_Position = vec4(a_pos.x, a_pos.y, a_pos.w - 2.0*a_pos.z, a_pos.w);\n"
             "  v_uv01 = a_uv01;\n"
             "  v_view = a_view;\n"
             "  v_refl = a_refl;\n"
@@ -2219,6 +2219,14 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         glUniform4fv(u_water_c1, 1, c1);
         glUniform4fv(u_water_c234, 1, c234);
         glUniform4fv(u_water_c255, 1, c255);
+        static bool water_logged = false;
+        if (!water_logged) {
+            water_logged = true;
+            const auto tf5 = register_file.GetTextureFetch(5);
+            trace("OTOMEDIUS WATER DRAW refl_bound=%d refl_addr=%08x tf5_addr=%08x c1=%.2f,%.2f,%.2f,%.2f c234=%.2f,%.2f,%.2f",
+                  tex5 == refl_color_tex ? 1 : 0, refl_resolved_addr, tf5.base_address << 12,
+                  c1[0], c1[1], c1[2], c1[3], c2[0], c3[0], c4[0]);
+        }
     }
 
     draw_interleaved_f4(prog, gpu_vtx_buf, unique_count, 1u + n_varyings, gpu_idx_buf, out_indices);
