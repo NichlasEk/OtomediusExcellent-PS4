@@ -60,6 +60,13 @@ bool resolve_color_surface() {
     if (control.copy_src_select < 4) color.value = xenos_registers[static_cast<u32>(targets[control.copy_src_select])];
     const auto depth = xenos_reg<reg::RB_DEPTH_INFO>();
     const bool is_depth = control.copy_src_select == 4;
+    const u32 address = xenos_registers[static_cast<u32>(Register::RB_COPY_DEST_BASE)];
+#ifdef OTOMEDIUS_GNM
+    if (gnm_scene::scene_drawn_this_frame && !is_depth && control.copy_src_select == 0 && color.color_base == 0) {
+        if (!gnm_scene::scene_resolved_addr) gnm_scene::scene_resolved_addr = address;
+    }
+    return true;
+#endif
     if (control.copy_src_select > 4 || static_cast<u32>(control.copy_command) > 1 ||
         surface.msaa_samples != MSAASamples::k1X || static_cast<u32>(control.copy_sample_select) ||
         (!is_depth && (color.color_format != ColorRenderTargetFormat::k_8_8_8_8 ||
@@ -72,13 +79,6 @@ bool resolve_color_surface() {
     if (rect.right > pitch.copy_dest_pitch || rect.bottom > pitch.copy_dest_height ||
         rect.right > surface.surface_pitch) return false;
     const u32 rows = (rect.bottom + 31u) & ~31u;
-    const u32 address = xenos_registers[static_cast<u32>(Register::RB_COPY_DEST_BASE)];
-#ifdef OTOMEDIUS_GNM
-    if (gnm_scene::scene_drawn_this_frame && !is_depth && control.copy_src_select == 0 && color.color_base == 0) {
-        if (!gnm_scene::scene_resolved_addr) gnm_scene::scene_resolved_addr = address;
-    }
-    return true;
-#endif
     u8* target = gpu_memory(address, stride * rows * 4);
     if (!target) return false;
     const u32 color_clear = xenos_registers[static_cast<u32>(Register::RB_COLOR_CLEAR)];

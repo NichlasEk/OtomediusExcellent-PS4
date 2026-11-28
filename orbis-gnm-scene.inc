@@ -1175,6 +1175,22 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     static u32 program[65536];
     std::optional<rex::gpu::ShaderInterpreter> vs_interp;
     if (native_vs == NativeVS::None) {
+        static u64 dumped_vs[8]{};
+        static unsigned dumped_n = 0;
+        if (count >= 300 && dumped_n < 8) {
+            bool seen = false;
+            for (unsigned d = 0; d < dumped_n; ++d) if (dumped_vs[d] == vs_hash) { seen = true; break; }
+            if (!seen) {
+                dumped_vs[dumped_n++] = vs_hash;
+                char path[128];
+                std::snprintf(path, sizeof(path), "/otosave/vs_%016llx.bin", static_cast<unsigned long long>(vs_hash));
+                const int fd = sceKernelOpen(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+                if (fd >= 0) {
+                    sceKernelWrite(fd, xenos_shaders[0].code, xenos_shaders[0].words * 4);
+                    sceKernelClose(fd);
+                }
+            }
+        }
         for (u32 w = 0; w < xenos_shaders[0].words; ++w)
             program[w] = read_word(xenos_shaders[0].code + 4 * w);
         vs_interp.emplace(register_file, [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
