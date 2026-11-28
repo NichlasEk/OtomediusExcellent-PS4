@@ -143,9 +143,9 @@ unsigned register_main_imp(const char* name) {
     const unsigned idx = main_imp_slot_count.fetch_add(1, std::memory_order_relaxed);
     if (idx < kMaxMainImpSlots) {
         main_imp_slots[idx].name = name;
-        return idx;
+        return idx + 1;
     }
-    return kMaxMainImpSlots;
+    return kMaxMainImpSlots + 1;
 }
 u8* guest_base;
 struct HeapRegion {
@@ -487,17 +487,24 @@ void object_name(u32 attributes, char (&name)[128]) {
 
 // Each import site identifies itself on first use. Hot polling imports can
 // execute thousands of times per frame and console I/O serializes the workers.
-void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen, unsigned slot) {
+void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen, std::atomic<unsigned>& slot_ref) {
     const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
     if (ctx.r13.u32 == pcr_address) {
         main_imp_calls.fetch_add(1, std::memory_order_relaxed);
-        if (slot < kMaxMainImpSlots) main_imp_slots[slot].count.fetch_add(1, std::memory_order_relaxed);
+        unsigned slot = slot_ref.load(std::memory_order_relaxed);
+        if (!slot) {
+            slot = register_main_imp(name);
+            unsigned expected = 0;
+            if (!slot_ref.compare_exchange_strong(expected, slot, std::memory_order_relaxed)) slot = expected;
+        }
+        if (slot > 0 && slot <= kMaxMainImpSlots)
+            main_imp_slots[slot - 1].count.fetch_add(1, std::memory_order_relaxed);
     }
     if (count <= 57 || (!seen.load(std::memory_order_relaxed) &&
                         !seen.exchange(true, std::memory_order_relaxed)))
         trace("OTOMEDIUS IMPORT %02u %s lr=%08x\n", count, name, u32(ctx.lr));
 }
-#define reached(name, ctx) do { static std::atomic<bool> seen{}; static const unsigned imp_slot = register_main_imp(name); record_import(name, ctx, seen, imp_slot); } while (false)
+#define reached(name, ctx) do { static std::atomic<bool> seen{}; static std::atomic<unsigned> imp_slot{0}; record_import(name, ctx, seen, imp_slot); } while (false)
 
 [[noreturn]] void unbound(const char* name, const PPCContext& ctx) {
     stop(name, 1, u32(ctx.lr));
