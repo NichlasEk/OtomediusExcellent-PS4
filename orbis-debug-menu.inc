@@ -155,14 +155,21 @@ static void render_overlay(GLuint prog_sprite, GLint u_sprite_alpha, GLuint spri
     const unsigned fps10 = ::debug_menu::last_fps_x10.load(std::memory_order_relaxed);
     const unsigned gl10 = ::debug_menu::last_gl_x10.load(std::memory_order_relaxed);
     const unsigned drw = ::debug_menu::last_draws.load(std::memory_order_relaxed);
+    const int ds = ::debug_menu::dev_shield.load(std::memory_order_relaxed);
 
     if (fps_on) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%u.%u FPS  GL %u.%uMS  DRW %u",
-                      fps10 / 10u, fps10 % 10u, gl10 / 10u, gl10 % 10u, drw);
+        char buf[80];
+        if (ds > 0) {
+            std::snprintf(buf, sizeof(buf), "[SHIELD:%s] %u.%u FPS  GL %u.%uMS  DRW %u",
+                          ds == 2 ? "NOHIT" : "NODEATH",
+                          fps10 / 10u, fps10 % 10u, gl10 / 10u, gl10 % 10u, drw);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%u.%u FPS  GL %u.%uMS  DRW %u",
+                          fps10 / 10u, fps10 % 10u, gl10 / 10u, gl10 % 10u, drw);
+        }
         const float w = float(std::strlen(buf)) * 12.f + 16.f;
         qb.rect(1268.f - w, 10.f, 1268.f, 34.f, 0.f, 0.f, 0.f, 0.65f);
-        const float fr = fps10 >= 550u ? 0.3f : fps10 >= 300u ? 1.f : 1.f;
+        const float fr = fps10 >= 550u ? 0.3f : 1.f;
         const float fg = fps10 >= 550u ? 1.f  : fps10 >= 300u ? 0.85f : 0.3f;
         const float fb = fps10 >= 550u ? 0.4f : 0.2f;
         qb.text(1268.f - w + 8.f, 15.f, 2.f, buf, fr, fg, fb, 1.f);
@@ -170,24 +177,30 @@ static void render_overlay(GLuint prog_sprite, GLint u_sprite_alpha, GLuint spri
 
     if (is_open) {
         const int cur = ::debug_menu::cursor.load(std::memory_order_relaxed);
+        const int ps = ::debug_menu::power_shot.load(std::memory_order_relaxed);
+        const bool kd = ::debug_menu::konami_debug.load(std::memory_order_relaxed);
         const int rm = ::debug_menu::refl_mode.load(std::memory_order_relaxed);
         const bool qnd = ::debug_menu::quad_no_depth.load(std::memory_order_relaxed);
+        const char* ds_str = ds == 0 ? "OFF" : ds == 1 ? "NO DEATH" : "NO HIT";
         const char* rm_str = rm == 0 ? "60HZ" : rm == 1 ? "30HZ" : rm == 2 ? "15HZ" : "OFF";
 
-        qb.rect(24.f, 24.f, 540.f, 210.f, 0.04f, 0.06f, 0.12f, 0.85f);
-        qb.rect(24.f, 24.f, 540.f, 52.f, 0.12f, 0.25f, 0.48f, 0.92f);
+        qb.rect(24.f, 24.f, 560.f, 296.f, 0.04f, 0.06f, 0.12f, 0.88f);
+        qb.rect(24.f, 24.f, 560.f, 52.f, 0.12f, 0.25f, 0.48f, 0.94f);
         qb.text(36.f, 31.f, 2.f, "OTOMEDIUS DEBUG MENU (L3+R3)", 1.f, 1.f, 1.f, 1.f);
 
-        char lines[4][64];
-        std::snprintf(lines[0], sizeof(lines[0]), "WATER REFL   : %s", rm_str);
-        std::snprintf(lines[1], sizeof(lines[1]), "BULLET DEPTH : %s", qnd ? "NO DEPTH" : "NORMAL");
-        std::snprintf(lines[2], sizeof(lines[2]), "FPS COUNTER  : %s", fps_on ? "ON" : "OFF");
-        std::snprintf(lines[3], sizeof(lines[3]), "CLOSE MENU");
+        char lines[7][64];
+        std::snprintf(lines[0], sizeof(lines[0]), "DEV-SHIELD   : %s", ds_str);
+        std::snprintf(lines[1], sizeof(lines[1]), "POWER SHOT   : LV%d", ps);
+        std::snprintf(lines[2], sizeof(lines[2]), "DEBUG MODE   : %s", kd ? "ON" : "OFF");
+        std::snprintf(lines[3], sizeof(lines[3]), "WATER REFL   : %s", rm_str);
+        std::snprintf(lines[4], sizeof(lines[4]), "BULLET DEPTH : %s", qnd ? "NO DEPTH" : "NORMAL");
+        std::snprintf(lines[5], sizeof(lines[5]), "FPS COUNTER  : %s", fps_on ? "ON" : "OFF");
+        std::snprintf(lines[6], sizeof(lines[6]), "CLOSE MENU");
 
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const float y = 66.f + float(i) * 28.f;
             if (i == cur) {
-                qb.rect(32.f, y - 3.f, 532.f, y + 19.f, 0.22f, 0.38f, 0.65f, 0.85f);
+                qb.rect(32.f, y - 3.f, 552.f, y + 19.f, 0.22f, 0.38f, 0.65f, 0.85f);
                 qb.text(38.f, y, 2.f, ">", 1.f, 0.92f, 0.3f, 1.f);
             }
             const float r = (i == cur) ? 1.f : 0.85f;
@@ -195,7 +208,7 @@ static void render_overlay(GLuint prog_sprite, GLint u_sprite_alpha, GLuint spri
             const float b = (i == cur) ? 0.4f : 0.95f;
             qb.text(56.f, y, 2.f, lines[i], r, g, b, 1.f);
         }
-        qb.text(36.f, 184.f, 2.f, "DPAD:MOVE  L/R OR A:CHANGE  B:EXIT", 0.6f, 0.75f, 0.9f, 1.f);
+        qb.text(36.f, 268.f, 2.f, "DPAD:MOVE  L/R OR A:CHANGE  B:EXIT", 0.6f, 0.75f, 0.9f, 1.f);
     }
 
     if (!qb.nq) return;
