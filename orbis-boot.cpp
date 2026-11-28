@@ -2871,6 +2871,9 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
             case PM4_COND_WRITE:
             case PM4_WAIT_REG_MEM: {
                 const bool conditional = opcode == PM4_COND_WRITE;
+#ifdef OTOMEDIUS_GNM
+                const u64 wt0 = (!conditional && gnm_scene::prof.enabled) ? sceKernelGetProcessTime() : 0;
+#endif
                 if (payload != (conditional ? 6u : 5u)) stop("invalid Xenos wait packet");
                 const u32 info = stream.word(1);
                 const u32 address = stream.word(2);
@@ -2910,7 +2913,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                         }
                     } else if (!matched[info & 7]) {
                         if (xenos_display_enabled && sceKernelGetProcessTime() < deadline) {
-                            sceKernelUsleep(250);
+                            sceKernelUsleep(50);
                             continue;
                         }
                         trace("OTOMEDIUS XENOS WAIT info=%08x address=%08x value=%08x reference=%08x mask=%08x\n",
@@ -2919,6 +2922,9 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                     }
                     break;
                 }
+#ifdef OTOMEDIUS_GNM
+                if (!conditional && gnm_scene::prof.enabled) gnm_scene::prof.wait_us += sceKernelGetProcessTime() - wt0;
+#endif
                 break;
             }
             case PM4_INDIRECT_BUFFER:
@@ -2958,7 +2964,13 @@ void* run_xenos_ring(void*) {
             const u8* ring_data = xenos_ring.data;
             guard.release();
             u32 budget = 0x40000;
+#ifdef OTOMEDIUS_GNM
+            const u64 rt0 = gnm_scene::prof.enabled ? sceKernelGetProcessTime() : 0;
+#endif
             execute_xenos_stream({ring_data, start, mask, pending}, 0, budget);
+#ifdef OTOMEDIUS_GNM
+            if (gnm_scene::prof.enabled) gnm_scene::prof.ring_us += sceKernelGetProcessTime() - rt0;
+#endif
             guard.acquire();
             xenos_ring.read = end;
             write_xenos_register(static_cast<u32>(rex::xenos::Register::CP_RB_RPTR), end);

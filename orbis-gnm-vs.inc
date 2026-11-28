@@ -87,6 +87,41 @@ struct VSConsts {
     }
 };
 
+static inline void blend_bones(const VSConsts& vc, int bone_stride, const int bi[4],
+                               float w0, float w1, float w2, float w3,
+                               float m0[4], float m1[4], float m2[4]) {
+    const int a0 = bi[0] * bone_stride;
+    const float* b0 = vc.c(4 + a0);
+    const float* b1 = vc.c(5 + a0);
+    const float* b2 = vc.c(6 + a0);
+    if (w1 == 0.f && w2 == 0.f && w3 == 0.f) {
+        if (w0 == 1.f) {
+            std::memcpy(m0, b0, 16);
+            std::memcpy(m1, b1, 16);
+            std::memcpy(m2, b2, 16);
+        } else {
+            for (int k = 0; k < 4; ++k) { m0[k] = b0[k] * w0; m1[k] = b1[k] * w0; m2[k] = b2[k] * w0; }
+        }
+        return;
+    }
+    for (int k = 0; k < 4; ++k) { m0[k] = b0[k] * w0; m1[k] = b1[k] * w0; m2[k] = b2[k] * w0; }
+    if (w1 != 0.f) {
+        const int a1 = bi[1] * bone_stride;
+        const float *p0 = vc.c(4 + a1), *p1 = vc.c(5 + a1), *p2 = vc.c(6 + a1);
+        for (int k = 0; k < 4; ++k) { m0[k] += p0[k] * w1; m1[k] += p1[k] * w1; m2[k] += p2[k] * w1; }
+    }
+    if (w2 != 0.f) {
+        const int a2 = bi[2] * bone_stride;
+        const float *p0 = vc.c(4 + a2), *p1 = vc.c(5 + a2), *p2 = vc.c(6 + a2);
+        for (int k = 0; k < 4; ++k) { m0[k] += p0[k] * w2; m1[k] += p1[k] * w2; m2[k] += p2[k] * w2; }
+    }
+    if (w3 != 0.f) {
+        const int a3 = bi[3] * bone_stride;
+        const float *p0 = vc.c(4 + a3), *p1 = vc.c(5 + a3), *p2 = vc.c(6 + a3);
+        for (int k = 0; k < 4; ++k) { m0[k] += p0[k] * w3; m1[k] += p1[k] * w3; m2[k] += p2[k] * w3; }
+    }
+}
+
 // 1. vs=8a1c9e502f5da0e5 (Stage 1 depth / toon outline prepass, 37 ucode instrs)
 struct NativeVSDepth {
     VStream vf0;
@@ -104,34 +139,29 @@ struct NativeVSDepth {
 
     inline void eval(u32 vid, float* out_pos) const {
         const u32 off = vid * 8u;
-        const float px = std::bit_cast<float>(vf0.load(off + 0));
-        const float py = std::bit_cast<float>(vf0.load(off + 1));
-        const float pz = std::bit_cast<float>(vf0.load(off + 2));
+        u32 rw0, rw1, rw2, rw3, rw4, rw5;
+        if (vf0.is_bswap32 && off + 6u <= vf0.size_words) {
+            const u32* p = vf0.base_words + off;
+            rw0 = __builtin_bswap32(p[0]); rw1 = __builtin_bswap32(p[1]); rw2 = __builtin_bswap32(p[2]);
+            rw3 = __builtin_bswap32(p[3]); rw4 = __builtin_bswap32(p[4]); rw5 = __builtin_bswap32(p[5]);
+        } else {
+            rw0 = vf0.load(off + 0); rw1 = vf0.load(off + 1); rw2 = vf0.load(off + 2);
+            rw3 = vf0.load(off + 3); rw4 = vf0.load(off + 4); rw5 = vf0.load(off + 5);
+        }
+        const float px = std::bit_cast<float>(rw0);
+        const float py = std::bit_cast<float>(rw1);
+        const float pz = std::bit_cast<float>(rw2);
         float w[3];
-        unpack_u2_10_10_10(vf0.load(off + 3), w);
+        unpack_u2_10_10_10(rw3, w);
         int bi[4];
-        unpack_u8_8_8_8_int(vf0.load(off + 4), bi);
+        unpack_u8_8_8_8_int(rw4, bi);
         float n[3];
-        unpack_s2_10_10_10(vf0.load(off + 5), n);
+        unpack_s2_10_10_10(rw5, n);
 
         // w3 = 1 - w0 - w1 - w2 (via c255.y * (1 - w0 - w1 - w2))
         const float w3 = c255[1] * (c255[1] - w[0] - w[1] - w[2]);
-        const int a3 = bi[3] * bone_stride;
-        const int a2 = bi[2] * bone_stride;
-        const int a1 = bi[1] * bone_stride;
-        const int a0 = bi[0] * bone_stride;
-
-        const float* m0_3 = vc.c(4 + a3); const float* m1_3 = vc.c(5 + a3); const float* m2_3 = vc.c(6 + a3);
-        const float* m0_2 = vc.c(4 + a2); const float* m1_2 = vc.c(5 + a2); const float* m2_2 = vc.c(6 + a2);
-        const float* m0_1 = vc.c(4 + a1); const float* m1_1 = vc.c(5 + a1); const float* m2_1 = vc.c(6 + a1);
-        const float* m0_0 = vc.c(4 + a0); const float* m1_0 = vc.c(5 + a0); const float* m2_0 = vc.c(6 + a0);
-
         float r0[4], r1[4], r2[4];
-        for (int k = 0; k < 4; ++k) {
-            r0[k] = m0_3[k] * w3 + m0_2[k] * w[2] + m0_1[k] * w[1] + m0_0[k] * w[0];
-            r1[k] = m1_3[k] * w3 + m1_2[k] * w[2] + m1_1[k] * w[1] + m1_0[k] * w[0];
-            r2[k] = m2_3[k] * w3 + m2_2[k] * w[2] + m2_1[k] * w[1] + m2_0[k] * w[0];
-        }
+        blend_bones(vc, bone_stride, bi, w[0], w[1], w[2], w3, r0, r1, r2);
 
         const float sx = r0[0] * px + r0[1] * py + r0[2] * pz + r0[3];
         const float sy = r1[0] * px + r1[1] * py + r1[2] * pz + r1[3];
@@ -354,30 +384,16 @@ struct NativeVSUber {
         const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
 
         // Skinning matrix rows m0 (r8), m1 (r1), m2 (r0 in xyzw = c6)
-        float m0[4], m1[4], m2[4];
-        if (static_mesh) {
-            std::memcpy(m0, c4, 16);
-            std::memcpy(m1, c5, 16);
-            std::memcpy(m2, c6, 16);
-        } else {
+        float m0_buf[4], m1_buf[4], m2_buf[4];
+        const float *m0 = c4, *m1 = c5, *m2 = c6;
+        if (!static_mesh) {
             float w[3];
             unpack_u2_10_10_10(w3, w);
             int bi[4];
             unpack_u8_8_8_8_int(w4, bi);
-            const float w3 = c255[3] - w[0] - w[1] - w[2];
-            const int a3 = bi[3] * bone_stride;
-            const int a2 = bi[2] * bone_stride;
-            const int a1 = bi[1] * bone_stride;
-            const int a0 = bi[0] * bone_stride;
-            const float* b0_3 = vc.c(4 + a3); const float* b1_3 = vc.c(5 + a3); const float* b2_3 = vc.c(6 + a3);
-            const float* b0_2 = vc.c(4 + a2); const float* b1_2 = vc.c(5 + a2); const float* b2_2 = vc.c(6 + a2);
-            const float* b0_1 = vc.c(4 + a1); const float* b1_1 = vc.c(5 + a1); const float* b2_1 = vc.c(6 + a1);
-            const float* b0_0 = vc.c(4 + a0); const float* b1_0 = vc.c(5 + a0); const float* b2_0 = vc.c(6 + a0);
-            for (int k = 0; k < 4; ++k) {
-                m0[k] = b0_3[k] * w3 + b0_2[k] * w[2] + b0_1[k] * w[1] + b0_0[k] * w[0];
-                m1[k] = b1_3[k] * w3 + b1_2[k] * w[2] + b1_1[k] * w[1] + b1_0[k] * w[0];
-                m2[k] = b2_3[k] * w3 + b2_2[k] * w[2] + b2_1[k] * w[1] + b2_0[k] * w[0];
-            }
+            const float wb3 = c255[3] - w[0] - w[1] - w[2];
+            blend_bones(vc, bone_stride, bi, w[0], w[1], w[2], wb3, m0_buf, m1_buf, m2_buf);
+            m0 = m0_buf; m1 = m1_buf; m2 = m2_buf;
         }
 
         // World position r6.xyz

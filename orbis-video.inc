@@ -6,6 +6,8 @@ extern bool scene_drawn_this_frame;
 extern bool presenting_on_gpu;
 extern u32 scene_resolved_addr;
 void end_frame();
+bool prof_is_enabled();
+void prof_add_swap_us(u64 us);
 } // namespace gnm_scene
 #endif
 
@@ -128,7 +130,9 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
 
 #ifdef OTOMEDIUS_GNM
     if (gnm_scene::presenting_on_gpu) {
+        const u64 st0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
         if (cordial_gl_present()) stop("Orbis GNM/GL GPU scene present failed");
+        if (gnm_scene::prof_is_enabled()) gnm_scene::prof_add_swap_us(sceKernelGetProcessTime() - st0);
         gnm_scene::end_frame();
         ++scanout.frame;
         if (scanout.frame <= 3 || !(scanout.frame % 60)) {
