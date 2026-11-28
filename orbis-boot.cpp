@@ -124,6 +124,7 @@ constexpr u32 audio_stack = 0x10000;
 constexpr u32 audio_clients_count = 4;
 static_assert(worker_base + worker_capacity * worker_stride <= interrupt_base);
 
+std::atomic<u64> guest_sleep_us{0};
 u8* guest_base;
 struct HeapRegion {
     u32 address;
@@ -2215,9 +2216,11 @@ REX_EXTERN(__imp__KeDelayExecutionThread) {
     timespec delay{static_cast<time_t>(ticks / 10'000'000), static_cast<long>((ticks % 10'000'000) * 100)};
     reached("KeDelayExecutionThread", ctx);
     if (ticks) {
+        const u64 st0 = sceKernelGetProcessTime();
         while (nanosleep(&delay, &delay)) {
             if (errno != EINTR) unbound("guest thread delay failed", ctx);
         }
+        guest_sleep_us.fetch_add(sceKernelGetProcessTime() - st0, std::memory_order_relaxed);
     } else {
         sceKernelUsleep(0);
     }
@@ -2976,7 +2979,13 @@ void* run_xenos_ring(void*) {
     constexpr u32 reg = static_cast<u32>(rex::xenos::Register::CP_RB_WPTR);
     KernelLock guard;
     for (;;) {
+#ifdef OTOMEDIUS_GNM
+        const u64 it0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
+#endif
         while (!xenos_ring.data || xenos_ring.read == xenos_registers[reg]) guard.wait();
+#ifdef OTOMEDIUS_GNM
+        if (it0) gnm_scene::prof_add_idle_us(sceKernelGetProcessTime() - it0);
+#endif
         xenos_executing = true;
         const u32 mask = xenos_ring.words - 1;
         while (xenos_ring.read != xenos_registers[reg]) {
@@ -3006,7 +3015,13 @@ void* run_xenos_ring(void*) {
         if (xenos_pending_interrupts) {
             const u32 pending = xenos_pending_interrupts;
             xenos_pending_interrupts = 0;
+#ifdef OTOMEDIUS_GNM
+            const u64 qt0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
+#endif
             dispatch_xenos_interrupt(pending, 1, guard);
+#ifdef OTOMEDIUS_GNM
+            if (qt0) gnm_scene::prof_add_irq_us(sceKernelGetProcessTime() - qt0);
+#endif
         }
     }
 }

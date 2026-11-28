@@ -88,7 +88,7 @@ static u32 depth_batch_state[4]{}; // depthcontrol, mode_cntl, color_mask, blend
 
 // Multi-bucket uber-tiny draw batcher (batches opaque prog_uber_tiny draws by texture/state across the frame,
 // baking c3/c4[3]/c7[0] per-vertex so material tints never break batching).
-static constexpr unsigned kUberBuckets = 16;
+static constexpr unsigned kUberBuckets = 32;
 static constexpr unsigned kUberBucketMaxVerts = 4096;
 static constexpr unsigned kUberBucketMaxIdx = 12288;
 struct UberBucket {
@@ -103,7 +103,7 @@ struct UberBucket {
 static UberBucket uber_buckets[kUberBuckets]{};
 
 // Multi-bucket uber-norm draw batcher (batches opaque prog_uber_norm draws by textures/state/uniforms).
-static constexpr unsigned kUberNormBuckets = 16;
+static constexpr unsigned kUberNormBuckets = 32;
 static constexpr unsigned kUberNormMaxVerts = 4096;
 static constexpr unsigned kUberNormMaxIdx = 12288;
 struct UberNormBucket {
@@ -116,6 +116,21 @@ struct UberNormBucket {
     u16 idx[kUberNormMaxIdx];
 };
 static UberNormBucket uber_norm_buckets[kUberNormBuckets]{};
+
+// Multi-bucket uber-simple draw batcher (batches opaque prog_uber_simple draws by textures/state/uniforms).
+static constexpr unsigned kUberSimpleBuckets = 16;
+static constexpr unsigned kUberSimpleMaxVerts = 4096;
+static constexpr unsigned kUberSimpleMaxIdx = 12288;
+struct UberSimpleBucket {
+    GLuint tex[3]{}; // tex0, tex1, tex5
+    u32 state[5]{};
+    float uni[32]{}; // bools, c0, c2, c3, c4567, c8a, c254, c255 (8 * 4)
+    unsigned verts{};
+    unsigned indices{};
+    float vtx[kUberSimpleMaxVerts * 28]; // 7 vec4s per vertex
+    u16 idx[kUberSimpleMaxIdx];
+};
+static UberSimpleBucket uber_simple_buckets[kUberSimpleBuckets]{};
 
 // Multi-bucket diffuse/color draw batcher (batches stage_diffuse / stage_color by texture/state).
 static constexpr unsigned kDiffBuckets = 16;
@@ -188,10 +203,18 @@ struct FrameProf {
     u64 swap_us = 0;
     u64 ring_us = 0;
     u64 wait_us = 0;
+    u64 idle_us = 0;
+    u64 irq_us = 0;
+    std::atomic<u64> sleep_us{0};
+    u64 vs2_us = 0;
     u64 imload_us = 0;
     u64 sq_us = 0;
     u64 clr_us = 0;
     unsigned draws = 0;
+    unsigned draws_static = 0;
+    unsigned draws_bucket = 0;
+    unsigned draws_direct = 0;
+    unsigned dr_u0 = 0, dr_u1 = 0, dr_tr = 0, dr_ot = 0;
     unsigned mesh_draws = 0;
     unsigned quad_draws = 0;
     unsigned quad_verts = 0;
@@ -219,15 +242,18 @@ struct FrameProf {
         const double dt_ms = double(now - window_start_us) / 1000.0;
         const double fps = dt_ms > 0.0 ? (60000.0 / dt_ms) : 0.0;
         const double inv = 1.0 / (60.0 * 1000.0);
-        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f wait=%.2f im=%.2f sq=%.2f clr=%.2f swap=%.2f vs_nat=%.2f gl=%.2f tex=%.2f spr=%.2f quad=%.2f pres=%.2f draws=%.1f",
-              fps, dt_ms / 60.0, ring_us * inv, wait_us * inv, imload_us * inv, sq_us * inv, clr_us * inv,
-              swap_us * inv, vs_native_us * inv, gl_draw_us * inv, tex_us * inv, sprite_us * inv,
-              quad_us * inv, present_us * inv, draws / 60.0);
+        const u64 slp = guest_sleep_us.exchange(0, std::memory_order_relaxed);
+        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f slp=%.2f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f[u0=%.0f,u1=%.0f,tr=%.0f,ot=%.0f],q=%.0f)",
+              fps, dt_ms / 60.0, ring_us * inv, idle_us * inv, slp * inv, wait_us * inv,
+              vs_native_us * inv, vs2_us * inv, gl_draw_us * inv, tex_us * inv,
+              quad_us * inv, draws / 60.0,
+              draws_static / 60.0, draws_bucket / 60.0, draws_direct / 60.0,
+              dr_u0 / 60.0, dr_u1 / 60.0, dr_tr / 60.0, dr_ot / 60.0, quad_draws / 60.0);
         frames = 0;
         window_start_us = now;
-        mesh_us = vs_native_us = vs_interp_us = gl_draw_us = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
-        wait_us = imload_us = sq_us = clr_us = 0;
-        draws = mesh_draws = quad_draws = quad_verts = interp_draws = interp_verts = native_verts = 0;
+        mesh_us = vs_native_us = vs_interp_us = vs2_us = gl_draw_us = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
+        wait_us = idle_us = irq_us = imload_us = sq_us = clr_us = 0;
+        draws = draws_static = draws_bucket = draws_direct = dr_u0 = dr_u1 = dr_tr = dr_ot = mesh_draws = quad_draws = quad_verts = interp_draws = interp_verts = native_verts = 0;
         top_interp_vs = top_interp_ps = last_quad_vs = 0;
         top_interp_verts = 0;
     }
@@ -235,6 +261,9 @@ struct FrameProf {
 static FrameProf prof{};
 bool prof_is_enabled() { return prof.enabled; }
 void prof_add_swap_us(u64 us) { prof.swap_us += us; }
+void prof_add_idle_us(u64 us) { prof.idle_us += us; }
+void prof_add_irq_us(u64 us) { prof.irq_us += us; }
+void prof_add_sleep_us(u64 us) { prof.sleep_us.fetch_add(us, std::memory_order_relaxed); }
 static u32 rgba_upload_buf[2048 * 2048];
 
 static u64 fast_hash_bytes(const u8* data, u32 len) {
@@ -812,7 +841,7 @@ static void ensure_init() {
             "  vec3 rgb = k * refl + u_c1.rgb;\n"
             "  float alpha = (k * (1.0 - u_c1.a) + u_c1.a) * v_refl.z;\n"
             "  vec3 col = mix(u_c0.rgb, rgb * u_c234.y, v_view.w);\n"
-            "  if (u_c234.x == 0.0) col *= 0.5;\n"
+            "  if (u_c234.x != 0.0) col *= 0.5;\n"
             "  gl_FragColor = clamp(vec4(col, alpha), 0.0, 1.0);\n"
             "}\n",
             attribs, 4);
@@ -845,7 +874,7 @@ static void ensure_init() {
             "  float alpha = t.a * v_v1.a;\n"
             "  if (u_c3a.y > 0.5 && alpha < u_c3a.z) discard;\n"
             "  vec3 col = mix(u_c0.rgb, t.rgb * v_v1.rgb, v_v0.z);\n"
-            "  if (u_c3a.x == 0.0) col *= 0.5;\n"
+            "  if (u_c3a.x != 0.0) col *= 0.5;\n"
             "  gl_FragColor = clamp(vec4(col, alpha), 0.0, 1.0);\n"
             "}\n",
             attribs, 3);
@@ -883,7 +912,7 @@ static void ensure_init() {
             "  vec3 base = mix(t0, t2.rgb, t2.a);\n"
             "  vec3 rgb = (base * u_c255.w + t5.rgb * t5.a) * (u_c1.rgb * u_c234.z);\n"
             "  vec3 col = mix(u_c0.rgb, rgb, v_fog.w);\n"
-            "  if (u_c234.y == 0.0) col *= u_c255.x;\n"
+            "  if (u_c234.y != 0.0) col *= u_c255.x;\n"
             "  float alpha = u_c234.x * u_c1.a;\n"
             "  gl_FragColor = clamp(vec4(col, alpha), 0.0, 1.0);\n"
             "}\n",
@@ -1405,6 +1434,7 @@ static void flush_one_uber_bucket(UberBucket& ub) {
     glUniform4fv(u_ubert_c8a,   1, ub.uni + 16);
     glUniform4fv(u_ubert_c254,  1, ub.uni + 20);
     draw_interleaved_f4(prog_uber_tiny, ub.vtx, ub.verts, 4u, ub.idx, ub.indices);
+    if (prof.enabled) ++prof.draws_bucket;
     ub.verts = 0;
     ub.indices = 0;
 }
@@ -1457,6 +1487,54 @@ static void flush_one_uber_norm_bucket(UberNormBucket& ub) {
     glUniform4fv(u_ubern_l11,   1, ub.uni + 44);
     glUniform4fv(u_ubern_uvoff, 1, ub.uni + 48);
     draw_interleaved_f4(prog_uber_norm, ub.vtx, ub.verts, 6u, ub.idx, ub.indices);
+    if (prof.enabled) ++prof.draws_bucket;
+    ub.verts = 0;
+    ub.indices = 0;
+}
+
+static void flush_one_uber_simple_bucket(UberSimpleBucket& ub) {
+    if (!ub.indices) return;
+    using namespace rex::xenos;
+    begin_scene_if_needed();
+    reg::RB_DEPTHCONTROL depth{}; depth.value = ub.state[0];
+    reg::PA_SU_SC_MODE_CNTL mode{}; mode.value = ub.state[1];
+    const u32 mask = ub.state[2];
+    const u32 blend0 = ub.state[3];
+    glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
+    if (depth.z_enable) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(map_compare(unsigned(depth.zfunc)));
+        glDepthMask(depth.z_write_enable ? GL_TRUE : GL_FALSE);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+    }
+    glDisable(GL_STENCIL_TEST);
+    if (mode.cull_front && mode.cull_back) {
+        glEnable(GL_CULL_FACE); glCullFace(GL_FRONT_AND_BACK);
+    } else if (mode.cull_front || mode.cull_back) {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(mode.face ? GL_CW : GL_CCW);
+        glCullFace(mode.cull_front ? GL_FRONT : GL_BACK);
+    } else {
+        glDisable(GL_CULL_FACE);
+    }
+    apply_xenos_blend(blend0);
+
+    glUseProgram(prog_uber_simple);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ub.tex[0]);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, ub.tex[1]);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, ub.tex[2]);
+    glUniform4fv(u_ubers_bools, 1, ub.uni + 0);
+    glUniform4fv(u_ubers_c0,    1, ub.uni + 4);
+    glUniform4fv(u_ubers_c2,    1, ub.uni + 8);
+    glUniform4fv(u_ubers_c3,    1, ub.uni + 12);
+    glUniform4fv(u_ubers_c4567, 1, ub.uni + 16);
+    glUniform4fv(u_ubers_c8a,   1, ub.uni + 20);
+    glUniform4fv(u_ubers_c254,  1, ub.uni + 24);
+    glUniform4fv(u_ubers_c255,  1, ub.uni + 28);
+    draw_interleaved_f4(prog_uber_simple, ub.vtx, ub.verts, 7u, ub.idx, ub.indices);
+    if (prof.enabled) ++prof.draws_bucket;
     ub.verts = 0;
     ub.indices = 0;
 }
@@ -1466,6 +1544,8 @@ static void flush_uber_batch() {
         if (ub.indices) flush_one_uber_bucket(ub);
     for (auto& ub : uber_norm_buckets)
         if (ub.indices) flush_one_uber_norm_bucket(ub);
+    for (auto& ub : uber_simple_buckets)
+        if (ub.indices) flush_one_uber_simple_bucket(ub);
 }
 
 static void flush_one_diff_bucket(DiffBucket& db) {
@@ -1808,6 +1888,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             if (prof.enabled) {
                 prof.gl_draw_us += sceKernelGetProcessTime() - gl0;
                 ++prof.draws;
+                ++prof.draws_static;
             }
             visible = entry->n_indices / 3;
             return true;
@@ -1932,6 +2013,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         }
     }
     if (!out_indices) return true;
+    const u64 vs2_t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     if (native_vs == NativeVS::Env || native_vs == NativeVS::Uber) {
         if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
         unsigned compact = 0;
@@ -1967,6 +2049,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         std::memcpy(gpu_vtx_buf, compact_vtx_buf, size_t(compact) * vbytes);
         unique_count = compact;
     }
+    if (prof.enabled) prof.vs2_us += sceKernelGetProcessTime() - vs2_t0;
 
     if (stage_depth) {
         float c0[4]; load_ps_const(0, c0);
@@ -2142,6 +2225,73 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         }
         const u16 vbase = u16(target->verts);
         std::memcpy(target->vtx + size_t(target->verts) * 24u, gpu_vtx_buf, size_t(unique_count) * 24u * sizeof(float));
+        for (unsigned k = 0; k < out_indices; ++k)
+            target->idx[target->indices + k] = u16(vbase + gpu_idx_buf[k]);
+        target->verts += unique_count;
+        target->indices += out_indices;
+        return true;
+    }
+
+    if (cur_opaque && stage_uber && uber_pack == 1 && unique_count <= kUberSimpleMaxVerts && out_indices <= kUberSimpleMaxIdx) {
+        ensure_init();
+        const u32 b = uber_bools;
+        const GLuint tex[3]{
+            (b & 1u) ? bind_xenos_texture(0, 0, true) : zero_tex,
+            (b & 4u) ? bind_xenos_texture(1, 1, true) : zero_tex,
+            (b & 8u) ? bind_xenos_texture(5, 3, false) : zero_tex,
+        };
+        const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+        const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+        const float atest = cc.alpha_test_enable ? 1.f : 0.f;
+        const float afunc = float(unsigned(cc.alpha_func));
+        float c0[4], c2[4], c3[4], c4[4], c5[4], c6[4], c7[4], c8[4], c254[4], c255[4];
+        load_ps_const(0, c0); load_ps_const(2, c2); load_ps_const(3, c3); load_ps_const(4, c4);
+        load_ps_const(5, c5); load_ps_const(6, c6); load_ps_const(7, c7);
+        load_ps_const(8, c8); load_ps_const(254, c254); load_ps_const(255, c255);
+        const u32 st[5]{
+            xenos_registers[unsigned(Register::RB_DEPTHCONTROL)],
+            xenos_registers[unsigned(Register::PA_SU_SC_MODE_CNTL)],
+            xenos_registers[unsigned(Register::RB_COLOR_MASK)],
+            xenos_registers[unsigned(Register::RB_BLENDCONTROL0)],
+            b,
+        };
+        const float uni[32]{
+            (b & 1u) ? 1.f : 0.f, (b & 2u) ? 1.f : 0.f, (b & 4u) ? 1.f : 0.f, (b & 8u) ? 1.f : 0.f,
+            c0[0], c0[1], c0[2], c0[3],
+            c2[0], c2[1], c2[2], c2[3],
+            c3[0], c3[1], c3[2], c3[3],
+            c4[3], c5[3], c6[0], c7[0],
+            c8[0], atest, aref, afunc,
+            c254[0], c254[1], c254[2], c254[3],
+            c255[0], c255[1], c255[2], c255[3],
+        };
+        UberSimpleBucket* target = nullptr;
+        for (auto& ub : uber_simple_buckets) {
+            if (ub.indices && std::memcmp(ub.tex, tex, sizeof(tex)) == 0 &&
+                std::memcmp(ub.state, st, sizeof(st)) == 0 &&
+                std::memcmp(ub.uni, uni, sizeof(uni)) == 0) {
+                if (ub.verts + unique_count > kUberSimpleMaxVerts || ub.indices + out_indices > kUberSimpleMaxIdx)
+                    flush_one_uber_simple_bucket(ub);
+                target = &ub;
+                break;
+            }
+        }
+        if (!target) {
+            for (auto& ub : uber_simple_buckets) {
+                if (!ub.indices) { target = &ub; break; }
+            }
+        }
+        if (!target) {
+            target = &uber_simple_buckets[0];
+            flush_one_uber_simple_bucket(*target);
+        }
+        if (!target->indices) {
+            std::memcpy(target->tex, tex, sizeof(tex));
+            std::memcpy(target->state, st, sizeof(st));
+            std::memcpy(target->uni, uni, sizeof(uni));
+        }
+        const u16 vbase = u16(target->verts);
+        std::memcpy(target->vtx + size_t(target->verts) * 28u, gpu_vtx_buf, size_t(unique_count) * 28u * sizeof(float));
         for (unsigned k = 0; k < out_indices; ++k)
             target->idx[target->indices + k] = u16(vbase + gpu_idx_buf[k]);
         target->verts += unique_count;
@@ -2375,7 +2525,14 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     }
 
     draw_interleaved_f4(prog, gpu_vtx_buf, unique_count, 1u + n_varyings, gpu_idx_buf, out_indices);
-    if (prof.enabled) prof.mesh_us += sceKernelGetProcessTime() - prof_t0;
+    if (prof.enabled) {
+        prof.mesh_us += sceKernelGetProcessTime() - prof_t0;
+        ++prof.draws_direct;
+        if (!cur_opaque) ++prof.dr_tr;
+        else if (stage_uber && uber_pack == 0) ++prof.dr_u0;
+        else if (stage_uber && uber_pack == 1) ++prof.dr_u1;
+        else ++prof.dr_ot;
+    }
     if (++gpu_mesh_draws <= 3)
         trace("OTOMEDIUS GNM MESH DRAW #%u unique=%u indices=%u ps=%016llx",
               gpu_mesh_draws, unique_count, out_indices,
@@ -2879,6 +3036,8 @@ void end_frame() {
     depth_batch_verts = 0;
     depth_batch_indices = 0;
     for (auto& ub : uber_buckets) { ub.verts = 0; ub.indices = 0; }
+    for (auto& ub : uber_norm_buckets) { ub.verts = 0; ub.indices = 0; }
+    for (auto& ub : uber_simple_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& db : diff_buckets) { db.verts = 0; db.indices = 0; }
     had_scene_prev_frame = (scene_resolved_addr != 0);
     scene_cleared_this_frame = false;

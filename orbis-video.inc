@@ -13,6 +13,9 @@ void flush_refl_if_active();
 void end_frame();
 bool prof_is_enabled();
 void prof_add_swap_us(u64 us);
+void prof_add_idle_us(u64 us);
+void prof_add_irq_us(u64 us);
+void prof_add_sleep_us(u64 us);
 } // namespace gnm_scene
 #endif
 
