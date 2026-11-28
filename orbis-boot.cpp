@@ -3387,7 +3387,7 @@ int main() {
     }
     guest_base = static_cast<u8*>(address);
     commit(REX_IMAGE_BASE, REX_IMAGE_SIZE + dispatch_size);
-    commit(0x30008000, 0x1c000);
+    commit(0x30000000, 0x24000);
     commit(stack_low, stack_high - stack_low);
     load(_binary_image_bin_start, _binary_image_bin_end, REX_IMAGE_BASE, REX_IMAGE_SIZE);
     load(_binary_header_bin_start, _binary_header_bin_end, image_header, 0x5000);
