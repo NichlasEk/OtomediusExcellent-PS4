@@ -138,12 +138,16 @@ struct PhysicalRegion {
 };
 enum PhysicalState : u8 { active_physical, retiring_physical, reusable_physical };
 constexpr unsigned physical_capacity = (physical_end - physical_start) / page;
+constexpr u32 physical_chunk_size = 0x100000;
+constexpr unsigned physical_chunk_count = (physical_end - physical_start) / physical_chunk_size;
 PhysicalRegion physical_regions[physical_capacity];
 std::atomic<PhysicalState> physical_state[physical_capacity];
 std::atomic<u16> physical_page_owner[physical_end / 4096];
+std::atomic<bool> physical_chunk_mapped[physical_chunk_count];
+u64 physical_bitmap[(physical_capacity + 63) / 64];
 static_assert(physical_capacity < UINT16_MAX);
+static_assert((physical_end - physical_start) % physical_chunk_size == 0);
 std::atomic<unsigned> physical_count;
-u32 physical_next = physical_end;
 u32 display_record;
 std::atomic<unsigned> completed;
 std::atomic<unsigned> worker_count;
@@ -340,8 +344,13 @@ const PhysicalRegion* physical_region(u32 address, u32 size, bool gpu = false) {
 }
 
 u8* gpu_memory(u32 address, u32 size) {
-    const auto* region = physical_region(address, size, true);
-    return region ? guest_base + region->cpu + (address - region->gpu) : nullptr;
+    if (address < physical_start || u64(address) + size > physical_end) return nullptr;
+    if (!size) return guest_base + physical_large_window + address;
+    const unsigned first = (address - physical_start) / physical_chunk_size;
+    const unsigned last = (address + size - 1 - physical_start) / physical_chunk_size;
+    for (unsigned c = first; c <= last; ++c)
+        if (!physical_chunk_mapped[c].load(std::memory_order_acquire)) return nullptr;
+    return guest_base + physical_large_window + address;
 }
 
 u8* checked(u32 address, u32 size) {
@@ -665,6 +674,71 @@ REX_EXTERN(__imp__NtFreeVirtualMemory) {
     reached("NtFreeVirtualMemory", ctx);
 }
 
+namespace {
+u32 alloc_physical_pages(u32 pages_needed, u32 page_align) {
+    u32 run = 0;
+    for (u32 p = physical_capacity; p > 0;) {
+        if ((p & 63) == 0 && physical_bitmap[(p - 1) >> 6] == ~u64{0}) {
+            run = 0;
+            p -= 64;
+            continue;
+        }
+        --p;
+        if (physical_bitmap[p >> 6] & (u64{1} << (p & 63))) {
+            run = 0;
+        } else {
+            ++run;
+            if (run >= pages_needed && (p % page_align) == 0) {
+                for (u32 k = p; k < p + pages_needed; ++k)
+                    physical_bitmap[k >> 6] |= (u64{1} << (k & 63));
+                return p;
+            }
+        }
+    }
+    return UINT32_MAX;
+}
+
+void free_physical_pages(u32 gpu, u32 size) {
+    const u32 first = (gpu - physical_start) / page;
+    const u32 count = size / page;
+    for (u32 k = first; k < first + count; ++k)
+        physical_bitmap[k >> 6] &= ~(u64{1} << (k & 63));
+}
+
+bool ensure_physical_chunks(u32 gpu, u32 size) {
+    const unsigned first = (gpu - physical_start) / physical_chunk_size;
+    const unsigned last = (gpu + size - 1 - physical_start) / physical_chunk_size;
+    for (unsigned c = first; c <= last; ++c) {
+        if (physical_chunk_mapped[c].load(std::memory_order_relaxed)) continue;
+        const u32 chunk_gpu = physical_start + c * physical_chunk_size;
+        off_t backing = 0;
+        if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
+                                          physical_chunk_size, page, 0, &backing))
+            return false;
+        void* target = guest_base + physical_large_window + chunk_gpu;
+        void* expected_target = target;
+        if (sceKernelMapNamedDirectMemory(&target, physical_chunk_size, ORBIS_KERNEL_PROT_CPU_RW,
+                                          MAP_FIXED, backing, page, "Otomedius physical") ||
+            target != expected_target) {
+            sceKernelReleaseDirectMemory(backing, physical_chunk_size);
+            return false;
+        }
+        // D3D publishes software-list links and LockRect(D3DLOCK_READONLY) in the uncached C0000000 window.
+        void* alias = guest_base + uncached_window + chunk_gpu;
+        void* expected_alias = alias;
+        if (sceKernelMapNamedDirectMemory(&alias, physical_chunk_size, ORBIS_KERNEL_PROT_CPU_RW,
+                                          MAP_FIXED, backing, page, "Otomedius physical alias") ||
+            alias != expected_alias) {
+            sceKernelMunmap(expected_target, physical_chunk_size);
+            sceKernelReleaseDirectMemory(backing, physical_chunk_size);
+            return false;
+        }
+        physical_chunk_mapped[c].store(true, std::memory_order_release);
+    }
+    return true;
+}
+} // namespace
+
 REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     KernelLock guard;
     const u32 requested = ctx.r4.u32;
@@ -675,70 +749,44 @@ REX_EXTERN(__imp__MmAllocatePhysicalMemoryEx) {
     // Always place physical allocations in the 0xA0000000 window (bias=0) so the
     // 0xC0000000 read-only/uncached alias used by D3DTexture::LockRect(D3DLOCK_READONLY)
     // is 16 KiB-aligned and shares the exact same direct-memory backing.
-    const bool large = true;
-    const u32 bias = 0;
-    const unsigned index = physical_count.load();
     if (ctx.r3.u32 || !requested || requested > physical_end - physical_start ||
         (protection != 4 && protection != 0x204 && protection != 0x404) ||
         ctx.r6.u32 || ctx.r7.u32 != UINT32_MAX || alignment > granularity ||
         (alignment && (alignment & (alignment - 1))))
         unbound("unsupported physical allocation", ctx);
 
-    // Back the Xbox 4 KiB physical window with Orbis 16 KiB mappings.
+    // Back the Xbox 4 KiB physical window with Orbis 16 KiB pages in lazily-mapped 1 MiB chunks.
     const u32 size = (requested + granularity - 1) & -granularity;
-    const u32 window = large ? physical_large_window : physical_small_window;
-    unsigned reuse = index;
-    unsigned best_larger = index;
-    for (unsigned i = 0; i < index; ++i) {
-        const auto& region = physical_regions[i];
-        if (physical_state[i] == reusable_physical && region.protection == protection &&
-            region.cpu - region.gpu + bias == window) {
-            if (region.size == size) {
-                reuse = i;
-                break;
-            }
-            if (region.size > size && (best_larger == index || region.size < physical_regions[best_larger].size))
-                best_larger = i;
-        }
-    }
-    if (reuse == index && u64(physical_start) + size + bias > physical_next && best_larger != index)
-        reuse = best_larger;
-    if (reuse == index && index == physical_capacity)
-        unbound("diagnostic physical region table exhausted", ctx);
-    if (reuse == index && u64(physical_start) + size + bias > physical_next)
+    const u32 pages_needed = size / page;
+    const u32 page_align = granularity / page;
+    const u32 first_page = alloc_physical_pages(pages_needed, page_align);
+    if (first_page == UINT32_MAX)
         unbound("diagnostic physical arena exhausted", ctx);
-    const u32 gpu = reuse == index ? ((physical_next - size - bias) & -granularity) + bias :
-                                     physical_regions[reuse].gpu;
-    const u32 address = window + gpu - bias;
-    if (reuse == index) {
-        off_t backing = 0;
-        const int allocated = sceKernelAllocateDirectMemory(
-            0, sceKernelGetDirectMemorySize(), size, page, 0, &backing);
-        if (allocated) unbound("Orbis direct allocation failed", ctx);
-        void* target = guest_base + address;
-        const int mapped = sceKernelMapNamedDirectMemory(
-            &target, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED, backing, page, "Otomedius physical");
-        if (mapped || target != guest_base + address) {
-            sceKernelReleaseDirectMemory(backing, size);
-            unbound("Orbis direct mapping failed", ctx);
+    const u32 gpu = physical_start + first_page * page;
+    const u32 address = physical_large_window + gpu;
+
+    const unsigned count = physical_count.load();
+    unsigned slot = count;
+    for (unsigned i = 0; i < count; ++i) {
+        if (physical_state[i].load(std::memory_order_relaxed) == reusable_physical) {
+            slot = i;
+            break;
         }
-        if (large) {
-            // D3D publishes software-list links in the uncached C0000000 physical window.
-            void* alias = guest_base + uncached_window + gpu;
-            void* expected = alias;
-            if (sceKernelMapNamedDirectMemory(&alias, size, ORBIS_KERNEL_PROT_CPU_RW, MAP_FIXED,
-                                              backing, page, "Otomedius physical alias") || alias != expected) {
-                sceKernelReleaseDirectMemory(backing, size);
-                unbound("Orbis uncached physical alias mapping failed", ctx);
-            }
-        }
-        physical_regions[index] = {address,gpu,size,protection};
-        physical_next = gpu;
-        for (u32 p = gpu; p < gpu + size; p += 4096) physical_page_owner[p/4096] = index+1;
-        physical_count = index+1;
     }
+    if (slot == count && count == physical_capacity) {
+        free_physical_pages(gpu, size);
+        unbound("diagnostic physical region table exhausted", ctx);
+    }
+    if (!ensure_physical_chunks(gpu, size)) {
+        free_physical_pages(gpu, size);
+        unbound("Orbis direct allocation failed", ctx);
+    }
+    physical_regions[slot] = {address, gpu, size, protection};
+    physical_state[slot].store(active_physical, std::memory_order_release);
+    for (u32 p = gpu; p < gpu + size; p += 4096)
+        physical_page_owner[p / 4096].store(static_cast<u16>(slot + 1), std::memory_order_release);
+    if (slot == count) physical_count.store(count + 1, std::memory_order_release);
     std::memset(guest_base + address, 0, size);
-    physical_state[reuse] = active_physical;
     ctx.r3.u64 = address;
     trace("OTOMEDIUS PHYSICAL size=%08x address=%08x gpu=%08x\n", requested, address, gpu);
     reached("MmAllocatePhysicalMemoryEx", ctx);
@@ -842,10 +890,13 @@ REX_EXTERN(__imp__VdPersistDisplay) {
 
 namespace {
 void release_physical_region(const PhysicalRegion& region) {
-    // Keep the guest RAM mapped. A command list still on the CPU side may
-    // submit its last reference after the guest releases a resource.
-    // Allocation reuses the same backing within the fixed physical arena.
-    physical_state[&region - physical_regions] = reusable_physical;
+    // Keep the backing 1 MiB chunks mapped so any lingering GPU reference remains safe,
+    // while returning the page range and region slot for immediate coalesced reuse.
+    const auto idx = static_cast<unsigned>(&region - physical_regions);
+    physical_state[idx].store(reusable_physical, std::memory_order_release);
+    for (u32 p = region.gpu; p < region.gpu + region.size; p += 4096)
+        physical_page_owner[p / 4096].store(0, std::memory_order_release);
+    free_physical_pages(region.gpu, region.size);
 }
 
 void finish_xenos_submission() {
