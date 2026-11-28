@@ -3,9 +3,13 @@
 #include "gl_bridge.h"
 namespace gnm_scene {
 extern bool scene_drawn_this_frame;
+extern bool refl_drawn_this_frame;
 extern bool presenting_on_gpu;
 extern u32 scene_resolved_addr;
+extern u32 refl_resolved_addr;
 extern float scene_clear_rgb[3];
+extern float refl_clear_rgb[3];
+void flush_refl_if_active();
 void end_frame();
 bool prof_is_enabled();
 void prof_add_swap_us(u64 us);

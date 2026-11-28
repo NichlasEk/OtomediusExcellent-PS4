@@ -13,6 +13,8 @@ namespace gnm_scene {
 static bool initialized = false;
 static GLuint scene_fbo = 0;
 static GLuint scene_color_tex = 0;
+static GLuint refl_fbo = 0;
+static GLuint refl_color_tex = 0;
 static GLuint zero_tex = 0;
 static GLuint black_opaque_tex = 0;
 static GLuint mesh_vbo = 0;
@@ -29,6 +31,7 @@ static GLuint prog_uber_simple = 0;
 static GLuint prog_uber_tiny = 0;
 static GLuint prog_uber_static = 0;
 static GLuint prog_env = 0;
+static GLuint prog_water = 0;
 static GLuint prog_sprite = 0;
 static GLuint prog_movie = 0;
 static GLuint movie_tex[3]{};
@@ -56,14 +59,19 @@ static GLint u_ust_ld1 = -1, u_ust_lc1 = -1, u_ust_ls1 = -1;
 static GLint u_ust_bools = -1, u_ust_c2 = -1, u_ust_c3 = -1;
 static GLint u_ust_c4567 = -1, u_ust_c8a = -1, u_ust_c254 = -1;
 static GLint u_env_c0 = -1, u_env_c1 = -1, u_env_c2345 = -1, u_env_c6a = -1, u_env_c254 = -1, u_env_c255 = -1;
+static GLint u_water_c0 = -1, u_water_c1 = -1, u_water_c234 = -1, u_water_c255 = -1;
 static GLint u_sprite_alpha = -1;
 static GLint u_movie_c0 = -1, u_movie_c1 = -1, u_movie_c2 = -1;
 
 // Per-frame state tracking for seamless transition between CPU menus and GPU Stage 1.
 static bool scene_cleared_this_frame = false;
 bool scene_drawn_this_frame = false;
+static bool refl_cleared_this_frame = false;
+bool refl_drawn_this_frame = false;
+static bool active_is_refl = false;
 bool presenting_on_gpu = false;
 u32 scene_resolved_addr = 0;
+u32 refl_resolved_addr = 0;
 static unsigned gpu_mesh_draws = 0;
 
 // Depth-pass draw batcher (defers all z_write==0 toon-outline draws into 1 GL draw per frame, with per-vertex color).
@@ -291,6 +299,20 @@ static void ensure_init() {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scene_color_tex, 0);
     auto attach_ds = reinterpret_cast<void (*)()>(cordial_gl_proc("ps4glFramebufferDepthStencil"));
     if (!attach_ds) stop("missing ps4glFramebufferDepthStencil");
+    attach_ds();
+
+    glGenTextures(1, &refl_color_tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, refl_color_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 320, 180, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    glGenFramebuffers(1, &refl_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, refl_color_tex, 0);
     attach_ds();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -740,6 +762,61 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_env, "u_tex5"), 3);
     }
 
+    // 4b. Ocean / Water Reflection Shader (ps=1cf05f8c67e69ce9 + vs=2cfee0e29cc382f0, exact 1:1)
+    {
+        const char* attribs[]{"a_pos", "a_uv01", "a_view", "a_refl"};
+        prog_water = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos;\n"
+            "attribute vec4 a_uv01;\n"
+            "attribute vec4 a_view;\n"
+            "attribute vec4 a_refl;\n"
+            "varying vec4 v_uv01;\n"
+            "varying vec4 v_view;\n"
+            "varying vec4 v_refl;\n"
+            "void main(){\n"
+            "  gl_Position = a_pos;\n"
+            "  v_uv01 = a_uv01;\n"
+            "  v_view = a_view;\n"
+            "  v_refl = a_refl;\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "uniform sampler2D u_tex1;\n"
+            "uniform sampler2D u_tex2;\n"
+            "uniform sampler2D u_tex5;\n"
+            "uniform vec4 u_c0;\n"
+            "uniform vec4 u_c1;\n"
+            "uniform vec4 u_c234;\n"
+            "uniform vec4 u_c255;\n"
+            "varying vec4 v_uv01;\n"
+            "varying vec4 v_view;\n"
+            "varying vec4 v_refl;\n"
+            "void main(){\n"
+            "  vec2 n1_xy = texture2D(u_tex2, v_uv01.xy).rg * 2.0 - 1.0;\n"
+            "  vec2 n2_xy = texture2D(u_tex1, v_uv01.zw).rg * 2.0 - 1.0;\n"
+            "  float n1_z = sqrt(clamp(1.0 - dot(n1_xy, n1_xy), 0.0, 1.0));\n"
+            "  float n2_z = sqrt(clamp(1.0 - dot(n2_xy, n2_xy), 0.0, 1.0));\n"
+            "  vec3 N = normalize(mix(vec3(n1_xy, n1_z), vec3(n2_xy, n2_z), 0.5));\n"
+            "  vec2 uv_r = v_refl.xy + N.xy * u_c255.xy;\n"
+            "  if (u_c234.w > 0.5) uv_r.y = 1.0 - uv_r.y;\n"
+            "  vec3 refl = texture2D(u_tex5, clamp(uv_r, 0.0, 1.0)).rgb * 2.0;\n"
+            "  vec3 V = normalize(v_view.xyz);\n"
+            "  float fresnel = 1.0 - dot(N, V);\n"
+            "  float k = fresnel * fresnel * u_c234.z;\n"
+            "  vec3 rgb = k * refl + u_c1.rgb;\n"
+            "  float alpha = (k * (1.0 - u_c1.a) + u_c1.a) * v_refl.z;\n"
+            "  vec3 col = mix(u_c0.rgb, rgb * u_c234.y, v_view.w);\n"
+            "  if (u_c234.x == 0.0) col *= 0.5;\n"
+            "  gl_FragColor = clamp(vec4(col, alpha), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 4);
+        glUseProgram(prog_water);
+        glUniform1i(glGetUniformLocation(prog_water, "u_tex1"), 0);
+        glUniform1i(glGetUniformLocation(prog_water, "u_tex2"), 1);
+        glUniform1i(glGetUniformLocation(prog_water, "u_tex5"), 2);
+    }
+
     // 5. 2D HUD Sprite (53b38b50a59b6c3c)
     {
         const char* attribs[]{"a_pos", "a_col", "a_uv"};
@@ -868,6 +945,10 @@ static void ensure_init() {
     u_env_c6a = glGetUniformLocation(prog_env, "u_c6a");
     u_env_c254 = glGetUniformLocation(prog_env, "u_c254");
     u_env_c255 = glGetUniformLocation(prog_env, "u_c255");
+    u_water_c0 = glGetUniformLocation(prog_water, "u_c0");
+    u_water_c1 = glGetUniformLocation(prog_water, "u_c1");
+    u_water_c234 = glGetUniformLocation(prog_water, "u_c234");
+    u_water_c255 = glGetUniformLocation(prog_water, "u_c255");
     u_sprite_alpha = glGetUniformLocation(prog_sprite, "u_alpha");
     u_movie_c0 = glGetUniformLocation(prog_movie, "u_c0");
     u_movie_c1 = glGetUniformLocation(prog_movie, "u_c1");
@@ -886,6 +967,15 @@ static void ensure_init() {
 static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid) {
     using namespace rex::xenos;
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
+    if (refl_drawn_this_frame && refl_resolved_addr) {
+        const auto tf = register_file.GetTextureFetch(xenos_slot);
+        if (tf.base_address && (tf.base_address << 12) == refl_resolved_addr) {
+            glActiveTexture(GL_TEXTURE0 + gl_unit);
+            glBindTexture(GL_TEXTURE_2D, refl_color_tex);
+            if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
+            return refl_color_tex;
+        }
+    }
     TextureSampler sampler;
     if (!sampler.bind(xenos_slot, allow_invalid) || !sampler.bytes ||
         !sampler.width || !sampler.height ||
@@ -1022,9 +1112,26 @@ static void apply_xenos_blend(u32 blend0) {
 }
 
 float scene_clear_rgb[3]{0.f, 0.f, 0.f};
+float refl_clear_rgb[3]{0.f, 0.f, 0.f};
 
 static void begin_scene_if_needed() {
     ensure_init();
+    if (active_is_refl) {
+        glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
+        glViewport(0, 0, 320, 180);
+        glDisable(GL_SCISSOR_TEST);
+        if (!refl_cleared_this_frame) {
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDepthMask(GL_TRUE);
+            glClearColor(refl_clear_rgb[0], refl_clear_rgb[1], refl_clear_rgb[2], 1.0f);
+            auto clear_depth = reinterpret_cast<void (*)(double)>(cordial_gl_proc("glClearDepth"));
+            if (clear_depth) clear_depth(0.0); // Reverse-Z clear
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            refl_cleared_this_frame = true;
+        }
+        refl_drawn_this_frame = true;
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
     glViewport(0, 0, 1280, 720);
     glDisable(GL_SCISSOR_TEST);
@@ -1286,17 +1393,32 @@ static void flush_diff_batch() {
         if (db.indices) flush_one_diff_bucket(db);
 }
 
+void flush_refl_if_active() {
+    if (!active_is_refl) return;
+    flush_uber_batch();
+    flush_diff_batch();
+    flush_depth_batch();
+    active_is_refl = false;
+}
+
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
                           rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
                           bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env,
-                          bool stage_color = false) {
+                          bool stage_color = false, bool stage_water = false) {
     using namespace rex::xenos;
-    // Skip offscreen EDRAM targets (e.g. 320x180 water reflection / bloom / shadow maps)
-    // and Tile 1 (window_y_offset < 0) of Xenos predicated tiling.
-    if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0 ||
-        xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch < 1280u) {
+    // Route 320x180 reflection pass to refl_fbo; skip other offscreen targets and Tile 1.
+    const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
+    const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
+    const bool is_refl = (color_base == 0 && surf_pitch == 320u);
+    if (!is_refl && (color_base != 0 || surf_pitch < 1280u)) {
         visible = 0;
         return true;
+    }
+    if (is_refl != active_is_refl) {
+        flush_uber_batch();
+        flush_diff_batch();
+        flush_depth_batch();
+        active_is_refl = is_refl;
     }
     const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
     if (win_off.window_y_offset < 0) {
@@ -1325,7 +1447,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     else if (vs_hash == 0x91402b0b65013b9dull && stage_diffuse && nvs_color.init(false)) native_vs = NativeVS::Color;
     else if (vs_hash == 0x9ad1b357a2eba08full && stage_uber && nvs_uber.init()) native_vs = NativeVS::Uber;
     else if (vs_hash == 0x1639c29e6440a3d3ull && stage_env && nvs_env.init()) native_vs = NativeVS::Env;
-    else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_diffuse && nvs_city1.init()) native_vs = NativeVS::City1;
+    else if (vs_hash == 0x2cfee0e29cc382f0ull && stage_water && nvs_city1.init()) native_vs = NativeVS::City1;
     else if (vs_hash == 0xb94771958ceb468full && stage_diffuse && nvs_city2.init()) native_vs = NativeVS::City2;
     {
         static unsigned logged_mask = 0;
@@ -1577,7 +1699,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             return true;
         }
     }
-    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color) ? 2u : stage_env ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
+    const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color) ? 2u : (stage_env || stage_water) ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
@@ -1967,7 +2089,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (!cur_opaque || native_vs == NativeVS::City1) { flush_uber_batch(); flush_diff_batch(); flush_depth_batch(); }
+    if (!cur_opaque || stage_water) { flush_uber_batch(); flush_diff_batch(); flush_depth_batch(); }
     else if (stage_env) flush_diff_batch();
     if (depth_batch_indices) {
         reg::RB_DEPTHCONTROL dc{}; dc.value = depth_batch_state[0];
@@ -2082,6 +2204,21 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         glUniform4fv(u_env_c6a, 1, c6a);
         glUniform4fv(u_env_c254, 1, c254);
         glUniform4fv(u_env_c255, 1, c255);
+    } else if (stage_water) {
+        prog = prog_water;
+        glUseProgram(prog);
+        bind_xenos_texture(1, 0, true); // u_tex1 = tf1 (ripple normal map 2)
+        bind_xenos_texture(2, 1, true); // u_tex2 = tf2 (ripple normal map 1)
+        const GLuint tex5 = bind_xenos_texture(5, 2, true); // u_tex5 = tf5 (320x180 refl_fbo)
+        float c0[4], c1[4], c2[4], c3[4], c4[4], c255[4];
+        load_ps_const(0, c0); load_ps_const(1, c1); load_ps_const(2, c2);
+        load_ps_const(3, c3); load_ps_const(4, c4); load_ps_const(255, c255);
+        if (c255[0] == 0.f && c255[1] == 0.f) { c255[0] = 0.125f; c255[1] = 0.00625f; c255[2] = 0.5f; c255[3] = -1.f; }
+        const float c234[4]{c2[0], c3[0], c4[0], tex5 == refl_color_tex ? 1.f : 0.f};
+        glUniform4fv(u_water_c0, 1, c0);
+        glUniform4fv(u_water_c1, 1, c1);
+        glUniform4fv(u_water_c234, 1, c234);
+        glUniform4fv(u_water_c255, 1, c255);
     }
 
     draw_interleaved_f4(prog, gpu_vtx_buf, unique_count, 1u + n_varyings, gpu_idx_buf, out_indices);
@@ -2099,6 +2236,7 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
+    active_is_refl = false;
     if (!scene_drawn_this_frame || !tex_addr || tex_addr != scene_resolved_addr)
         return false;
     int gw = 0, gh = 0;
@@ -2147,7 +2285,9 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
 static bool clear_backbuffer_gpu(bool force_black = false) {
     using namespace rex::xenos;
     const auto target = xenos_reg<reg::RB_COLOR_INFO>();
-    if (target.color_base != 0 || xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch < 1280u) return true; // Offscreen EDRAM clears unused in GNM mode.
+    const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
+    const bool is_refl = (target.color_base == 0 && surf_pitch == 320u);
+    if (!is_refl && (target.color_base != 0 || surf_pitch < 1280u)) return true; // Other offscreen clears unused.
     const u64 ct0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     ensure_init();
     float r = 0.f, g = 0.f, b = 0.f, a = 1.f;
@@ -2168,7 +2308,14 @@ static bool clear_backbuffer_gpu(bool force_black = false) {
                 a = std::clamp(wf(6), 0.f, 1.f);
             }
         }
+        if (is_refl) {
+            refl_clear_rgb[0] = r; refl_clear_rgb[1] = g; refl_clear_rgb[2] = b;
+            return true;
+        }
         scene_clear_rgb[0] = r; scene_clear_rgb[1] = g; scene_clear_rgb[2] = b;
+    } else if (is_refl) {
+        refl_clear_rgb[0] = refl_clear_rgb[1] = refl_clear_rgb[2] = 0.f;
+        return true;
     }
     int gw = 0, gh = 0;
     cordial_gl_geometry(&gw, &gh);
@@ -2580,8 +2727,12 @@ void end_frame() {
     for (auto& db : diff_buckets) { db.verts = 0; db.indices = 0; }
     scene_cleared_this_frame = false;
     scene_drawn_this_frame = false;
+    refl_cleared_this_frame = false;
+    refl_drawn_this_frame = false;
+    active_is_refl = false;
     presenting_on_gpu = false;
     scene_resolved_addr = 0;
+    refl_resolved_addr = 0;
 }
 
 } // namespace gnm_scene

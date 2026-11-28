@@ -62,21 +62,27 @@ bool resolve_color_surface() {
     const bool is_depth = control.copy_src_select == 4;
     const u32 address = xenos_registers[static_cast<u32>(Register::RB_COPY_DEST_BASE)];
 #ifdef OTOMEDIUS_GNM
-    if (control.color_clear_enable && control.copy_src_select == 0 && color.color_base == 0 &&
-        pitch.copy_dest_pitch >= 1280 && pitch.copy_dest_height >= 720) {
+    if (control.color_clear_enable && control.copy_src_select == 0 && color.color_base == 0) {
         const u32 cc = xenos_registers[static_cast<u32>(Register::RB_COLOR_CLEAR)];
         const float r = float((cc >> 16) & 255u) * (1.f / 255.f);
         const float g = float((cc >> 8) & 255u) * (1.f / 255.f);
         const float b = float(cc & 255u) * (1.f / 255.f);
-        if (dest.copy_dest_swap) {
-            gnm_scene::scene_clear_rgb[0] = b; gnm_scene::scene_clear_rgb[1] = g; gnm_scene::scene_clear_rgb[2] = r;
-        } else {
-            gnm_scene::scene_clear_rgb[0] = r; gnm_scene::scene_clear_rgb[1] = g; gnm_scene::scene_clear_rgb[2] = b;
+        float* dst_rgb = nullptr;
+        if (pitch.copy_dest_pitch >= 1280 && pitch.copy_dest_height >= 720) dst_rgb = gnm_scene::scene_clear_rgb;
+        else if (pitch.copy_dest_pitch == 320 && pitch.copy_dest_height >= 180 && pitch.copy_dest_height <= 192) dst_rgb = gnm_scene::refl_clear_rgb;
+        if (dst_rgb) {
+            if (dest.copy_dest_swap) { dst_rgb[0] = b; dst_rgb[1] = g; dst_rgb[2] = r; }
+            else { dst_rgb[0] = r; dst_rgb[1] = g; dst_rgb[2] = b; }
         }
     }
-    if (gnm_scene::scene_drawn_this_frame && !is_depth && control.copy_src_select == 0 && color.color_base == 0 &&
-        pitch.copy_dest_pitch >= 1280 && pitch.copy_dest_height >= 720) {
-        if (!gnm_scene::scene_resolved_addr) gnm_scene::scene_resolved_addr = address;
+    if (!is_depth && control.copy_src_select == 0 && color.color_base == 0) {
+        if (gnm_scene::scene_drawn_this_frame && pitch.copy_dest_pitch >= 1280 && pitch.copy_dest_height >= 720) {
+            if (!gnm_scene::scene_resolved_addr) gnm_scene::scene_resolved_addr = address;
+        } else if (pitch.copy_dest_pitch == 320 &&
+                   pitch.copy_dest_height >= 180 && pitch.copy_dest_height <= 192) {
+            gnm_scene::flush_refl_if_active();
+            if (gnm_scene::refl_drawn_this_frame) gnm_scene::refl_resolved_addr = address;
+        }
     }
     return true;
 #endif

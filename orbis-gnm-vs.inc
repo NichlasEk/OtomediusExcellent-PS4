@@ -868,29 +868,44 @@ struct NativeVSEnv {
     }
 };
 
-// 5. vs=2cfee0e29cc382f0 (Stage 1 city skyline / water reflection shader, 51 ucode instrs, no skinning)
+// 5. vs=2cfee0e29cc382f0 (Stage 1 ocean / water reflection shader, 51 ucode instrs, no skinning)
 struct NativeVSCity1 {
     VStream vf0;
     VSConsts vc;
-    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c9, *c10, *c14;
+    const float *c0, *c1, *c2, *c3, *c4, *c5, *c6, *c8, *c9, *c10, *c11, *c12, *c13, *c14;
+    float t_axis[3], b_axis[3], n_axis[3];
 
     bool init() {
         if (!vf0.init(0)) return false;
         vc.init();
         c0 = vc.c(0); c1 = vc.c(1); c2 = vc.c(2); c3 = vc.c(3);
         c4 = vc.c(4); c5 = vc.c(5); c6 = vc.c(6);
-        c9 = vc.c(9); c10 = vc.c(10); c14 = vc.c(14);
+        c8 = vc.c(8); c9 = vc.c(9); c10 = vc.c(10);
+        c11 = vc.c(11); c12 = vc.c(12); c13 = vc.c(13); c14 = vc.c(14);
+        // Normalized columns of M_world (col0 = T, col2 = B, col1 = N), matching instrs 28-46.
+        const float tx = c4[0], ty = c5[0], tz = c6[0];
+        const float it = 1.f / std::sqrt(std::max(tx * tx + ty * ty + tz * tz, 1e-12f));
+        t_axis[0] = tx * it; t_axis[1] = ty * it; t_axis[2] = tz * it;
+        const float bx = c4[2], by = c5[2], bz = c6[2];
+        const float ib = 1.f / std::sqrt(std::max(bx * bx + by * by + bz * bz, 1e-12f));
+        b_axis[0] = bx * ib; b_axis[1] = by * ib; b_axis[2] = bz * ib;
+        const float nx = c4[1], ny = c5[1], nz = c6[1];
+        const float in = 1.f / std::sqrt(std::max(nx * nx + ny * ny + nz * nz, 1e-12f));
+        n_axis[0] = nx * in; n_axis[1] = ny * in; n_axis[2] = nz * in;
         return true;
     }
 
+    // Outputs 4 vec4s (a_pos, a_uv01, a_view, a_refl) for prog_water (1:1 with vs_2cfee0e29cc382f0).
     inline void eval(u32 vid, float* out) const {
         const u32 off = vid * 8u;
-        u32 rw0, rw1, rw2;
-        if (vf0.is_bswap32 && off + 3u <= vf0.size_words) {
+        u32 rw0, rw1, rw2, rw6;
+        if (vf0.is_bswap32 && off + 7u <= vf0.size_words) {
             const u32* p = vf0.base_words + off;
             rw0 = __builtin_bswap32(p[0]); rw1 = __builtin_bswap32(p[1]); rw2 = __builtin_bswap32(p[2]);
+            rw6 = __builtin_bswap32(p[6]);
         } else {
             rw0 = vf0.load(off + 0); rw1 = vf0.load(off + 1); rw2 = vf0.load(off + 2);
+            rw6 = vf0.load(off + 6);
         }
         const float px = std::bit_cast<float>(rw0);
         const float py = std::bit_cast<float>(rw1);
@@ -898,24 +913,39 @@ struct NativeVSCity1 {
         const float wx = c4[0] * px + c4[1] * py + c4[2] * pz + c4[3];
         const float wy = c5[0] * px + c5[1] * py + c5[2] * pz + c5[3];
         const float wz = c6[0] * px + c6[1] * py + c6[2] * pz + c6[3];
-        out[0] = c0[0] * wx + c0[1] * wy + c0[2] * wz + c0[3];
-        out[1] = c1[0] * wx + c1[1] * wy + c1[2] * wz + c1[3];
-        out[2] = c2[0] * wx + c2[1] * wy + c2[2] * wz + c2[3];
-        out[3] = c3[0] * wx + c3[1] * wy + c3[2] * wz + c3[3];
+        const float cx = c0[0] * wx + c0[1] * wy + c0[2] * wz + c0[3];
+        const float cy = c1[0] * wx + c1[1] * wy + c1[2] * wz + c1[3];
+        const float cz = c2[0] * wx + c2[1] * wy + c2[2] * wz + c2[3];
+        const float cw = c3[0] * wx + c3[1] * wy + c3[2] * wz + c3[3];
+        // a_pos
+        out[0] = cx; out[1] = cy; out[2] = cz; out[3] = cw;
+        // a_uv01: o0.xy (normal map 1) and o1.xy (normal map 2)
         out[4] = wx * c14[2] + c10[0];
         out[5] = wz * c14[2] + c10[1];
-        out[6] = 0.f;
-        out[7] = 0.f;
-        // vs_2cfee0e29cc382f0 is the Stage 1 ocean/water surface; o1 is a secondary ripple UV
-        // (with w=0) while the real vertex color is in vf0 offset 6 (exported to o6).
-        // Pass the water vertex color (or an ocean blue-white fallback) to prog_diffuse's v_color!
-        float col[4];
-        unpack_u8_8_8_8_norm_bgra(vf0.load(off + 6), col);
-        if (col[3] > 0.01f) {
-            out[8] = col[0]; out[9] = col[1]; out[10] = col[2]; out[11] = col[3];
-        } else {
-            out[8] = 0.40f; out[9] = 0.72f; out[10] = 0.92f; out[11] = 0.85f;
+        out[6] = wx * c14[3] + c9[0];
+        out[7] = wz * c14[3] + c9[1];
+        // a_view: o2.xyz (tangent-space view dir) and o4.w (fog factor)
+        const float vx = c8[0] - wx, vy = c8[1] - wy, vz = c8[2] - wz;
+        const float iv = 1.f / std::sqrt(std::max(vx * vx + vy * vy + vz * vz, 1e-12f));
+        const float nvx = vx * iv, nvy = vy * iv, nvz = vz * iv;
+        out[8]  = nvx * t_axis[0] + nvy * t_axis[1] + nvz * t_axis[2];
+        out[9]  = nvx * b_axis[0] + nvy * b_axis[1] + nvz * b_axis[2];
+        out[10] = nvx * n_axis[0] + nvy * n_axis[1] + nvz * n_axis[2];
+        float fog = 1.f;
+        if (c13[0] != 0.f) {
+            const float f0 = 1.f - dsat(cz * c11[1] + c11[0]);
+            const float f1 = 1.f - dsat(wy * c12[1] + c12[0]);
+            fog = f0 < f1 ? f0 : f1;
         }
+        out[11] = fog;
+        // a_refl: o3.xy (D3D screen-space reflection UV), o6.w (vertex alpha)
+        const float icw = std::fabs(cw) > 1e-6f ? (1.f / cw) : 0.f;
+        out[12] = (cx * 0.5f) * icw + 0.5f;
+        out[13] = 1.f - ((cy * 0.5f) * icw + 0.5f);
+        float col[4];
+        unpack_u8_8_8_8_norm_bgra(rw6, col);
+        out[14] = col[3];
+        out[15] = 1.f;
     }
 };
 

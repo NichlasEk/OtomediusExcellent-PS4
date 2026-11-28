@@ -424,12 +424,13 @@ bool draw_mesh(u32 address, u32 count, rex::xenos::IndexFormat format, rex::xeno
     const bool stage_uber = xenos_shaders[1].hash == 0xfae4b99e277848deull;
     const bool stage_env = xenos_shaders[1].hash == 0xfb09318d7970ff0eull;
     const bool stage_color = xenos_shaders[1].hash == 0x39f9d06bc798d164ull;
+    const bool stage_water = xenos_shaders[1].hash == 0x1cf05f8c67e69ce9ull;
 #ifdef OTOMEDIUS_GNM
-    if (stage_diffuse || stage_depth || stage_uber || stage_env || stage_color)
+    if (stage_diffuse || stage_depth || stage_uber || stage_env || stage_color || stage_water)
         return gnm_scene::draw_mesh_gpu(address, count, format, dma, visible,
-                                        stage_diffuse, stage_depth, stage_uber, stage_env, stage_color);
+                                        stage_diffuse, stage_depth, stage_uber, stage_env, stage_color, stage_water);
     return gnm_scene::draw_mesh_gpu(address, count, format, dma, visible,
-                                    true, false, false, false, false);
+                                    true, false, false, false, false, false);
 #endif
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     if (!count || count % 3 || count > dma.num_words)
