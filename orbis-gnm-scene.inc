@@ -1382,7 +1382,12 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (stage_uber && uber_pack == 2 && unique_count <= kUberBucketMaxVerts && out_indices <= kUberBucketMaxIdx) {
+    const u32 cur_blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
+    const bool cur_blend_off = (cur_blend0 == 0u) ||
+        ((cur_blend0 & 31u) == 1u && ((cur_blend0 >> 8) & 31u) == 0u && ((cur_blend0 >> 5) & 7u) == 0u);
+    const bool cur_opaque = xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable && cur_blend_off;
+
+    if (cur_opaque && stage_uber && uber_pack == 2 && unique_count <= kUberBucketMaxVerts && out_indices <= kUberBucketMaxIdx) {
         ensure_init();
         const u32 b = uber_bools;
         const GLuint tex0 = (b & 1u) ? bind_xenos_texture(0, 0, true) : zero_tex;
@@ -1453,8 +1458,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (stage_uber && uber_pack == 3 && unique_count <= kUberNormMaxVerts && out_indices <= kUberNormMaxIdx &&
-        xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable) {
+    if (cur_opaque && stage_uber && uber_pack == 3 && unique_count <= kUberNormMaxVerts && out_indices <= kUberNormMaxIdx) {
         ensure_init();
         const u32 b = uber_bools;
         const GLuint tex[4]{
@@ -1527,7 +1531,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if ((stage_diffuse || stage_color) && unique_count <= kDiffBucketMaxVerts && out_indices <= kDiffBucketMaxIdx) {
+    if (cur_opaque && (stage_diffuse || stage_color) && unique_count <= kDiffBucketMaxVerts && out_indices <= kDiffBucketMaxIdx) {
         ensure_init();
         const GLuint tex0 = stage_diffuse ? bind_xenos_texture(0, 0, true) : zero_tex;
         const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
@@ -1585,7 +1589,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (stage_env) flush_diff_batch();
+    if (!cur_opaque) { flush_uber_batch(); flush_diff_batch(); flush_depth_batch(); }
+    else if (stage_env) flush_diff_batch();
     if (depth_batch_indices) {
         reg::RB_DEPTHCONTROL dc{}; dc.value = depth_batch_state[0];
         if (dc.z_write_enable) { flush_uber_batch(); flush_diff_batch(); flush_depth_batch(); }
