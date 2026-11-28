@@ -3082,25 +3082,16 @@ static bool draw_quad_list_gpu(u32 count) {
     static u32 program[65536];
     static std::optional<rex::gpu::ShaderInterpreter> cached_quad_vs;
     static u64 cached_quad_hash = 0;
-    if (!cached_quad_vs || cached_quad_hash != xenos_shaders[0].hash) {
+    if (xenos_shaders[0].hash != 0x2e6276f399f0694full &&
+        (!cached_quad_vs || cached_quad_hash != xenos_shaders[0].hash)) {
         for (u32 w = 0; w < xenos_shaders[0].words; ++w)
             program[w] = read_word(xenos_shaders[0].code + 4 * w);
-        static bool qvs_dumped = false;
-        if (!qvs_dumped && xenos_shaders[0].hash == 0x2e6276f399f0694full) {
-            qvs_dumped = true;
-            const int fd = sceKernelOpen("/otosave/.qvs.bin", 0x0601, 0644); // O_WRONLY|O_CREAT|O_TRUNC
-            if (fd >= 0) {
-                sceKernelWrite(fd, xenos_shaders[0].code, xenos_shaders[0].words * 4);
-                sceKernelClose(fd);
-            }
-        }
         cached_quad_vs.emplace(register_file,
                                [](u32 a, u32 n) -> const u8* { return gpu_memory(a, n); });
         cached_quad_vs->SetShader(ShaderType::kVertex, program);
         cached_quad_vs->SetTextureRead(read_mesh_texture);
         cached_quad_hash = xenos_shaders[0].hash;
     }
-    auto& vs = *cached_quad_vs;
 
     flush_uber_batch();
     flush_diff_batch();
@@ -3135,29 +3126,65 @@ static bool draw_quad_list_gpu(u32 count) {
 
     const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
     const u16 vbase = u16(quad_batch_verts);
-    for (u32 i = 0; i < count; ++i) {
-        MeshVertex v{};
-        vs.SetExportSink(&v);
-        std::fill_n(vs.GetTempRegisters(), kMaxShaderTempRegisters * 4, 0.f);
-        vs.GetTempRegisters()[0] = float((i + indx_offset) & 0xffffffu);
-        vs.Execute();
-        for (float c : v.position) if (!std::isfinite(c)) return false;
-        if (std::fabs(v.position[3]) < 1e-4f) {
-            v.position[2] += 1600.f;
-            v.position[3] = 1600.f;
-        }
-        float* dst = quad_batch_vbuf + (quad_batch_verts + i) * 12;
-        std::memcpy(dst, v.position, 16);
-        std::memcpy(dst + 4, v.varyings[0], 16);
-        const float v1_sum = std::fabs(v.varyings[1][0]) + std::fabs(v.varyings[1][1]) +
-                             std::fabs(v.varyings[1][2]) + std::fabs(v.varyings[1][3]);
-        if (v1_sum > 0.0001f) {
-            dst[8]  = v.varyings[1][0] * c0[0];
-            dst[9]  = v.varyings[1][1] * c0[1];
-            dst[10] = v.varyings[1][2] * c0[2];
-            dst[11] = v.varyings[1][3] * c0[3];
-        } else {
+    gnm_vs::VStream qvf0{};
+    if (xenos_shaders[0].hash == 0x2e6276f399f0694full && qvf0.init(0)) {
+        gnm_vs::VSConsts qvc{}; qvc.init();
+        const float* m0 = qvc.c(0); const float* m1 = qvc.c(1);
+        const float* m2 = qvc.c(2); const float* m3 = qvc.c(3);
+        for (u32 i = 0; i < count; ++i) {
+            const u32 off = ((i + indx_offset) & 0xffffffu) * 5u;
+            u32 rw0, rw1, rw2, rw3, rw4;
+            if (qvf0.is_bswap32 && off + 5u <= qvf0.size_words) {
+                const u32* p = qvf0.base_words + off;
+                rw0 = __builtin_bswap32(p[0]); rw1 = __builtin_bswap32(p[1]);
+                rw2 = __builtin_bswap32(p[2]); rw3 = __builtin_bswap32(p[3]);
+                rw4 = __builtin_bswap32(p[4]);
+            } else {
+                rw0 = qvf0.load(off + 0); rw1 = qvf0.load(off + 1);
+                rw2 = qvf0.load(off + 2); rw3 = qvf0.load(off + 3);
+                rw4 = qvf0.load(off + 4);
+            }
+            const float px = std::bit_cast<float>(rw0);
+            const float py = std::bit_cast<float>(rw1);
+            const float pz = std::bit_cast<float>(rw2);
+            float ox = m0[0]*px + m0[1]*py + m0[2]*pz + m0[3];
+            float oy = m1[0]*px + m1[1]*py + m1[2]*pz + m1[3];
+            float oz = m2[0]*px + m2[1]*py + m2[2]*pz + m2[3];
+            float ow = m3[0]*px + m3[1]*py + m3[2]*pz + m3[3];
+            if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) || !std::isfinite(ow)) return false;
+            if (std::fabs(ow) < 1e-4f) { oz += 1600.f; ow = 1600.f; }
+            float* dst = quad_batch_vbuf + (quad_batch_verts + i) * 12;
+            dst[0] = ox; dst[1] = oy; dst[2] = oz; dst[3] = ow;
+            dst[4] = std::bit_cast<float>(rw3); dst[5] = std::bit_cast<float>(rw4);
+            dst[6] = 0.f; dst[7] = 0.f;
             dst[8] = c0[0]; dst[9] = c0[1]; dst[10] = c0[2]; dst[11] = c0[3];
+        }
+    } else {
+        auto& vs = *cached_quad_vs;
+        for (u32 i = 0; i < count; ++i) {
+            MeshVertex v{};
+            vs.SetExportSink(&v);
+            std::fill_n(vs.GetTempRegisters(), kMaxShaderTempRegisters * 4, 0.f);
+            vs.GetTempRegisters()[0] = float((i + indx_offset) & 0xffffffu);
+            vs.Execute();
+            for (float c : v.position) if (!std::isfinite(c)) return false;
+            if (std::fabs(v.position[3]) < 1e-4f) {
+                v.position[2] += 1600.f;
+                v.position[3] = 1600.f;
+            }
+            float* dst = quad_batch_vbuf + (quad_batch_verts + i) * 12;
+            std::memcpy(dst, v.position, 16);
+            std::memcpy(dst + 4, v.varyings[0], 16);
+            const float v1_sum = std::fabs(v.varyings[1][0]) + std::fabs(v.varyings[1][1]) +
+                                 std::fabs(v.varyings[1][2]) + std::fabs(v.varyings[1][3]);
+            if (v1_sum > 0.0001f) {
+                dst[8]  = v.varyings[1][0] * c0[0];
+                dst[9]  = v.varyings[1][1] * c0[1];
+                dst[10] = v.varyings[1][2] * c0[2];
+                dst[11] = v.varyings[1][3] * c0[3];
+            } else {
+                dst[8] = c0[0]; dst[9] = c0[1]; dst[10] = c0[2]; dst[11] = c0[3];
+            }
         }
     }
     for (u32 q = 0; q < count; q += 4) {
