@@ -1989,8 +1989,14 @@ REX_EXTERN(__imp__ExCreateThread) {
                               *checked(ctx.r13.u32 + 0x10c, 1);
     set_cpu(worker, cpu);
     if (!recycled) worker_count = index + 1;
-    if (pthread_create(&worker.host_thread, nullptr, worker_entry, &worker) ||
-        pthread_detach(worker.host_thread)) stop("host worker creation failed");
+    {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1u << 20);
+        const int rc = pthread_create(&worker.host_thread, &attr, worker_entry, &worker);
+        pthread_attr_destroy(&attr);
+        if (rc || pthread_detach(worker.host_thread)) stop("host worker creation failed");
+    }
     if (handle) write_word(handle, worker.handle);
     if (thread_id) write_word(thread_id, tid);
     ctx.r3.u64 = 0;
@@ -3425,10 +3431,22 @@ int main() {
     ctx.vscr.nj = 1;
     pthread_t display_thread;
     pthread_t command_thread;
-    if (pthread_create(&command_thread, nullptr, run_xenos_ring, nullptr) || pthread_detach(command_thread))
-        stop("Xenos command thread creation failed");
-    if (pthread_create(&display_thread, nullptr, run_vblank, nullptr) || pthread_detach(display_thread))
-        stop("Xenos VBlank worker failed");
+    {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 4u << 20); // 4 MiB stack for PS4 GLSL/ACO shader compiler
+        const int rc = pthread_create(&command_thread, &attr, run_xenos_ring, nullptr);
+        pthread_attr_destroy(&attr);
+        if (rc || pthread_detach(command_thread)) stop("Xenos command thread creation failed");
+    }
+    {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1u << 20);
+        const int rc = pthread_create(&display_thread, &attr, run_vblank, nullptr);
+        pthread_attr_destroy(&attr);
+        if (rc || pthread_detach(display_thread)) stop("Xenos VBlank worker failed");
+    }
     trace("OTOMEDIUS entering Xbox 360 xstart");
     xstart(ctx, guest_base);
     stop("guest returned before checkpoint");

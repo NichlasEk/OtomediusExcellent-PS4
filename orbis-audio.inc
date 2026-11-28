@@ -160,12 +160,19 @@ REX_EXTERN(__imp__XAudioRegisterRenderDriverClient) {
     client.port = port;
     write_word(output, audio_handle_base + slot);
     pthread_t thread;
-    if (pthread_create(&thread, nullptr, run_audio, &client)) {
-        sceAudioOutClose(port);
-        client = {};
-        write_word(output, 0);
-        ctx.r3.u64 = X_STATUS_NO_MEMORY;
-        return;
+    {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1u << 20);
+        const int rc = pthread_create(&thread, &attr, run_audio, &client);
+        pthread_attr_destroy(&attr);
+        if (rc) {
+            sceAudioOutClose(port);
+            client = {};
+            write_word(output, 0);
+            ctx.r3.u64 = X_STATUS_NO_MEMORY;
+            return;
+        }
     }
     if (pthread_detach(thread)) stop("audio worker detach failed");
     trace("OTOMEDIUS AUDIO CLIENT handle=%08x callback=%08x port=%d\n",

@@ -2137,7 +2137,11 @@ struct VsWorkerPool {
             static std::pair<VsWorkerPool*, unsigned> args[kWorkers];
             for (unsigned i = 0; i < kWorkers; ++i) {
                 args[i] = {this, i};
-                pthread_create(&threads[i], nullptr, entry, &args[i]);
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setstacksize(&attr, 512u << 10);
+                pthread_create(&threads[i], &attr, entry, &args[i]);
+                pthread_attr_destroy(&attr);
                 pthread_detach(threads[i]);
             }
         }
