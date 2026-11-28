@@ -2366,18 +2366,6 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             glUniform4fv(u_ws_vp1, 1, nvs_city1.c1);
             glUniform4fv(u_ws_vp2, 1, nvs_city1.c2);
             glUniform4fv(u_ws_vp3, 1, nvs_city1.c3);
-            {
-                const float roll_deg = std::atan2(nvs_city1.c0[1], std::hypot(nvs_city1.c0[0], nvs_city1.c0[2])) * 57.2957795f;
-                ::debug_menu::cam_roll_x10.store(int(roll_deg * 10.f), std::memory_order_relaxed);
-                static u32 cam_log_frame = 0;
-                if (std::fabs(roll_deg) > 0.25f && refl_frame_counter - cam_log_frame >= 10u) {
-                    cam_log_frame = refl_frame_counter;
-                    trace("OTOMEDIUS CAM f=%u roll=%.2fdeg vp0=%.3f,%.3f,%.3f vp1=%.3f,%.3f,%.3f",
-                          refl_frame_counter, roll_deg,
-                          nvs_city1.c0[0], nvs_city1.c0[1], nvs_city1.c0[2],
-                          nvs_city1.c1[0], nvs_city1.c1[1], nvs_city1.c1[2]);
-                }
-            }
             const float tv[4]{nvs_city1.t_axis[0], nvs_city1.t_axis[1], nvs_city1.t_axis[2], 0.f};
             const float bv[4]{nvs_city1.b_axis[0], nvs_city1.b_axis[1], nvs_city1.b_axis[2], 0.f};
             const float nv4[4]{nvs_city1.n_axis[0], nvs_city1.n_axis[1], nvs_city1.n_axis[2], 0.f};

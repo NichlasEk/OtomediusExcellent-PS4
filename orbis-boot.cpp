@@ -3387,6 +3387,51 @@ extern "C" void __assert_fail(const char*, const char*, int, const char*) {
     stop("generated PPC assertion");
 }
 
+// Override weak sub_8217ACA0 (matrix -> XYZ Euler angles).
+// The original PPC code computes rx = asinf(clamp(M[1][2] / cosf(ry), -1, 1)), which has a
+// sqrt(2*eps) singularity when ry ≈ ±90° and rx ≈ ±90° (Stage 1 ocean camera): a single
+// float32 ULP in M[0][2] (≈0.999982) shifts cos(ry) by ~1e-5 and creates +2.5°..+4.4°
+// positive-only horizon roll spikes. Using atan2(M[1][2], M[2][2]) in double precision is
+// algebraically identical (mod 2*pi) and completely eliminates the singularity.
+extern "C" void sub_8217ACA0(PPCContext& ctx, uint8_t* base) {
+    auto rd_f32 = [base](u32 addr) -> double {
+        const u32 bits = __builtin_bswap32(*reinterpret_cast<const u32*>(base + addr));
+        float v;
+        std::memcpy(&v, &bits, 4);
+        return double(v);
+    };
+    auto wr_f32 = [base](u32 addr, float v) {
+        u32 bits;
+        std::memcpy(&bits, &v, 4);
+        *reinterpret_cast<u32*>(base + addr) = __builtin_bswap32(bits);
+    };
+    const u32 out = ctx.r3.u32;
+    const u32 mat = ctx.r4.u32;
+    double m00 = rd_f32(mat + 0),  m01 = rd_f32(mat + 4),  m02 = rd_f32(mat + 8);
+    double m10 = rd_f32(mat + 16), m11 = rd_f32(mat + 20), m12 = rd_f32(mat + 24);
+    double m20 = rd_f32(mat + 32), m21 = rd_f32(mat + 36), m22 = rd_f32(mat + 40);
+    const double l0 = std::sqrt(m00 * m00 + m01 * m01 + m02 * m02);
+    const double l1 = std::sqrt(m10 * m10 + m11 * m11 + m12 * m12);
+    const double l2 = std::sqrt(m20 * m20 + m21 * m21 + m22 * m22);
+    if (l0 > 0.0) { m00 /= l0; m01 /= l0; m02 /= l0; }
+    if (l1 > 0.0) { m10 /= l1; m11 /= l1; m12 /= l1; }
+    if (l2 > 0.0) { m20 /= l2; m21 /= l2; m22 /= l2; }
+    const double s = std::clamp(m02, -1.0, 1.0);
+    const double ry = -std::asin(s);
+    const double cy = std::cos(ry);
+    double rx = 0.0, rz = 0.0;
+    if (std::fabs(cy) > 1e-7) {
+        rz = std::atan2(m01, m00);
+        rx = std::atan2(m12, m22);
+    } else {
+        rx = 0.0;
+        rz = std::atan2(-m10, m11);
+    }
+    wr_f32(out + 0, float(rx));
+    wr_f32(out + 4, float(ry));
+    wr_f32(out + 8, float(rz));
+}
+
 int main() {
     trace("OTOMEDIUS Orbis entry diagnostic");
     for (auto& bucket : lock_waiters)
