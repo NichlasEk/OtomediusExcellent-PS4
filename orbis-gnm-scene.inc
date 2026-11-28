@@ -294,8 +294,9 @@ struct FrameProf {
               vs_native_us * inv, vs2_us * inv, gl_draw_us * inv, tex_us * inv,
               quad_us * inv, draws / 60.0,
               draws_static / 60.0, draws_bucket / 60.0, draws_direct / 60.0, quad_draws / 60.0);
-        trace("OTOMEDIUS MAIN slp=%.2fms csw=%.2fms mmio=%.0f(%.2fms) top=%s:%.0f,%s:%.0f,%s:%.0f,%s:%.0f",
+        trace("OTOMEDIUS MAIN slp=%.2f csw=%.2f mmio=%.0f(%.2f) pres=%.2f clr=%.2f sq=%.2f top=%s:%.0f,%s:%.0f,%s:%.0f,%s:%.0f",
               mslp * inv, mcsw * inv, mmmio_c / 60.0, mmmio_u * inv,
+              present_us * inv, clr_us * inv, sq_us * inv,
               top_n[0], top_c[0] / 60.0, top_n[1], top_c[1] / 60.0,
               top_n[2], top_c[2] / 60.0, top_n[3], top_c[3] / 60.0);
         frames = 0;
@@ -1666,12 +1667,24 @@ static void apply_xenos_blend(u32 blend0) {
 float scene_clear_rgb[3]{0.f, 0.f, 0.f};
 float refl_clear_rgb[3]{0.f, 0.f, 0.f};
 
+static int cached_fbo = -1; // -1=unknown, 0=screen, 1=scene_fbo, 2=refl_fbo
+static bool mesh_state_valid = false;
+static u32 cached_mesh_state[4]{}; // depth, mode, mask, blend0
+
+static void invalidate_gl_state() {
+    cached_fbo = -1;
+    mesh_state_valid = false;
+}
+
 static void begin_scene_if_needed() {
     ensure_init();
     if (active_is_refl) {
-        glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
-        glViewport(0, 0, 320, 180);
-        glDisable(GL_SCISSOR_TEST);
+        if (cached_fbo != 2) {
+            glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
+            glViewport(0, 0, 320, 180);
+            glDisable(GL_SCISSOR_TEST);
+            cached_fbo = 2;
+        }
         if (!refl_cleared_this_frame) {
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glDepthMask(GL_TRUE);
@@ -1680,13 +1693,17 @@ static void begin_scene_if_needed() {
             if (clear_depth) clear_depth(0.0); // Reverse-Z clear
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             refl_cleared_this_frame = true;
+            mesh_state_valid = false;
         }
         refl_drawn_this_frame = true;
         return;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
-    glViewport(0, 0, 1280, 720);
-    glDisable(GL_SCISSOR_TEST);
+    if (cached_fbo != 1) {
+        glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
+        glViewport(0, 0, 1280, 720);
+        glDisable(GL_SCISSOR_TEST);
+        cached_fbo = 1;
+    }
     if (!scene_cleared_this_frame) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);
@@ -1695,38 +1712,57 @@ static void begin_scene_if_needed() {
         if (clear_depth) clear_depth(0.0); // Reverse-Z clear
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         scene_cleared_this_frame = true;
+        mesh_state_valid = false;
     }
     scene_drawn_this_frame = true;
 }
 
 static void apply_mesh_state() {
     using namespace rex::xenos;
-    const auto depth = xenos_reg<reg::RB_DEPTHCONTROL>();
-    const auto mode = xenos_reg<reg::PA_SU_SC_MODE_CNTL>();
+    const u32 depth_u32 = xenos_registers[unsigned(Register::RB_DEPTHCONTROL)];
+    const u32 mode_u32 = xenos_registers[unsigned(Register::PA_SU_SC_MODE_CNTL)];
     const u32 mask = xenos_registers[unsigned(Register::RB_COLOR_MASK)];
     const u32 blend0 = xenos_registers[unsigned(Register::RB_BLENDCONTROL0)];
-
-    glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
-    if (depth.z_enable) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(map_compare(unsigned(depth.zfunc)));
-        glDepthMask(depth.z_write_enable ? GL_TRUE : GL_FALSE);
-    } else {
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
+    if (mesh_state_valid &&
+        cached_mesh_state[0] == depth_u32 && cached_mesh_state[1] == mode_u32 &&
+        cached_mesh_state[2] == mask && cached_mesh_state[3] == blend0) {
+        return;
     }
-    glDisable(GL_STENCIL_TEST);
-    apply_xenos_blend(blend0);
-    if (mode.cull_front && mode.cull_back) {
-        glEnable(GL_CULL_FACE);
-        glCullFace(GL_FRONT_AND_BACK);
-    } else if (mode.cull_front || mode.cull_back) {
-        glEnable(GL_CULL_FACE);
-        glFrontFace(mode.face ? GL_CW : GL_CCW);
-        glCullFace(mode.cull_front ? GL_FRONT : GL_BACK);
-    } else {
-        glDisable(GL_CULL_FACE);
+    const bool full = !mesh_state_valid;
+    if (full || cached_mesh_state[2] != mask)
+        glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
+    if (full || cached_mesh_state[0] != depth_u32) {
+        const auto depth = xenos_reg<reg::RB_DEPTHCONTROL>();
+        if (depth.z_enable) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(map_compare(unsigned(depth.zfunc)));
+            glDepthMask(depth.z_write_enable ? GL_TRUE : GL_FALSE);
+        } else {
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+        }
     }
+    if (full) glDisable(GL_STENCIL_TEST);
+    if (full || cached_mesh_state[3] != blend0)
+        apply_xenos_blend(blend0);
+    if (full || cached_mesh_state[1] != mode_u32) {
+        const auto mode = xenos_reg<reg::PA_SU_SC_MODE_CNTL>();
+        if (mode.cull_front && mode.cull_back) {
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_FRONT_AND_BACK);
+        } else if (mode.cull_front || mode.cull_back) {
+            glEnable(GL_CULL_FACE);
+            glFrontFace(mode.face ? GL_CW : GL_CCW);
+            glCullFace(mode.cull_front ? GL_FRONT : GL_BACK);
+        } else {
+            glDisable(GL_CULL_FACE);
+        }
+    }
+    cached_mesh_state[0] = depth_u32;
+    cached_mesh_state[1] = mode_u32;
+    cached_mesh_state[2] = mask;
+    cached_mesh_state[3] = blend0;
+    mesh_state_valid = true;
 }
 
 static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts, unsigned n_attribs,
@@ -1757,6 +1793,7 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
     glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(n_indices * sizeof(u16)), idx);
     glDrawElements(GL_TRIANGLES, GLsizei(n_indices), GL_UNSIGNED_SHORT, nullptr);
+    mesh_state_valid = false;
     if (prof.enabled) {
         prof.gl_draw_us += sceKernelGetProcessTime() - t0;
         ++prof.draws;
@@ -2273,10 +2310,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             const float c234[4]{c2[0], c3[0], c4[0], tex5 == refl_color_tex ? 1.f : 0.f};
             glUniform4fv(u_ws_c0, 1, c0); glUniform4fv(u_ws_c1, 1, c1);
             glUniform4fv(u_ws_c234, 1, c234); glUniform4fv(u_ws_c255, 1, c255);
-            glBindBuffer(GL_ARRAY_BUFFER, entry->vbo);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(0));
-            for (unsigned a = 1; a < 14; ++a) glDisableVertexAttribArray(a);
+            ps4glBindInterleavedFloat4VBO(entry->vbo, 1u);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
             glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
             if (prof.enabled) { prof.gl_draw_us += sceKernelGetProcessTime() - gl0; ++prof.draws; ++prof.draws_static; }
@@ -2289,9 +2323,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     // vertices in GL_STATIC_DRAW VBO/IBO, does 30ns AABB cull, and shades 100% on PS4 GPU.
     // Smaller meshes stay in buckets so draw count stays low.
     const bool static_uber_ok = native_vs == NativeVS::Uber && nvs_uber.static_mesh && count <= 65536 && (
-        (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 600) ||
-        (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 300) ||
-        (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && count >= 300));
+        (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 150) ||
+        (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 150) ||
+        (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && count >= 150));
     if (static_uber_ok) {
         const bool need_tb = (uber_pack == 3);
         const auto vf0_desc = register_file.GetVertexFetch(95u);
@@ -2597,23 +2631,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 glUniform4fv(u_uns.uvoff, 1, uvoff);
             }
 
-            glBindBuffer(GL_ARRAY_BUFFER, entry->vbo);
-            const GLsizei stride_b = need_tb ? 80 : 48;
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride_b, reinterpret_cast<const void*>(0));
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride_b, reinterpret_cast<const void*>(16));
-            glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride_b, reinterpret_cast<const void*>(32));
-            if (need_tb) {
-                glEnableVertexAttribArray(3);
-                glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride_b, reinterpret_cast<const void*>(48));
-                glEnableVertexAttribArray(4);
-                glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, stride_b, reinterpret_cast<const void*>(64));
-                for (unsigned a = 5; a < 14; ++a) glDisableVertexAttribArray(a);
-            } else {
-                for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
-            }
+            ps4glBindInterleavedFloat4VBO(entry->vbo, need_tb ? 5u : 3u);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
             glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
             if (prof.enabled) {
@@ -3292,6 +3310,7 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     int gw = 0, gh = 0;
     if (cordial_gl_geometry(&gw, &gh)) stop("GNM scene_filter geometry failed");
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    invalidate_gl_state();
     glViewport(0, 0, gw, gh);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -3370,6 +3389,7 @@ static bool clear_backbuffer_gpu(bool force_black = false) {
     int gw = 0, gh = 0;
     cordial_gl_geometry(&gw, &gh);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    invalidate_gl_state();
     glViewport(0, 0, gw, gh);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -3434,6 +3454,7 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
         int gw = 0, gh = 0;
         cordial_gl_geometry(&gw, &gh);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    invalidate_gl_state();
         glViewport(0, 0, gw, gh);
     }
     glDisable(GL_SCISSOR_TEST);
@@ -3550,6 +3571,7 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
         int gw = 0, gh = 0;
         cordial_gl_geometry(&gw, &gh);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    invalidate_gl_state();
         glViewport(0, 0, gw, gh);
     }
     glDisable(GL_SCISSOR_TEST);
@@ -3659,6 +3681,7 @@ static bool draw_movie_gpu() {
     int gw = 0, gh = 0;
     cordial_gl_geometry(&gw, &gh);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    invalidate_gl_state();
     glViewport(0, 0, gw, gh);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);

@@ -3114,7 +3114,7 @@ void* run_xenos_ring(void*) {
             const u32 pending = (end - start) & mask;
             const u8* ring_data = xenos_ring.data;
             guard.release();
-            u32 budget = 0x40000;
+            u32 budget = 0x400000;
 #ifdef OTOMEDIUS_GNM
             const u64 rt0 = gnm_scene::prof.enabled ? sceKernelGetProcessTime() : 0;
 #endif
