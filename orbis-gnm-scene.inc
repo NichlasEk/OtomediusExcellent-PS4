@@ -3,6 +3,7 @@
 // Reuses the existing gl_bridge/Vulkan-PS4/OpenGNM stack to move pixel shading, rasterization,
 // depth testing, blending, and texture sampling off the CPU onto the PS4 GPU.
 #include "orbis-gnm-vs.inc"
+#include "orbis-debug-menu.inc"
 
 extern "C" void* ps4glAllocDirectStaticVBO(GLuint vbo, size_t bytes, uint64_t* out_epoch);
 extern "C" void ps4glBindInterleavedFloat4VBO(GLuint vbo, unsigned n_attribs);
@@ -270,6 +271,9 @@ struct FrameProf {
         const double dt_ms = double(now - window_start_us) / 1000.0;
         const double fps = dt_ms > 0.0 ? (60000.0 / dt_ms) : 0.0;
         const double inv = 1.0 / (60.0 * 1000.0);
+        debug_menu::last_fps_x10.store(unsigned(fps * 10.0 + 0.5), std::memory_order_relaxed);
+        debug_menu::last_gl_x10.store(unsigned(gl_draw_us * inv * 10.0 + 0.5), std::memory_order_relaxed);
+        debug_menu::last_draws.store(unsigned(draws / 60u), std::memory_order_relaxed);
         const u64 slp = guest_sleep_us.exchange(0, std::memory_order_relaxed);
         const u64 mw = main_wait_us.exchange(0, std::memory_order_relaxed);
         const u64 mslp = main_sleep_us.exchange(0, std::memory_order_relaxed);
@@ -2168,11 +2172,15 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                           bool stage_color = false, bool stage_water = false, bool stage_unlit = false,
                           bool stage_parallax = false) {
     using namespace rex::xenos;
-    // Route first 320x180 reflection pass to refl_fbo (60 Hz, sky + major buildings only);
+    // Route first 320x180 reflection pass to refl_fbo (rate controlled by debug_menu::refl_mode);
     // skip later 320x180 bloom passes, other offscreen targets, and Tile 1.
     const u32 color_base = xenos_reg<reg::RB_COLOR_INFO>().color_base;
     const u32 surf_pitch = xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch;
-    const bool is_refl = (color_base == 0 && surf_pitch == 320u && !refl_resolved_this_frame);
+    const int rm = debug_menu::refl_mode.load(std::memory_order_relaxed);
+    const bool refl_due = (rm == 0) ? true : (rm == 1) ? ((refl_frame_counter & 1u) == 0u) :
+                          (rm == 2) ? ((refl_frame_counter & 3u) == 0u) : false;
+    const bool is_refl = (color_base == 0 && surf_pitch == 320u && !refl_resolved_this_frame &&
+                          (refl_due || (rm != 3 && !refl_resolved_addr)));
     if (!is_refl && (color_base != 0 || surf_pitch < 1280u)) {
         visible = 0;
         return true;
@@ -3809,7 +3817,7 @@ static void flush_quad_batch() {
     const u32 mask = quad_batch_state[1];
     const u32 blend0 = quad_batch_state[2];
     glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0);
-    if (depth.z_enable) {
+    if (depth.z_enable && !debug_menu::quad_no_depth.load(std::memory_order_relaxed)) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(map_compare(unsigned(depth.zfunc)));
         glDepthMask(depth.z_write_enable ? GL_TRUE : GL_FALSE);
@@ -4024,6 +4032,10 @@ void flush_before_present() {
     flush_diff_batch();
     flush_depth_batch();
     flush_quad_batch();
+    if (initialized) {
+        debug_menu_ui::render_overlay(prog_sprite, u_sprite_alpha, sprite_vbo, sprite_ibo);
+        invalidate_gl_state();
+    }
 }
 
 void end_frame() {

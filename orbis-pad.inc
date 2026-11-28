@@ -62,6 +62,53 @@ rex::xam::X_INPUT_GAMEPAD encode_pad(const OrbisPadData& state) {
 
 extern "C" u32 otomedius_video_frame_count();
 
+namespace debug_menu {
+std::atomic<bool> open{false};
+std::atomic<bool> show_fps{true};
+std::atomic<int> refl_mode{0};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF
+std::atomic<bool> quad_no_depth{false};
+std::atomic<int> cursor{0};
+std::atomic<unsigned> last_fps_x10{0};
+std::atomic<unsigned> last_gl_x10{0};
+std::atomic<unsigned> last_draws{0};
+
+static u16 prev_dbg_buttons = 0;
+
+static void on_pad_input(u16& buttons) {
+    const u16 pressed = buttons & ~prev_dbg_buttons;
+    const bool combo_now = (buttons & 0x00c0u) == 0x00c0u; // L3 (0x40) + R3 (0x80) = X + M on keyboard
+    const bool combo_prev = (prev_dbg_buttons & 0x00c0u) == 0x00c0u;
+    prev_dbg_buttons = buttons;
+    if (combo_now && !combo_prev) {
+        const bool next = !open.load(std::memory_order_relaxed);
+        open.store(next, std::memory_order_relaxed);
+        trace("OTOMEDIUS DEBUG MENU %s", next ? "OPEN" : "CLOSE");
+        buttons = 0;
+        return;
+    }
+    if (!open.load(std::memory_order_relaxed)) return;
+    int cur = cursor.load(std::memory_order_relaxed);
+    if (pressed & 0x0001u) cur = (cur + 3) & 3; // Up
+    if (pressed & 0x0002u) cur = (cur + 1) & 3; // Down
+    cursor.store(cur, std::memory_order_relaxed);
+    const int delta = (pressed & 0x0008u) ? 1 : (pressed & 0x0004u) ? -1 : (pressed & 0x1000u) ? 1 : 0;
+    if (delta != 0) {
+        if (cur == 0) {
+            int rm = (refl_mode.load(std::memory_order_relaxed) + delta + 4) & 3;
+            refl_mode.store(rm, std::memory_order_relaxed);
+        } else if (cur == 1) {
+            quad_no_depth.store(!quad_no_depth.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        } else if (cur == 2) {
+            show_fps.store(!show_fps.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        } else if (cur == 3) {
+            open.store(false, std::memory_order_relaxed);
+        }
+    }
+    if (pressed & 0x2000u) open.store(false, std::memory_order_relaxed); // B/Circle closes
+    buttons = 0; // Consume input while debug menu is open.
+}
+} // namespace debug_menu
+
 REX_EXTERN(__imp__XamInputGetState) {
     KernelLock guard;
     OrbisPadData pad{};
@@ -69,6 +116,11 @@ REX_EXTERN(__imp__XamInputGetState) {
     ctx.r3.u64 = read_pad(ctx.r3.u32, ctx.r4.u32, pad) ? 0 : rex::kernel::X_ERROR_DEVICE_NOT_CONNECTED;
     if (ctx.r3.u64) return;
     auto state = encode_pad(pad);
+    {
+        u16 btns = state.buttons;
+        debug_menu::on_pad_input(btns);
+        state.buttons = btns;
+    }
     // Optional deterministic menu autopilot for unfocused benchmark runs (only active if /otosave/.autopad exists).
     static int autopad_checked = 0;
     if (!autopad_checked) {
