@@ -1355,10 +1355,11 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         : (native_vs == NativeVS::Uber && nvs_uber.nm_const_lights) ? 3
         : 0;
 
-    // Fast GPU-side static mesh path: caches decoded (pos,uv,nrm,col) in GL_STATIC_DRAW VBO/IBO,
-    // does 30ns AABB frustum cull, and runs vertex lighting on the PS4 GPU (0 CPU vertex work!).
+    // Fast GPU-side static mesh path for large static meshes (count >= 600): caches decoded
+    // (pos,uv,nrm,col) in GL_STATIC_DRAW VBO/IBO, does 30ns AABB cull, and shades on PS4 GPU.
+    // Smaller meshes stay in UberBucket so draw count stays low.
     if (native_vs == NativeVS::Uber && nvs_uber.static_mesh && !nvs_uber.normal_map_branch &&
-        uber_pack == 2 && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count <= 65536) {
+        uber_pack == 2 && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 600 && count <= 65536) {
         const auto vf0_desc = register_file.GetVertexFetch(95u);
         const u32 vf0_addr = vf0_desc.address * 4u;
         const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
@@ -1907,7 +1908,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (cur_opaque && (stage_diffuse || stage_color) && unique_count <= kDiffBucketMaxVerts && out_indices <= kDiffBucketMaxIdx) {
+    if (cur_opaque && native_vs != NativeVS::City1 && (stage_diffuse || stage_color) &&
+        unique_count <= kDiffBucketMaxVerts && out_indices <= kDiffBucketMaxIdx) {
         ensure_init();
         const GLuint tex0 = stage_diffuse ? bind_xenos_texture(0, 0, true) : zero_tex;
         const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
@@ -1965,7 +1967,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
-    if (!cur_opaque) { flush_uber_batch(); flush_diff_batch(); flush_depth_batch(); }
+    if (!cur_opaque || native_vs == NativeVS::City1) { flush_uber_batch(); flush_diff_batch(); flush_depth_batch(); }
     else if (stage_env) flush_diff_batch();
     if (depth_batch_indices) {
         reg::RB_DEPTHCONTROL dc{}; dc.value = depth_batch_state[0];
