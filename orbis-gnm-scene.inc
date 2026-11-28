@@ -877,6 +877,8 @@ static void apply_xenos_blend(u32 blend0) {
     }
 }
 
+static float scene_clear_rgb[3]{0.f, 0.f, 0.f};
+
 static void begin_scene_if_needed() {
     ensure_init();
     glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
@@ -885,7 +887,7 @@ static void begin_scene_if_needed() {
     if (!scene_cleared_this_frame) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClearColor(scene_clear_rgb[0], scene_clear_rgb[1], scene_clear_rgb[2], 1.0f);
         auto clear_depth = reinterpret_cast<void (*)(double)>(cordial_gl_proc("glClearDepth"));
         if (clear_depth) clear_depth(0.0); // Reverse-Z clear
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1145,8 +1147,13 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                           bool stage_diffuse, bool stage_depth, bool stage_uber, bool stage_env,
                           bool stage_color = false) {
     using namespace rex::xenos;
-    // Skip Tile 1 (window_y_offset < 0) of Xenos predicated tiling: our 1280x720 GPU FBO
-    // already renders the entire screen on Tile 0 (window_y_offset == 0).
+    // Skip offscreen EDRAM targets (e.g. 320x180 water reflection / bloom / shadow maps)
+    // and Tile 1 (window_y_offset < 0) of Xenos predicated tiling.
+    if (xenos_reg<reg::RB_COLOR_INFO>().color_base != 0 ||
+        xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch < 1280u) {
+        visible = 0;
+        return true;
+    }
     const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
     if (win_off.window_y_offset < 0) {
         visible = count / 3;
@@ -1772,7 +1779,7 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
 static bool clear_backbuffer_gpu(bool force_black = false) {
     using namespace rex::xenos;
     const auto target = xenos_reg<reg::RB_COLOR_INFO>();
-    if (target.color_base != 0) return true; // Offscreen EDRAM clears (e.g. bloom tiles) are unused in GNM mode.
+    if (target.color_base != 0 || xenos_reg<reg::RB_SURFACE_INFO>().surface_pitch < 1280u) return true; // Offscreen EDRAM clears unused in GNM mode.
     const u64 ct0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     ensure_init();
     float r = 0.f, g = 0.f, b = 0.f, a = 1.f;
@@ -1793,6 +1800,7 @@ static bool clear_backbuffer_gpu(bool force_black = false) {
                 a = std::clamp(wf(6), 0.f, 1.f);
             }
         }
+        scene_clear_rgb[0] = r; scene_clear_rgb[1] = g; scene_clear_rgb[2] = b;
     }
     int gw = 0, gh = 0;
     cordial_gl_geometry(&gw, &gh);
