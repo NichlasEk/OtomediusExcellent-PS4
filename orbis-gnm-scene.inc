@@ -108,6 +108,60 @@ struct TexCacheEntry {
 static constexpr unsigned kTexCacheSlots = 512;
 static TexCacheEntry tex_cache[kTexCacheSlots]{};
 static unsigned tex_cache_next = 0;
+
+struct FrameProf {
+    bool checked = false;
+    bool enabled = false;
+    unsigned frames = 0;
+    u64 window_start_us = 0;
+    u64 mesh_us = 0;
+    u64 vs_native_us = 0;
+    u64 vs_interp_us = 0;
+    u64 gl_draw_us = 0;
+    u64 tex_us = 0;
+    u64 sprite_us = 0;
+    u64 present_us = 0;
+    unsigned draws = 0;
+    unsigned mesh_draws = 0;
+    unsigned interp_draws = 0;
+    unsigned interp_verts = 0;
+    unsigned native_verts = 0;
+    u64 top_interp_vs = 0;
+    u64 top_interp_ps = 0;
+    unsigned top_interp_verts = 0;
+    void init_once() {
+        if (checked) return;
+        checked = true;
+        const int fd = sceKernelOpen("/otosave/.prof", 0, 0);
+        if (fd >= 0) {
+            sceKernelClose(fd);
+            enabled = true;
+            window_start_us = sceKernelGetProcessTime();
+        }
+    }
+    void on_present() {
+        if (!enabled) return;
+        if (++frames < 60) return;
+        const u64 now = sceKernelGetProcessTime();
+        const double dt_ms = double(now - window_start_us) / 1000.0;
+        const double fps = dt_ms > 0.0 ? (60000.0 / dt_ms) : 0.0;
+        const double inv = 1.0 / (60.0 * 1000.0);
+        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms mesh=%.2f vs_nat=%.2f vs_int=%.2f gl=%.2f tex=%.2f spr=%.2f pres=%.2f draws=%.1f mesh_d=%.1f int_d=%.1f int_v=%.0f nat_v=%.0f top_int=%016llx/%016llx(%u)",
+              fps, dt_ms / 60.0, mesh_us * inv, vs_native_us * inv, vs_interp_us * inv,
+              gl_draw_us * inv, tex_us * inv, sprite_us * inv, present_us * inv,
+              draws / 60.0, mesh_draws / 60.0, interp_draws / 60.0,
+              interp_verts / 60.0, native_verts / 60.0,
+              static_cast<unsigned long long>(top_interp_vs),
+              static_cast<unsigned long long>(top_interp_ps), top_interp_verts);
+        frames = 0;
+        window_start_us = now;
+        mesh_us = vs_native_us = vs_interp_us = gl_draw_us = tex_us = sprite_us = present_us = 0;
+        draws = mesh_draws = interp_draws = interp_verts = native_verts = 0;
+        top_interp_vs = top_interp_ps = 0;
+        top_interp_verts = 0;
+    }
+};
+static FrameProf prof{};
 static u32 rgba_upload_buf[2048 * 2048];
 
 static u64 fast_hash_bytes(const u8* data, u32 len) {
@@ -659,11 +713,13 @@ static void ensure_init() {
 
 static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid) {
     using namespace rex::xenos;
+    const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     TextureSampler sampler;
     if (!sampler.bind(xenos_slot, allow_invalid) || !sampler.bytes ||
         sampler.width * sampler.height > 2048u * 2048u) {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, zero_tex);
+        if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
         return zero_tex;
     }
     const u64 h = fast_hash_bytes(sampler.bytes, sampler.storage_bytes);
@@ -715,6 +771,7 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);
     }
+    if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
     return tex;
 }
 
@@ -834,6 +891,7 @@ static void apply_mesh_state() {
 
 static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts, unsigned n_attribs,
                                 const u16* idx, unsigned n_indices) {
+    const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     const size_t vbytes = size_t(n_verts) * n_attribs * 16u;
     void* direct = ps4glProgramIsContiguousFloat4(prog, n_attribs)
                        ? ps4glAllocDirectStaticVBO(direct_vbo, vbytes, nullptr)
@@ -859,6 +917,10 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
     glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(n_indices * sizeof(u16)), idx);
     glDrawElements(GL_TRIANGLES, GLsizei(n_indices), GL_UNSIGNED_SHORT, nullptr);
+    if (prof.enabled) {
+        prof.gl_draw_us += sceKernelGetProcessTime() - t0;
+        ++prof.draws;
+    }
 }
 
 static void flush_depth_batch() {
@@ -1002,6 +1064,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         return true;
     }
 
+    const u64 prof_t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
+    if (prof.enabled) ++prof.mesh_draws;
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     if (!count || count % 3 || count > dma.num_words) return false;
     const unsigned bytes = ((address & 3) + count * width + 3) & ~3u;
@@ -1135,6 +1199,22 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             gpu_idx_buf[out_indices++] = tri_idx[1];
             gpu_idx_buf[out_indices++] = tri_idx[2];
             ++visible;
+        }
+    }
+    if (prof.enabled) {
+        const u64 dt = sceKernelGetProcessTime() - prof_t0;
+        if (native_vs == NativeVS::None) {
+            prof.vs_interp_us += dt;
+            ++prof.interp_draws;
+            prof.interp_verts += unique_count;
+            if (unique_count > prof.top_interp_verts) {
+                prof.top_interp_verts = unique_count;
+                prof.top_interp_vs = vs_hash;
+                prof.top_interp_ps = xenos_shaders[1].hash;
+            }
+        } else {
+            prof.vs_native_us += dt;
+            prof.native_verts += unique_count;
         }
     }
     if (!out_indices) return true;
@@ -1450,6 +1530,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     }
 
     draw_interleaved_f4(prog, gpu_vtx_buf, unique_count, 1u + n_varyings, gpu_idx_buf, out_indices);
+    if (prof.enabled) prof.mesh_us += sceKernelGetProcessTime() - prof_t0;
     if (++gpu_mesh_draws <= 3)
         trace("OTOMEDIUS GNM MESH DRAW #%u unique=%u indices=%u ps=%016llx",
               gpu_mesh_draws, unique_count, out_indices,
@@ -1458,6 +1539,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
 }
 
 static bool present_scene_filter_gpu(u32 tex_addr) {
+    prof.init_once();
+    const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
@@ -1499,6 +1582,10 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     static unsigned scene_presents = 0;
     if (++scene_presents <= 3)
         trace("OTOMEDIUS GNM SCENE PRESENT #%u tex_addr=%08x", scene_presents, tex_addr);
+    if (prof.enabled) {
+        prof.present_us += sceKernelGetProcessTime() - t0;
+        prof.on_present();
+    }
     return true;
 }
 
@@ -1642,6 +1729,7 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
     const float bias_y = (viewport.vport_y_offset_ena ? reg_float(Register::PA_CL_VPORT_YOFFSET) : 0.f) +
                          (offset_enabled ? float(offset.window_y_offset) : 0.f);
 
+    const u64 spr_t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     const unsigned width = format == IndexFormat::kInt32 ? 4 : 2;
     const unsigned bytes = ((address & 3) + count * width + 3) & ~3u;
     const u8* indices = gpu_memory(address & ~3u, bytes);
@@ -1731,6 +1819,10 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
     glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 32, reinterpret_cast<const void*>(24));
     for (unsigned a = 3; a < 14; ++a) glDisableVertexAttribArray(a);
     glDrawElements(GL_TRIANGLES, GLsizei(i_out), GL_UNSIGNED_SHORT, nullptr);
+    if (prof.enabled) {
+        prof.sprite_us += sceKernelGetProcessTime() - spr_t0;
+        ++prof.draws;
+    }
     return true;
 }
 

@@ -44,6 +44,10 @@ extern "C" int access(const char* path, int) {
         std::strcmp(path, "/data/cordial-pack-skip-prefix-zero") == 0 ||
         std::strcmp(path, "/data/cordial-profile-no-api-time") == 0)
         return 0;
+    if (std::strncmp(path, "/data/cordial-", 14) == 0) {
+        errno = ENOENT;
+        return -1;
+    }
     const int fd = sceKernelOpen(path, 0, 0);
     if (fd >= 0) {
         sceKernelClose(fd);

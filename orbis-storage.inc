@@ -221,8 +221,14 @@ REX_EXTERN(__imp__XamContentCreateEx) {
         else if ((mode == 3 || mode == 5) && !existing) result = X_ERROR_PATH_NOT_FOUND;
         else if (mode >= 1 && mode <= 5) {
             if (existing && (mode == 2 || mode == 5)) {
-                // Retain existing user data unless replacement of the container is implemented.
-                result = X_ERROR_ACCESS_DENIED;
+                if (!store_content_file(path,".content",record,content_record_size)) {
+                    result = X_ERROR_ACCESS_DENIED;
+                } else {
+                    std::strcpy(m->root,root);
+                    std::strcpy(m->path,path);
+                    result = X_ERROR_SUCCESS;
+                    disposition = 2;
+                }
             } else if (!existing && sceKernelMkdir(path,0700)) {
                 result = X_ERROR_ACCESS_DENIED;
             } else if (!existing && !store_content_file(path,".content",record,content_record_size)) {

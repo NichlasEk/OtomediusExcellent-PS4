@@ -540,5 +540,25 @@ bool draw_indexed_material(u32 address, u32 count, rex::xenos::IndexFormat forma
         }
         return true;
     }
+#ifdef OTOMEDIUS_GNM
+    unsigned visible = 0;
+    if (!draw_mesh(address, count, format, dma, visible)) return false;
+    static u64 seen_vs[16], seen_ps[16];
+    static unsigned seen_count = 0;
+    bool found = false;
+    for (unsigned i = 0; i < seen_count; ++i)
+        if (seen_vs[i] == xenos_shaders[0].hash && seen_ps[i] == xenos_shaders[1].hash) { found = true; break; }
+    if (!found && seen_count < 16) {
+        seen_vs[seen_count] = xenos_shaders[0].hash;
+        seen_ps[seen_count] = xenos_shaders[1].hash;
+        ++seen_count;
+        trace("OTOMEDIUS STAGE MESH FALLBACK vs=%016llx ps=%016llx indices=%u triangles=%u potentially_visible=%u",
+              static_cast<unsigned long long>(xenos_shaders[0].hash),
+              static_cast<unsigned long long>(xenos_shaders[1].hash),
+              count, count / 3, visible);
+    }
+    return true;
+#else
     return false;
+#endif
 }
