@@ -74,6 +74,8 @@ sed -e 's/\*(\.data)/\*(.data .data.*)/' \
 ld.lld -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
     -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$out/interpreter.cpp.o" "$out/ucode.cpp.o" "$out/format.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
     "${extra_libs[@]}" -o "$out/app.elf"
-"$sdk/bin/linux/create-fself" -in="$out/app.elf" -out="$out/app.oelf" \
+create_fself=${OTOMEDIUS_CREATE_FSELF:-/run/media/nichlas/Kingston1TB/ut99-orbis/build/create-fself-current}
+[[ -x "$create_fself" ]] || create_fself="$sdk/bin/linux/create-fself"
+"$create_fself" -in="$out/app.elf" -out="$out/app.oelf" \
     --eboot "$out/app/eboot.bin" --paid 0x3800000000000011
 sha256sum "$out/app/eboot.bin"
