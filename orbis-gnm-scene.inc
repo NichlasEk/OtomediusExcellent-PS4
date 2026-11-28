@@ -2323,9 +2323,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     // vertices in GL_STATIC_DRAW VBO/IBO, does 30ns AABB cull, and shades 100% on PS4 GPU.
     // Smaller meshes stay in buckets so draw count stays low.
     const bool static_uber_ok = native_vs == NativeVS::Uber && nvs_uber.static_mesh && count <= 65536 && (
-        (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 150) ||
-        (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 150) ||
-        (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && count >= 150));
+        (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 600) ||
+        (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 300) ||
+        (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && count >= 300));
     if (static_uber_ok) {
         const bool need_tb = (uber_pack == 3);
         const auto vf0_desc = register_file.GetVertexFetch(95u);
