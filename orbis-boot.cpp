@@ -126,6 +126,8 @@ static_assert(worker_base + worker_capacity * worker_stride <= interrupt_base);
 
 std::atomic<u64> guest_sleep_us{0};
 std::atomic<u64> main_wait_us{0};
+std::atomic<u64> main_cs_calls{0};
+std::atomic<u64> main_imp_calls{0};
 u8* guest_base;
 struct HeapRegion {
     u32 address;
@@ -459,6 +461,7 @@ void object_name(u32 attributes, char (&name)[128]) {
 // execute thousands of times per frame and console I/O serializes the workers.
 void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen) {
     const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ctx.r13.u32 == pcr_address) main_imp_calls.fetch_add(1, std::memory_order_relaxed);
     if (count <= 57 || (!seen.load(std::memory_order_relaxed) &&
                         !seen.exchange(true, std::memory_order_relaxed)))
         trace("OTOMEDIUS IMPORT %02u %s lr=%08x\n", count, name, u32(ctx.lr));
@@ -1228,6 +1231,7 @@ void enter_critical_section(u8* cs, u32 owner) {
 } // namespace
 
 REX_EXTERN(__imp__RtlEnterCriticalSection) {
+    if (ctx.r13.u32 == pcr_address) main_cs_calls.fetch_add(1, std::memory_order_relaxed);
     KernelLock guard;
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
