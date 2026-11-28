@@ -1192,11 +1192,11 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
-    static float gpu_vtx_buf[16384 * 14 * 4];
-    static u16 gpu_idx_buf[32768];
-    static u32 env_vids[16384];
-    static u16 vis_remap[16384];
-    static u32 vis_gen_arr[16384];
+    static float gpu_vtx_buf[32768 * 14 * 4];
+    static u16 gpu_idx_buf[65536];
+    static u32 env_vids[32768];
+    static u16 vis_remap[32768];
+    static u32 vis_gen_arr[32768];
     static u32 cur_vis_gen = 0;
     constexpr unsigned kMapSize = 4096; // power of 2
     static u32 map_vid[kMapSize];
@@ -1210,7 +1210,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     const auto clip = xenos_reg<reg::PA_CL_CLIP_CNTL>();
     unsigned unique_count = 0;
     unsigned out_indices = 0;
-    if (count > 32768) return false;
+    if (count > 65536) return false;
 
     for (unsigned i = 0; i < count; i += 3) {
         u16 tri_idx[3];
@@ -1229,7 +1229,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 vidx = map_idx[slot];
                 outside &= map_flags[slot];
             } else {
-                if (unique_count >= 16384) return false;
+                if (unique_count >= 32768) return false;
                 vidx = u16(unique_count++);
                 float* dst = gpu_vtx_buf + size_t(vidx) * stride_floats;
                 if (native_vs == NativeVS::Depth) {
@@ -1298,7 +1298,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     }
     if (!out_indices) return true;
     if (native_vs == NativeVS::Env) {
-        if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 16384, 0u); cur_vis_gen = 1; }
+        if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
         unsigned compact = 0;
         for (unsigned k = 0; k < out_indices; ++k) {
             const u16 old_i = gpu_idx_buf[k];
@@ -1312,8 +1312,8 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         }
         unique_count = compact;
     } else if (unique_count > 32 && out_indices < count * 3 / 4) {
-        static float compact_vtx_buf[16384 * 14 * 4];
-        if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 16384, 0u); cur_vis_gen = 1; }
+        static float compact_vtx_buf[32768 * 14 * 4];
+        if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
         unsigned compact = 0;
         const size_t vbytes = size_t(stride_floats) * sizeof(float);
         for (unsigned k = 0; k < out_indices; ++k) {
