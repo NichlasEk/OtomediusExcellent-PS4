@@ -66,6 +66,7 @@ namespace debug_menu {
 std::atomic<bool> open{false};
 std::atomic<bool> show_fps{true};
 std::atomic<int> dev_shield{0};      // 0=OFF, 1=NO DEATH, 2=NO HIT (Konami @ 0x8448e99c)
+std::atomic<int> stage_select{0};    // 0=OFF, 1..8=ST1..ST8, 9..11=EX1..EX3 (playlist[0] @ 0x845884d0)
 std::atomic<int> power_shot{0};      // 0..3 (Konami @ 0x8270722c)
 std::atomic<bool> konami_debug{false}; // 0/1 (Konami @ 0x8448e9e0)
 std::atomic<int> refl_mode{0};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF
@@ -74,8 +75,9 @@ std::atomic<int> cursor{0};
 std::atomic<unsigned> last_fps_x10{0};
 std::atomic<unsigned> last_gl_x10{0};
 std::atomic<unsigned> last_draws{0};
+std::atomic<int> cam_roll_x10{0};
 
-static constexpr int kNumItems = 7;
+static constexpr int kNumItems = 8;
 static u16 prev_dbg_buttons = 0;
 
 static void sync_konami_flags() {
@@ -84,24 +86,34 @@ static void sync_konami_flags() {
             write_word(checked(addr, 4), val);
     };
     const int ds = dev_shield.load(std::memory_order_relaxed);
+    const int st = stage_select.load(std::memory_order_relaxed);
     const int ps = power_shot.load(std::memory_order_relaxed);
     const bool kd = konami_debug.load(std::memory_order_relaxed);
     if (ds >= 0) write_img_u32(0x8448e99cu, u32(ds));
+    if (st > 0) write_img_u32(0x845884d0u, u32(st - 1));
     if (ps > 0) write_img_u32(0x8270722cu, u32(ps));
     write_img_u32(0x8448e9e0u, kd ? 1u : 0u);
 }
 
-static void on_pad_input(u16& buttons) {
+static void on_pad_input(u16& buttons, i16 lx, i16 ly) {
     // Keep Konami debug flags synced every frame if active so stage transitions don't reset them.
     if (dev_shield.load(std::memory_order_relaxed) != 0 ||
+        stage_select.load(std::memory_order_relaxed) != 0 ||
         power_shot.load(std::memory_order_relaxed) != 0 ||
         konami_debug.load(std::memory_order_relaxed)) {
         sync_konami_flags();
     }
-    const u16 pressed = buttons & ~prev_dbg_buttons;
+    u16 nav = buttons;
+    if (open.load(std::memory_order_relaxed)) {
+        if (ly > 16000) nav |= 0x0001u;
+        if (ly < -16000) nav |= 0x0002u;
+        if (lx < -16000) nav |= 0x0004u;
+        if (lx > 16000) nav |= 0x0008u;
+    }
+    const u16 pressed = nav & ~prev_dbg_buttons;
     const bool combo_now = (buttons & 0x00c0u) == 0x00c0u; // L3 (0x40) + R3 (0x80) = X + M on keyboard
     const bool combo_prev = (prev_dbg_buttons & 0x00c0u) == 0x00c0u;
-    prev_dbg_buttons = buttons;
+    prev_dbg_buttons = nav;
     if (combo_now && !combo_prev) {
         const bool next = !open.load(std::memory_order_relaxed);
         open.store(next, std::memory_order_relaxed);
@@ -122,23 +134,29 @@ static void on_pad_input(u16& buttons) {
             sync_konami_flags();
             trace("OTOMEDIUS DEV-SHIELD=%d", ds);
         } else if (cur == 1) {
+            int st = (stage_select.load(std::memory_order_relaxed) + delta + 12) % 12;
+            stage_select.store(st, std::memory_order_relaxed);
+            if (contains(0x845884d0u, 4, REX_IMAGE_BASE, REX_IMAGE_SIZE))
+                write_word(checked(0x845884d0u, 4), st > 0 ? u32(st - 1) : 0u);
+            trace("OTOMEDIUS STAGE-SELECT=%d", st);
+        } else if (cur == 2) {
             int ps = (power_shot.load(std::memory_order_relaxed) + delta + 4) & 3;
             power_shot.store(ps, std::memory_order_relaxed);
             if (contains(0x8270722cu, 4, REX_IMAGE_BASE, REX_IMAGE_SIZE))
                 write_word(checked(0x8270722cu, 4), u32(ps));
-        } else if (cur == 2) {
+        } else if (cur == 3) {
             bool kd = !konami_debug.load(std::memory_order_relaxed);
             konami_debug.store(kd, std::memory_order_relaxed);
             sync_konami_flags();
             trace("OTOMEDIUS KONAMI DEBUG MODE=%d", kd ? 1 : 0);
-        } else if (cur == 3) {
+        } else if (cur == 4) {
             int rm = (refl_mode.load(std::memory_order_relaxed) + delta + 4) & 3;
             refl_mode.store(rm, std::memory_order_relaxed);
-        } else if (cur == 4) {
-            quad_no_depth.store(!quad_no_depth.load(std::memory_order_relaxed), std::memory_order_relaxed);
         } else if (cur == 5) {
-            show_fps.store(!show_fps.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            quad_no_depth.store(!quad_no_depth.load(std::memory_order_relaxed), std::memory_order_relaxed);
         } else if (cur == 6) {
+            show_fps.store(!show_fps.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        } else if (cur == 7) {
             open.store(false, std::memory_order_relaxed);
         }
     }
@@ -156,7 +174,7 @@ REX_EXTERN(__imp__XamInputGetState) {
     auto state = encode_pad(pad);
     {
         u16 btns = state.buttons;
-        debug_menu::on_pad_input(btns);
+        debug_menu::on_pad_input(btns, state.thumb_lx, state.thumb_ly);
         state.buttons = btns;
     }
     // Optional deterministic menu autopilot for unfocused benchmark runs (only active if /otosave/.autopad exists).
