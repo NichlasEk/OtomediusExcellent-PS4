@@ -1789,19 +1789,35 @@ void set_cpu(Worker& worker, u8 cpu) {
 
 REX_EXTERN(__imp__ExCreateThread) {
     KernelLock guard;
-    const unsigned index = worker_count.load();
+    static u32 next_thread_id = 2;
+    const unsigned active = worker_count.load();
+    unsigned index = active;
+    bool recycled = false;
+    for (unsigned i = 0; i < active; ++i) {
+        if (workers[i].finished && workers[i].handle_closed && !workers[i].references) {
+            index = i;
+            recycled = true;
+            break;
+        }
+    }
     const u32 flags = ctx.r9.u32;
     const u8 affinity = static_cast<u8>(flags >> 24);
     if (index >= worker_capacity || (flags & 0x00fffffe) || (affinity & ~0x3f) ||
         ctx.r4.u32 > worker_stack_size ||
         !title_function(ctx.r7.u32) || (ctx.r6.u32 && !title_function(ctx.r6.u32))) {
-        trace("OTOMEDIUS THREAD count=%u stack=%08x startup=%08x entry=%08x flags=%08x\n",
-                    index, ctx.r4.u32, ctx.r6.u32, ctx.r7.u32, flags);
+        unsigned fin = 0, closed = 0;
+        for (unsigned i = 0; i < active; ++i) {
+            fin += workers[i].finished;
+            closed += workers[i].handle_closed;
+        }
+        trace("OTOMEDIUS THREAD count=%u fin=%u closed=%u stack=%08x startup=%08x entry=%08x flags=%08x\n",
+                    index, fin, closed, ctx.r4.u32, ctx.r6.u32, ctx.r7.u32, flags);
         stop("unsupported guest thread parameters", 1, u32(ctx.lr));
     }
     u8* handle = ctx.r3.u32 ? checked(ctx.r3.u32, 4) : nullptr;
     u8* thread_id = ctx.r5.u32 ? checked(ctx.r5.u32, 4) : nullptr;
     Worker& worker = workers[index];
+    worker = {};
     worker.address = worker_base + index * worker_stride;
     worker.handle = next_handle;
     next_handle += 4;
@@ -1809,8 +1825,13 @@ REX_EXTERN(__imp__ExCreateThread) {
     worker.argument = ctx.r8.u32;
     worker.startup = ctx.r6.u32;
     worker.suspended = flags & 1;
-    commit(worker.address, page);
-    commit(worker.stack(), worker_stack_mapping);
+    if (recycled) {
+        std::memset(base + worker.address, 0, page);
+        std::memset(base + worker.stack(), 0, worker_stack_mapping);
+    } else {
+        commit(worker.address, page);
+        commit(worker.stack(), worker_stack_mapping);
+    }
     u8* pcr = base + worker.pcr();
     write_word(pcr, worker.tls());
     write_word(pcr + 0x34, worker.pcr());
@@ -1829,17 +1850,18 @@ REX_EXTERN(__imp__ExCreateThread) {
     write_word(object + offsetof(Thread, tls_address), worker.tls());
     write_word(object + offsetof(Thread, prcb), worker.pcr() + 0x100);
     write_word(object + offsetof(Thread, prcb_alias), worker.pcr() + 0x100);
-    write_word(object + offsetof(Thread, thread_id), index + 2);
+    const u32 tid = next_thread_id++;
+    write_word(object + offsetof(Thread, thread_id), tid);
     write_word(object + offsetof(Thread, start_address), worker.entry);
     write_word(object + offsetof(Thread, creation_flags), flags);
     const u8 cpu = affinity ? static_cast<u8>(std::bit_width(affinity) - 1) :
                               *checked(ctx.r13.u32 + 0x10c, 1);
     set_cpu(worker, cpu);
-    worker_count = index + 1;
+    if (!recycled) worker_count = index + 1;
     if (pthread_create(&worker.host_thread, nullptr, worker_entry, &worker) ||
         pthread_detach(worker.host_thread)) stop("host worker creation failed");
     if (handle) write_word(handle, worker.handle);
-    if (thread_id) write_word(thread_id, index + 2);
+    if (thread_id) write_word(thread_id, tid);
     ctx.r3.u64 = 0;
     reached("ExCreateThread", ctx);
 }
