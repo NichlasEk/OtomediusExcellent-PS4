@@ -33,6 +33,8 @@ static GLuint prog_uber_tiny = 0;
 static GLuint prog_uber_static = 0;
 static GLuint prog_uber_simple_static = 0;
 static GLuint prog_uber_norm_static = 0;
+static GLuint prog_uber_skin = 0;
+static GLuint prog_uber_simple_skin = 0;
 static GLuint prog_env = 0;
 static GLuint prog_water = 0;
 static GLuint prog_water_static = 0;
@@ -79,6 +81,13 @@ struct StaticUberNormLocs {
     GLint l8, l9, l10, l11, uvoff;
 };
 static StaticUberNormLocs u_uns{};
+struct SkinUberLocs {
+    GLint bones, vp0, vp1, vp2, vp3;
+    GLint eye, uv_fog, fog_y, hemi_dir, hemi_c0, hemi_cd, vcol_add, rim_col;
+    GLint ld0, lc0, ls0, ld1, lc1, ls1;
+    GLint bools, c0, c2, c3, c4567, c8a, c254, c255;
+};
+static SkinUberLocs u_usk{}, u_usk_s{};
 static GLint u_env_c0 = -1, u_env_c1 = -1, u_env_c2345 = -1, u_env_c6a = -1, u_env_c254 = -1, u_env_c255 = -1;
 static GLint u_water_c0 = -1, u_water_c1 = -1, u_water_c234 = -1, u_water_c255 = -1;
 static GLint u_ws_m0 = -1, u_ws_m1 = -1, u_ws_m2 = -1;
@@ -206,6 +215,7 @@ struct StaticMeshEntry {
     GLuint ibo{};
     unsigned n_verts{};
     unsigned n_indices{};
+    u16 max_bone_vec4{};
     float bmin[3]{};
     float bmax[3]{};
     bool valid{};
@@ -254,6 +264,25 @@ struct FrameProf {
     u64 top_interp_vs = 0;
     u64 top_interp_ps = 0;
     unsigned top_interp_verts = 0;
+    struct VsStat { u64 hash; u64 ps; u64 us; u32 draws; u32 verts; u8 mode; };
+    static constexpr unsigned kMaxVsStats = 32;
+    VsStat vs_stats[kMaxVsStats]{};
+    unsigned vs_stat_count = 0;
+    // Breakdown of why NativeVS::Uber missed static_uber_ok (draws + verts per reason).
+    u32 ub_d[5]{}, ub_v[5]{}; // 0=skin, 1=small, 2=nm, 3=lights, 4=pack0
+    void add_vs_stat(u64 h, u64 ps, u8 mode, u64 us, u32 verts) {
+        for (unsigned i = 0; i < vs_stat_count; ++i) {
+            if (vs_stats[i].hash == h && vs_stats[i].mode == mode) {
+                vs_stats[i].us += us;
+                ++vs_stats[i].draws;
+                vs_stats[i].verts += verts;
+                return;
+            }
+        }
+        if (vs_stat_count < kMaxVsStats) {
+            vs_stats[vs_stat_count++] = {h, ps, us, 1u, verts, mode};
+        }
+    }
     void init_once() {
         if (checked) return;
         checked = true;
@@ -306,6 +335,30 @@ struct FrameProf {
               present_us * inv, clr_us * inv, sq_us * inv,
               top_n[0], top_c[0] / 60.0, top_n[1], top_c[1] / 60.0,
               top_n[2], top_c[2] / 60.0, top_n[3], top_c[3] / 60.0);
+        if (vs_stat_count) {
+            for (unsigned i = 0; i < vs_stat_count; ++i)
+                for (unsigned j = i + 1; j < vs_stat_count; ++j)
+                    if (vs_stats[j].us > vs_stats[i].us) std::swap(vs_stats[i], vs_stats[j]);
+            const unsigned nshow = std::min(vs_stat_count, 4u);
+            char vbuf[512]; int vpos = 0;
+            for (unsigned i = 0; i < nshow; ++i) {
+                const auto& s = vs_stats[i];
+                vpos += std::snprintf(vbuf + vpos, sizeof(vbuf) - size_t(vpos),
+                                      "%s%016llx(m=%u,d=%.1f,v=%.0f,%.2fms)",
+                                      i ? " " : "", (unsigned long long)s.hash, unsigned(s.mode),
+                                      s.draws / 60.0, s.verts / 60.0, s.us * inv);
+            }
+            trace("OTOMEDIUS VS_TOP interp=%.2fms %s", vs_interp_us * inv, vbuf);
+            if (ub_d[0] || ub_d[1] || ub_d[2] || ub_d[3] || ub_d[4]) {
+                trace("OTOMEDIUS UBER_MISS skin=%.1f(%.0fv) small=%.1f(%.0fv) nm=%.1f(%.0fv) lgt=%.1f(%.0fv) p0=%.1f(%.0fv)",
+                      ub_d[0]/60.0, ub_v[0]/60.0, ub_d[1]/60.0, ub_v[1]/60.0,
+                      ub_d[2]/60.0, ub_v[2]/60.0, ub_d[3]/60.0, ub_v[3]/60.0,
+                      ub_d[4]/60.0, ub_v[4]/60.0);
+                std::memset(ub_d, 0, sizeof(ub_d));
+                std::memset(ub_v, 0, sizeof(ub_v));
+            }
+            vs_stat_count = 0;
+        }
         frames = 0;
         window_start_us = now;
         mesh_us = vs_native_us = vs_interp_us = vs2_us = gl_draw_us = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
@@ -1027,6 +1080,213 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_uber_norm_static, "u_tex5"), 3);
     }
 
+    // 3g. GPU-side skinned uber-tiny (uber_pack==2: 4-bone linear blend skinning on PS4 GPU!)
+    {
+        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "a_wgt", "a_idx"};
+        prog_uber_skin = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos_u; attribute vec4 a_nrm_v; attribute vec4 a_col;\n"
+            "attribute vec4 a_wgt; attribute vec4 a_idx;\n"
+            "varying vec4 v_uv; varying vec4 v_lit; varying vec4 v_add;\n"
+            "uniform vec4 u_bones[192];\n"
+            "uniform vec4 u_vp0; uniform vec4 u_vp1; uniform vec4 u_vp2; uniform vec4 u_vp3;\n"
+            "uniform vec4 u_eye; uniform vec4 u_uv_fog; uniform vec4 u_fog_y;\n"
+            "uniform vec4 u_hemi_dir; uniform vec4 u_hemi_c0; uniform vec4 u_hemi_cd;\n"
+            "uniform vec4 u_vcol_add; uniform vec4 u_rim_col;\n"
+            "uniform vec4 u_ld0; uniform vec4 u_lc0; uniform vec4 u_ls0;\n"
+            "uniform vec4 u_ld1; uniform vec4 u_lc1; uniform vec4 u_ls1;\n"
+            "void main(){\n"
+            "  int i0 = int(a_idx.x + 0.5);\n"
+            "  int i1 = int(a_idx.y + 0.5);\n"
+            "  int i2 = int(a_idx.z + 0.5);\n"
+            "  int i3 = int(a_idx.w + 0.5);\n"
+            "  float w3 = u_fog_y.z - a_wgt.x - a_wgt.y - a_wgt.z;\n"
+            "  vec4 m0 = u_bones[i0] * a_wgt.x + u_bones[i1] * a_wgt.y + u_bones[i2] * a_wgt.z + u_bones[i3] * w3;\n"
+            "  vec4 m1 = u_bones[i0 + 1] * a_wgt.x + u_bones[i1 + 1] * a_wgt.y + u_bones[i2 + 1] * a_wgt.z + u_bones[i3 + 1] * w3;\n"
+            "  vec4 m2 = u_bones[i0 + 2] * a_wgt.x + u_bones[i1 + 2] * a_wgt.y + u_bones[i2 + 2] * a_wgt.z + u_bones[i3 + 2] * w3;\n"
+            "  vec4 p = vec4(a_pos_u.xyz, 1.0);\n"
+            "  vec3 wpos = vec3(dot(m0, p), dot(m1, p), dot(m2, p));\n"
+            "  vec4 wp = vec4(wpos, 1.0);\n"
+            "  vec4 op = vec4(dot(u_vp0, wp), dot(u_vp1, wp), dot(u_vp2, wp), dot(u_vp3, wp));\n"
+            "  vec3 wn = normalize(vec3(dot(m0.xyz, a_nrm_v.xyz), dot(m1.xyz, a_nrm_v.xyz), dot(m2.xyz, a_nrm_v.xyz)));\n"
+            "  vec3 V = normalize(u_eye.xyz - wpos);\n"
+            "  vec3 amb = vec3(0.0);\n"
+            "  if (u_fog_y.w > 0.5) {\n"
+            "    float h = (-dot(wn, u_hemi_dir.xyz)) * u_hemi_dir.w + u_hemi_dir.w;\n"
+            "    amb = (a_col.rgb + u_vcol_add.xyz) * (u_hemi_cd.xyz * h + u_hemi_c0.xyz);\n"
+            "  }\n"
+            "  float fog = 1.0;\n"
+            "  if (u_eye.w > 0.5) {\n"
+            "    float f0 = u_fog_y.z - clamp(op.z * u_uv_fog.w + u_uv_fog.z, 0.0, 1.0);\n"
+            "    float f1 = u_fog_y.z - clamp(wpos.y * u_fog_y.y + u_fog_y.x, 0.0, 1.0);\n"
+            "    fog = min(f0, f1);\n"
+            "  }\n"
+            "  vec3 rim = vec3(0.0);\n"
+            "  if (u_hemi_cd.w > 0.5) {\n"
+            "    float nv = abs(dot(V, wn));\n"
+            "    rim = (u_vcol_add.w * (u_fog_y.z - nv)) * u_rim_col.xyz;\n"
+            "  }\n"
+            "  float ndl0 = max(-dot(wn, u_ld0.xyz), 0.0);\n"
+            "  float ndl1 = max(-dot(wn, u_ld1.xyz), 0.0);\n"
+            "  vec3 dif = u_lc0.xyz * ndl0 + u_lc1.xyz * ndl1;\n"
+            "  vec3 spc = vec3(0.0);\n"
+            "  if (u_rim_col.w > 0.5) {\n"
+            "    if (u_ls0.w > 0.5) {\n"
+            "      float ndh0 = max(dot(wn, normalize(V - u_ld0.xyz)), 0.0);\n"
+            "      if (ndh0 > 0.0) spc += u_ls0.xyz * pow(ndh0, u_hemi_c0.w);\n"
+            "    }\n"
+            "    if (u_ls1.w > 0.5) {\n"
+            "      float ndh1 = max(dot(wn, normalize(V - u_ld1.xyz)), 0.0);\n"
+            "      if (ndh1 > 0.0) spc += u_ls1.xyz * pow(ndh1, u_hemi_c0.w);\n"
+            "    }\n"
+            "  }\n"
+            "  v_uv = vec4(a_pos_u.w + u_uv_fog.x, a_nrm_v.w + u_uv_fog.y, a_col.a, fog);\n"
+            "  v_lit = vec4(amb + dif, 0.0);\n"
+            "  v_add = vec4(rim + spc, 0.0);\n"
+            "  gl_Position = vec4(op.x, op.y, op.w - 2.0 * op.z, op.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_uv; varying vec4 v_lit; varying vec4 v_add;\n"
+            "uniform sampler2D u_tex0;\n"
+            "uniform vec4 u_bools; uniform vec4 u_c2; uniform vec4 u_c3;\n"
+            "uniform vec4 u_c4567; uniform vec4 u_c8a; uniform vec4 u_c254;\n"
+            "void main(){\n"
+            "  vec3 lit_c = v_lit.xyz;\n"
+            "  float a_val = v_uv.z * u_c4567.x;\n"
+            "  if (u_bools.x > 0.5) {\n"
+            "    vec4 dif = texture2D(u_tex0, v_uv.xy);\n"
+            "    lit_c *= dif.xyz;\n"
+            "    a_val *= dif.w;\n"
+            "  }\n"
+            "  vec3 col = lit_c + v_add.xyz;\n"
+            "  vec3 lit = (u_c4567.w * u_c3.xyz) * col - u_c2.xyz;\n"
+            "  vec3 out_rgb = lit * v_uv.w + u_c2.xyz;\n"
+            "  if (u_c254.z != u_c4567.z) out_rgb *= u_c254.x;\n"
+            "  float out_a = u_c3.w * a_val;\n"
+            "  if (u_c8a.y > 0.5) {\n"
+            "    if (u_c8a.w < 5.5 && out_a <= u_c8a.z) discard;\n"
+            "    if (u_c8a.w >= 5.5 && out_a < u_c8a.z) discard;\n"
+            "  }\n"
+            "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 5);
+        glUseProgram(prog_uber_skin);
+        glUniform1i(glGetUniformLocation(prog_uber_skin, "u_tex0"), 0);
+    }
+
+    // 3h. GPU-side skinned uber-simple (uber_pack==1: spec + env maps, reuses 20-float skinned VBO)
+    {
+        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "a_wgt", "a_idx"};
+        prog_uber_simple_skin = compile_program(
+            "#version 100\n"
+            "attribute vec4 a_pos_u; attribute vec4 a_nrm_v; attribute vec4 a_col;\n"
+            "attribute vec4 a_wgt; attribute vec4 a_idx;\n"
+            "varying vec4 v_uv; varying vec4 v6; varying vec4 v7;\n"
+            "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
+            "uniform vec4 u_bones[192];\n"
+            "uniform vec4 u_vp0; uniform vec4 u_vp1; uniform vec4 u_vp2; uniform vec4 u_vp3;\n"
+            "uniform vec4 u_eye; uniform vec4 u_uv_fog; uniform vec4 u_fog_y;\n"
+            "uniform vec4 u_hemi_dir; uniform vec4 u_hemi_c0; uniform vec4 u_hemi_cd;\n"
+            "uniform vec4 u_vcol_add; uniform vec4 u_rim_col;\n"
+            "uniform vec4 u_ld0; uniform vec4 u_lc0; uniform vec4 u_ls0;\n"
+            "uniform vec4 u_ld1; uniform vec4 u_lc1; uniform vec4 u_ls1;\n"
+            "void main(){\n"
+            "  int i0 = int(a_idx.x + 0.5);\n"
+            "  int i1 = int(a_idx.y + 0.5);\n"
+            "  int i2 = int(a_idx.z + 0.5);\n"
+            "  int i3 = int(a_idx.w + 0.5);\n"
+            "  float w3 = u_fog_y.z - a_wgt.x - a_wgt.y - a_wgt.z;\n"
+            "  vec4 m0 = u_bones[i0] * a_wgt.x + u_bones[i1] * a_wgt.y + u_bones[i2] * a_wgt.z + u_bones[i3] * w3;\n"
+            "  vec4 m1 = u_bones[i0 + 1] * a_wgt.x + u_bones[i1 + 1] * a_wgt.y + u_bones[i2 + 1] * a_wgt.z + u_bones[i3 + 1] * w3;\n"
+            "  vec4 m2 = u_bones[i0 + 2] * a_wgt.x + u_bones[i1 + 2] * a_wgt.y + u_bones[i2 + 2] * a_wgt.z + u_bones[i3 + 2] * w3;\n"
+            "  vec4 p = vec4(a_pos_u.xyz, 1.0);\n"
+            "  vec3 wpos = vec3(dot(m0, p), dot(m1, p), dot(m2, p));\n"
+            "  vec4 wp = vec4(wpos, 1.0);\n"
+            "  vec4 op = vec4(dot(u_vp0, wp), dot(u_vp1, wp), dot(u_vp2, wp), dot(u_vp3, wp));\n"
+            "  vec3 wn = normalize(vec3(dot(m0.xyz, a_nrm_v.xyz), dot(m1.xyz, a_nrm_v.xyz), dot(m2.xyz, a_nrm_v.xyz)));\n"
+            "  vec3 V = normalize(u_eye.xyz - wpos);\n"
+            "  vec3 amb = vec3(0.0);\n"
+            "  if (u_fog_y.w > 0.5) {\n"
+            "    float h = (-dot(wn, u_hemi_dir.xyz)) * u_hemi_dir.w + u_hemi_dir.w;\n"
+            "    amb = (a_col.rgb + u_vcol_add.xyz) * (u_hemi_cd.xyz * h + u_hemi_c0.xyz);\n"
+            "  }\n"
+            "  float fog = 1.0;\n"
+            "  if (u_eye.w > 0.5) {\n"
+            "    float f0 = u_fog_y.z - clamp(op.z * u_uv_fog.w + u_uv_fog.z, 0.0, 1.0);\n"
+            "    float f1 = u_fog_y.z - clamp(wpos.y * u_fog_y.y + u_fog_y.x, 0.0, 1.0);\n"
+            "    fog = min(f0, f1);\n"
+            "  }\n"
+            "  vec3 rim = vec3(0.0);\n"
+            "  if (u_hemi_cd.w > 0.5) {\n"
+            "    float nv = abs(dot(V, wn));\n"
+            "    rim = (u_vcol_add.w * (u_fog_y.z - nv)) * u_rim_col.xyz;\n"
+            "  }\n"
+            "  float ndl0 = max(-dot(wn, u_ld0.xyz), 0.0);\n"
+            "  float ndl1 = max(-dot(wn, u_ld1.xyz), 0.0);\n"
+            "  vec3 dif = u_lc0.xyz * ndl0 + u_lc1.xyz * ndl1;\n"
+            "  vec3 spc = vec3(0.0);\n"
+            "  if (u_rim_col.w > 0.5) {\n"
+            "    if (u_ls0.w > 0.5) {\n"
+            "      float ndh0 = max(dot(wn, normalize(V - u_ld0.xyz)), 0.0);\n"
+            "      if (ndh0 > 0.0) spc += u_ls0.xyz * pow(ndh0, u_hemi_c0.w);\n"
+            "    }\n"
+            "    if (u_ls1.w > 0.5) {\n"
+            "      float ndh1 = max(dot(wn, normalize(V - u_ld1.xyz)), 0.0);\n"
+            "      if (ndh1 > 0.0) spc += u_ls1.xyz * pow(ndh1, u_hemi_c0.w);\n"
+            "    }\n"
+            "  }\n"
+            "  float iw = 1.0 / op.w;\n"
+            "  v_uv = vec4(a_pos_u.w + u_uv_fog.x, a_nrm_v.w + u_uv_fog.y, op.x * 0.5 * iw + 0.5, 0.5 - op.y * 0.5 * iw);\n"
+            "  v6 = vec4(wn, a_col.a);\n"
+            "  v7 = vec4(amb, fog);\n"
+            "  v8 = vec4(dif, 0.0);\n"
+            "  v10 = vec4(spc, 0.0);\n"
+            "  v12 = vec4(rim, 0.0);\n"
+            "  gl_Position = vec4(op.x, op.y, op.w - 2.0 * op.z, op.w);\n"
+            "}\n",
+            "#version 100\n"
+            "precision highp float;\n"
+            "varying vec4 v_uv; varying vec4 v6; varying vec4 v7;\n"
+            "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
+            "uniform sampler2D u_tex0; uniform sampler2D u_tex1; uniform sampler2D u_tex5;\n"
+            "uniform vec4 u_bools;\n"
+            "uniform vec4 u_c0; uniform vec4 u_c2; uniform vec4 u_c3; uniform vec4 u_c4567;\n"
+            "uniform vec4 u_c8a; uniform vec4 u_c254; uniform vec4 u_c255;\n"
+            "void main(){\n"
+            "  vec4 r7=v7, r8=v8, r10=v10;\n"
+            "  float a_val = v6.w * u_c4567.x;\n"
+            "  if (u_bools.x > 0.5) {\n"
+            "    vec4 dif = texture2D(u_tex0, v_uv.xy);\n"
+            "    r7.xyz *= dif.xyz;\n"
+            "    r8.xyz *= dif.xyz;\n"
+            "    a_val *= dif.w;\n"
+            "  }\n"
+            "  if (u_bools.z > 0.5) {\n"
+            "    r10.xyz *= texture2D(u_tex1, v_uv.xy).xyz;\n"
+            "  }\n"
+            "  vec3 col = r7.xyz + v12.xyz + r8.xyz + r10.xyz;\n"
+            "  if (u_bools.w > 0.5 && u_c254.z != u_c8a.x) {\n"
+            "    vec2 euv = v6.xy * u_c255.xy + v_uv.zw;\n"
+            "    col += (texture2D(u_tex5, euv).xyz * 2.0) * u_c0.y;\n"
+            "  }\n"
+            "  vec3 lit = (u_c4567.w * u_c3.xyz) * col - u_c2.xyz;\n"
+            "  vec3 out_rgb = lit * r7.w + u_c2.xyz;\n"
+            "  if (u_c254.z != u_c4567.z) out_rgb *= u_c254.x;\n"
+            "  float out_a = u_c3.w * a_val;\n"
+            "  if (u_c8a.y > 0.5) {\n"
+            "    if (u_c8a.w < 5.5 && out_a <= u_c8a.z) discard;\n"
+            "    if (u_c8a.w >= 5.5 && out_a < u_c8a.z) discard;\n"
+            "  }\n"
+            "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
+            "}\n",
+            attribs, 5);
+        glUseProgram(prog_uber_simple_skin);
+        glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex0"), 0);
+        glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex1"), 1);
+        glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex5"), 3);
+    }
+
     // 4. Stage environment (fb09318d7970ff0e) — compact 4 vec4s (64 B/vert instead of 112 B/vert)
     {
         const char* attribs[]{"a_pos", "a_uv01", "a_uv23", "a_uv4f"};
@@ -1440,6 +1700,37 @@ static void ensure_init() {
     u_uns.l10 = glGetUniformLocation(prog_uber_norm_static, "u_l10");
     u_uns.l11 = glGetUniformLocation(prog_uber_norm_static, "u_l11");
     u_uns.uvoff = glGetUniformLocation(prog_uber_norm_static, "u_uvoff");
+    auto init_skin_locs = [](GLuint p, SkinUberLocs& u) {
+        u.bones = glGetUniformLocation(p, "u_bones");
+        u.vp0 = glGetUniformLocation(p, "u_vp0");
+        u.vp1 = glGetUniformLocation(p, "u_vp1");
+        u.vp2 = glGetUniformLocation(p, "u_vp2");
+        u.vp3 = glGetUniformLocation(p, "u_vp3");
+        u.eye = glGetUniformLocation(p, "u_eye");
+        u.uv_fog = glGetUniformLocation(p, "u_uv_fog");
+        u.fog_y = glGetUniformLocation(p, "u_fog_y");
+        u.hemi_dir = glGetUniformLocation(p, "u_hemi_dir");
+        u.hemi_c0 = glGetUniformLocation(p, "u_hemi_c0");
+        u.hemi_cd = glGetUniformLocation(p, "u_hemi_cd");
+        u.vcol_add = glGetUniformLocation(p, "u_vcol_add");
+        u.rim_col = glGetUniformLocation(p, "u_rim_col");
+        u.ld0 = glGetUniformLocation(p, "u_ld0");
+        u.lc0 = glGetUniformLocation(p, "u_lc0");
+        u.ls0 = glGetUniformLocation(p, "u_ls0");
+        u.ld1 = glGetUniformLocation(p, "u_ld1");
+        u.lc1 = glGetUniformLocation(p, "u_lc1");
+        u.ls1 = glGetUniformLocation(p, "u_ls1");
+        u.bools = glGetUniformLocation(p, "u_bools");
+        u.c0 = glGetUniformLocation(p, "u_c0");
+        u.c2 = glGetUniformLocation(p, "u_c2");
+        u.c3 = glGetUniformLocation(p, "u_c3");
+        u.c4567 = glGetUniformLocation(p, "u_c4567");
+        u.c8a = glGetUniformLocation(p, "u_c8a");
+        u.c254 = glGetUniformLocation(p, "u_c254");
+        u.c255 = glGetUniformLocation(p, "u_c255");
+    };
+    init_skin_locs(prog_uber_skin, u_usk);
+    init_skin_locs(prog_uber_simple_skin, u_usk_s);
     u_env_c0 = glGetUniformLocation(prog_env, "u_c0");
     u_env_c1 = glGetUniformLocation(prog_env, "u_c1");
     u_env_c2345 = glGetUniformLocation(prog_env, "u_c2345");
@@ -1693,7 +1984,7 @@ struct Uniform4Cache {
         glUniform4fv(loc, 1, v);
     }
 };
-static Uniform4Cache<32> uc_ust{}, uc_uss{}, uc_uns{};
+static Uniform4Cache<32> uc_ust{}, uc_uss{}, uc_uns{}, uc_usk{}, uc_usk_s{};
 
 static inline void use_prog_cached(GLuint p) {
     if (cached_prog != p) {
@@ -2744,6 +3035,214 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             return true;
         }
     }
+
+    // Fast GPU-side skinned mesh path for NativeVS::Uber (uber_pack 2 & 1): caches decoded
+    // pos/nrm/uv/col/weights/bone_indices in GL_STATIC_DRAW VBO/IBO and uploads only the active
+    // bone matrix slice (u_bones[0..max_bone_vec4]) per draw — eliminates 100% of CPU skinning!
+    const bool skin_uber_ok = native_vs == NativeVS::Uber && !nvs_uber.static_mesh &&
+        nvs_uber.no_model_mat && !nvs_uber.normal_map_branch &&
+        nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 &&
+        nvs_uber.bone_stride >= 3 && nvs_uber.bone_stride <= 4 &&
+        count <= 65536 && (uber_pack == 2 || uber_pack == 1);
+    if (skin_uber_ok) {
+        const auto vf0_desc = register_file.GetVertexFetch(95u);
+        const u32 vf0_addr = vf0_desc.address * 4u;
+        const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
+        const u32 fmt_swap = (unsigned(format) << 4) | unsigned(dma.swap_mode) |
+                             0x2000u | (unsigned(nvs_uber.bone_stride & 7) << 8);
+        const u64 mhash = fast_hash_bytes(indices, std::min(bytes, 128u)) ^
+                          (u64(vf0_addr) * 1099511628211ull) ^ (u64(address) << 17) ^
+                          (u64(nvs_uber.bone_stride) << 48) ^ 0x534b494eull;
+        const unsigned set_base = unsigned((mhash ^ (u64(address) >> 6)) & (kStaticMeshSets - 1u)) * kStaticMeshWays;
+        const u64 tick = ++static_mesh_tick;
+        StaticMeshEntry* entry = nullptr;
+        for (unsigned k = 0; k < kStaticMeshWays; ++k) {
+            auto& e = static_mesh_cache[set_base + k];
+            if (e.valid && e.vf0_addr == vf0_addr && e.vf1_addr == 0u && e.idx_addr == address &&
+                e.count == count && e.indx_offset == indx_offset && e.fmt_swap == fmt_swap && e.hash == mhash) {
+                e.last_used = tick;
+                entry = &e;
+                break;
+            }
+        }
+        if (!entry) {
+            ensure_init();
+            unsigned victim = set_base;
+            u64 oldest = UINT64_MAX;
+            for (unsigned k = 0; k < kStaticMeshWays; ++k) {
+                const auto& cand = static_mesh_cache[set_base + k];
+                if (!cand.valid) { victim = set_base + k; break; }
+                if (cand.last_used < oldest) { oldest = cand.last_used; victim = set_base + k; }
+            }
+            entry = &static_mesh_cache[victim];
+            static float sk_vtx[32768 * 20];
+            static u16 sk_idx[65536];
+            constexpr unsigned kSkMap = 4096;
+            static u32 sk_vid[kSkMap];
+            static u32 sk_gen[kSkMap];
+            static u16 sk_vidx[kSkMap];
+            static u32 cur_sk_gen = 0;
+            if (++cur_sk_gen == 0) { std::fill_n(sk_gen, kSkMap, 0u); cur_sk_gen = 1; }
+            unsigned nv = 0;
+            u16 max_bv4 = 3;
+            bool ok = true;
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned offset = (address & 3) + i * width;
+                u32 raw;
+                std::memcpy(&raw, indices + (offset & ~3u), 4);
+                u32 id = GPUSwap(raw, dma.swap_mode);
+                if (width == 2) id = (id >> (8 * (offset & 2))) & 65535;
+                const u32 vid = (id + indx_offset) & 0xffffffu;
+                const unsigned slot = vid & (kSkMap - 1);
+                u16 vidx = 0;
+                if (sk_gen[slot] == cur_sk_gen && sk_vid[slot] == vid) {
+                    vidx = sk_vidx[slot];
+                } else {
+                    if (nv >= 32768) { ok = false; break; }
+                    vidx = u16(nv++);
+                    const u32 off0 = vid * 8u;
+                    const float px = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 0));
+                    const float py = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 1));
+                    const float pz = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 2));
+                    float w[3], nrm[3], vcol[4];
+                    int bi[4];
+                    gnm_vs::unpack_u2_10_10_10(nvs_uber.vf0.load(off0 + 3), w);
+                    gnm_vs::unpack_u8_8_8_8_int(nvs_uber.vf0.load(off0 + 4), bi);
+                    gnm_vs::unpack_s2_10_10_10(nvs_uber.vf0.load(off0 + 5), nrm);
+                    gnm_vs::unpack_u8_8_8_8_norm_bgra(nvs_uber.vf0.load(off0 + 6), vcol);
+                    const u32 uv_raw = nvs_uber.vf0.load(off0 + 7);
+                    const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
+                    const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
+                    const float w4[4]{w[0], w[1], w[2], 1.f - w[0] - w[1] - w[2]};
+                    int ai[4]{0, 0, 0, 0};
+                    for (int k = 0; k < 4; ++k) {
+                        if (k == 0 || std::fabs(w4[k]) > 1e-6f) {
+                            const int a = std::clamp(bi[k] * nvs_uber.bone_stride, 0, 189);
+                            ai[k] = a;
+                            if (u16(a + 3) > max_bv4) max_bv4 = u16(a + 3);
+                        }
+                    }
+                    float* d = sk_vtx + size_t(vidx) * 20u;
+                    d[0] = px; d[1] = py; d[2] = pz; d[3] = u;
+                    d[4] = nrm[0]; d[5] = nrm[1]; d[6] = nrm[2]; d[7] = v;
+                    d[8] = vcol[0]; d[9] = vcol[1]; d[10] = vcol[2]; d[11] = vcol[3];
+                    d[12] = w[0]; d[13] = w[1]; d[14] = w[2]; d[15] = 0.f;
+                    d[16] = float(ai[0]); d[17] = float(ai[1]); d[18] = float(ai[2]); d[19] = float(ai[3]);
+                    sk_gen[slot] = cur_sk_gen; sk_vid[slot] = vid; sk_vidx[slot] = vidx;
+                }
+                sk_idx[i] = vidx;
+            }
+            if (ok && nv > 0) {
+                if (!entry->vbo) glGenBuffers(1, &entry->vbo);
+                if (!entry->ibo) glGenBuffers(1, &entry->ibo);
+                glBindBuffer(GL_ARRAY_BUFFER, entry->vbo);
+                glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(size_t(nv) * 20u * sizeof(float)), sk_vtx, GL_STATIC_DRAW);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(size_t(count) * sizeof(u16)), sk_idx, GL_STATIC_DRAW);
+                entry->vf0_addr = vf0_addr; entry->vf1_addr = 0u; entry->idx_addr = address;
+                entry->count = count; entry->indx_offset = indx_offset; entry->fmt_swap = fmt_swap;
+                entry->hash = mhash; entry->last_used = tick; entry->n_verts = nv; entry->n_indices = count;
+                entry->max_bone_vec4 = max_bv4;
+                entry->valid = true;
+            } else {
+                entry = nullptr;
+            }
+        }
+        if (entry) {
+            if (!xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable) {
+                flush_uber_batch(); flush_diff_batch(); flush_depth_batch();
+            }
+            const u64 gl0 = prof.enabled ? sceKernelGetProcessTime() : 0;
+            begin_scene_if_needed();
+            apply_mesh_state();
+            const u32 b = uber_bools;
+            const float eye[4]{nvs_uber.c196[0], nvs_uber.c196[1], nvs_uber.c196[2], nvs_uber.has_fog ? 1.f : 0.f};
+            const float uv_fog[4]{nvs_uber.c198[0], nvs_uber.c198[1], nvs_uber.c200[0], nvs_uber.c200[1]};
+            const float fog_y[4]{nvs_uber.c201[0], nvs_uber.c201[1], nvs_uber.c255[3], nvs_uber.has_hemi ? 1.f : 0.f};
+            const float hemi_dir[4]{nvs_uber.c230[0], nvs_uber.c230[1], nvs_uber.c230[2], nvs_uber.c254[2]};
+            const float hemi_c0[4]{nvs_uber.c231[0], nvs_uber.c231[1], nvs_uber.c231[2], nvs_uber.c205[3]};
+            const float hemi_cd[4]{nvs_uber.c232[0]-nvs_uber.c231[0], nvs_uber.c232[1]-nvs_uber.c231[1], nvs_uber.c232[2]-nvs_uber.c231[2], nvs_uber.has_rim ? 1.f : 0.f};
+            const float vcol_add[4]{nvs_uber.c204[0], nvs_uber.c204[1], nvs_uber.c204[2], nvs_uber.c234[1]*nvs_uber.c234[1]*nvs_uber.c234[0]};
+            const float rim_col[4]{nvs_uber.c233[0], nvs_uber.c233[1], nvs_uber.c233[2], nvs_uber.has_spec ? 1.f : 0.f};
+            float ld[2][4]{}, lc[2][4]{}, ls[2][4]{};
+            for (u32 it = 0; it < nvs_uber.i0_count && it < 2; ++it) {
+                const int aL = int(nvs_uber.i0_start + it * nvs_uber.i0_step);
+                const float* pld = nvs_uber.vc.c(212 + aL);
+                const float* plc = nvs_uber.vc.c(216 + aL);
+                const float* pls = nvs_uber.vc.c(220 + aL);
+                ld[it][0] = pld[0]; ld[it][1] = pld[1]; ld[it][2] = pld[2];
+                lc[it][0] = plc[0]*nvs_uber.c203[0]; lc[it][1] = plc[1]*nvs_uber.c203[1]; lc[it][2] = plc[2]*nvs_uber.c203[2];
+                const bool nz = (pls[0] != 0.f || pls[1] != 0.f || pls[2] != 0.f);
+                ls[it][0] = pls[0]*nvs_uber.c205[0]; ls[it][1] = pls[1]*nvs_uber.c205[1]; ls[it][2] = pls[2]*nvs_uber.c205[2];
+                ls[it][3] = nz ? 1.f : 0.f;
+            }
+            const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
+            const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
+            const float atest = cc.alpha_test_enable ? 1.f : 0.f;
+            const float afunc = float(unsigned(cc.alpha_func));
+            float c0[4], c2[4], c3[4], c4[4], c5[4], c6[4], c7[4], c8[4], c254[4], c255[4];
+            load_ps_const(2, c2); load_ps_const(3, c3); load_ps_const(4, c4);
+            load_ps_const(5, c5); load_ps_const(6, c6); load_ps_const(7, c7);
+            load_ps_const(8, c8); load_ps_const(254, c254);
+            const float c4567[4]{c4[3], c5[3], c6[0], c7[0]};
+            const float c8a[4]{c8[0], atest, aref, afunc};
+            const u16 avail_bv4 = nvs_uber.vc.limit > 4u ? u16(std::min<unsigned>(nvs_uber.vc.limit - 4u, 192u)) : 0u;
+            const u16 upload_bv4 = std::min<u16>(entry->max_bone_vec4, avail_bv4);
+
+            auto& uc = (uber_pack == 2) ? uc_usk : uc_usk_s;
+            const auto& u = (uber_pack == 2) ? u_usk : u_usk_s;
+            use_prog_cached(uber_pack == 2 ? prog_uber_skin : prog_uber_simple_skin);
+            if (b & 1u) bind_xenos_texture(0, 0, true);
+            else { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+            if (uber_pack == 1) {
+                load_ps_const(0, c0); load_ps_const(255, c255);
+                if (b & 4u) bind_xenos_texture(1, 1, true);
+                else { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+                if (b & 8u) bind_xenos_texture(5, 3, false);
+                else { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, zero_tex); }
+            }
+            if (upload_bv4 > 0) glUniform4fv(u.bones, GLsizei(upload_bv4), nvs_uber.c4);
+            uc.set(0, u.vp0, nvs_uber.c0);
+            uc.set(1, u.vp1, nvs_uber.c1);
+            uc.set(2, u.vp2, nvs_uber.c2);
+            uc.set(3, u.vp3, nvs_uber.c3);
+            uc.set(4, u.eye, eye);
+            uc.set(5, u.uv_fog, uv_fog);
+            uc.set(6, u.fog_y, fog_y);
+            uc.set(7, u.hemi_dir, hemi_dir);
+            uc.set(8, u.hemi_c0, hemi_c0);
+            uc.set(9, u.hemi_cd, hemi_cd);
+            uc.set(10, u.vcol_add, vcol_add);
+            uc.set(11, u.rim_col, rim_col);
+            uc.set(12, u.ld0, ld[0]); uc.set(13, u.lc0, lc[0]); uc.set(14, u.ls0, ls[0]);
+            uc.set(15, u.ld1, ld[1]); uc.set(16, u.lc1, lc[1]); uc.set(17, u.ls1, ls[1]);
+            const float bools[4]{
+                (b & 1u) ? 1.f : 0.f, 0.f,
+                (uber_pack == 1 && (b & 4u)) ? 1.f : 0.f,
+                (uber_pack == 1 && (b & 8u)) ? 1.f : 0.f,
+            };
+            uc.set(18, u.bools, bools);
+            uc.set(19, u.c2, c2);
+            uc.set(20, u.c3, c3);
+            uc.set(21, u.c4567, c4567);
+            uc.set(22, u.c8a, c8a);
+            uc.set(23, u.c254, c254);
+            if (uber_pack == 1) {
+                uc.set(24, u.c0, c0);
+                uc.set(25, u.c255, c255);
+            }
+            ps4glBindInterleavedFloat4VBO(entry->vbo, 5u);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
+            glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
+            if (prof.enabled) {
+                prof.gl_draw_us += sceKernelGetProcessTime() - gl0;
+                ++prof.draws;
+                ++prof.draws_static;
+            }
+            visible = entry->n_indices / 3;
+            return true;
+        }
+    }
     const unsigned n_varyings = stage_depth ? 0u : (stage_diffuse || stage_color || stage_unlit) ? 2u : (stage_env || stage_water || stage_parallax) ? 3u : uber_pack == 2 ? 3u : uber_pack == 3 ? 5u : uber_pack == 1 ? 6u : 13u;
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
@@ -2850,6 +3349,16 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     }
     if (prof.enabled) {
         const u64 dt = sceKernelGetProcessTime() - prof_t0;
+        prof.add_vs_stat(vs_hash, xenos_shaders[1].hash, u8(native_vs), dt, unique_count);
+        if (native_vs == NativeVS::Uber) {
+            const int r = !nvs_uber.static_mesh ? 0
+                : uber_pack == 0 ? 4
+                : (nvs_uber.normal_map_branch && !(uber_pack == 3 && nvs_uber.nm_const_lights)) ? 2
+                : (!nvs_uber.normal_map_branch && (nvs_uber.i1_count != 0 || nvs_uber.i0_count > 2)) ? 3
+                : 1;
+            ++prof.ub_d[r];
+            prof.ub_v[r] += unique_count;
+        }
         if (native_vs == NativeVS::None) {
             prof.vs_interp_us += dt;
             ++prof.interp_draws;
