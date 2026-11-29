@@ -328,37 +328,50 @@ struct FrameProf {
         current_wait.reference = reference;
         current_wait.mask = mask;
     }
+    // Associated by scene timestamp: deferred flips can complete after this CPU submission.
+    struct SwapSample {
+        u64 scene_us{}, begin_us{}, end_us{}, displayed_us{}, displayed_count{};
+        unsigned frame{};
+    };
+    SwapSample last_swap{};
     struct FrameSample {
         u64 clock, wait, vs1, vs2, gl, texture, quad;
         unsigned quad_calls, draws, gpu_models;
         WaitSample waits{};
+        SwapSample swap{};
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
+    u64 scene_timestamp = 0;
     void sample_frame() {
         const FrameSample cur{sceKernelGetProcessTime(), wait_us, vs_native_us, vs2_us,
                               gl_draw_us, tex_us, quad_us, quad_draws, draws, gpu_model_draws};
         samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
                            cur.vs2 - previous.vs2, cur.gl - previous.gl,
                            cur.texture - previous.texture, cur.quad - previous.quad,
-                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait};
+                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait, last_swap};
+        last_swap = {};
         current_wait = {};
         previous = cur;
+        scene_timestamp = cur.clock;
     }
     void write_samples() {
-        static char block[20480];
+        static char block[28672];
         size_t used = 0;
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u\n",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
                 (unsigned long long)s.quad, s.quad_calls, s.draws, s.gpu_models,
                 s.waits.packets, s.waits.retries, (unsigned long long)s.waits.blocked_us,
                 (unsigned long long)s.waits.longest_us, s.waits.address, s.waits.info,
-                s.waits.reference, s.waits.mask, (unsigned long long)s.waits.present_interval_us);
+                s.waits.reference, s.waits.mask, (unsigned long long)s.waits.present_interval_us,
+                (unsigned long long)s.swap.scene_us, (unsigned long long)s.swap.begin_us,
+                (unsigned long long)s.swap.end_us, (unsigned long long)s.swap.displayed_us,
+                (unsigned long long)s.swap.displayed_count, s.swap.frame);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
         }
@@ -382,7 +395,7 @@ struct FrameProf {
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;
@@ -488,7 +501,15 @@ struct FrameProf {
 };
 static FrameProf prof{};
 bool prof_is_enabled() { return prof.enabled; }
-void prof_add_swap_us(u64 us) { prof.swap_us += us; }
+void prof_record_swap(u64 start, u64 end, unsigned frame) {
+    prof.swap_us += end - start;
+    if (prof.log_fd < 0 || !prof.scene_timestamp) return;
+    OrbisVideoOutFlipStatus status{};
+    const int port = main_video_port.load();
+    if (port >= 0 && sceVideoOutGetFlipStatus(port, &status) < 0) status = {};
+    prof.last_swap = {prof.scene_timestamp, start, end, status.ptime, status.num, frame};
+    prof.scene_timestamp = 0;
+}
 void prof_add_idle_us(u64 us) { prof.idle_us += us; }
 void prof_add_irq_us(u64 us) { prof.irq_us += us; }
 void prof_add_sleep_us(u64 us) { prof.sleep_us.fetch_add(us, std::memory_order_relaxed); }

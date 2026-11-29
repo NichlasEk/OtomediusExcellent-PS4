@@ -20,6 +20,7 @@
 #include <orbis/UserService.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
+#include <orbis/_types/errors.h>
 #include <errno.h>
 
 // OpenOrbis libc's stub access() always returns 0, which tricks ps4gl/gl_bridge into
@@ -79,6 +80,26 @@ extern const u8 _binary_header_bin_start[], _binary_header_bin_end[];
 extern const u8 _binary_pcr_bin_start[], _binary_pcr_bin_end[];
 extern const u8 _binary_loader_bin_start[], _binary_loader_bin_end[];
 }
+
+#ifdef OTOMEDIUS_GNM
+static std::atomic<int> main_video_port{-1};
+// The SDK header declares this export without its handle parameter.
+extern "C" int wait_video_vblank(int port) asm("sceVideoOutWaitVblank");
+
+extern "C" int __real_sceVideoOutOpen(OrbisUserServiceUserId, int, int, const void*);
+extern "C" int __wrap_sceVideoOutOpen(OrbisUserServiceUserId user, int bus, int index, const void* param) {
+    const int port = __real_sceVideoOutOpen(user, bus, index, param);
+    if (port >= 0 && bus == ORBIS_VIDEO_OUT_BUS_MAIN) main_video_port.store(port);
+    return port;
+}
+
+extern "C" int __real_sceVideoOutClose(int);
+extern "C" int __wrap_sceVideoOutClose(int port) {
+    int expected = port;
+    main_video_port.compare_exchange_strong(expected, -1);
+    return __real_sceVideoOutClose(port);
+}
+#endif
 
 namespace {
 constexpr u32 page = 0x4000;
@@ -236,6 +257,8 @@ bool xenos_display_enabled;
 u32 xenos_irq_active;
 u32 xenos_pending_interrupts;
 unsigned xenos_vblanks;
+OrbisKernelEventFlag present_wakeup{};
+
 unsigned xenos_queued_swaps;
 u32 xenos_micro_engine[0x4000];
 u32 xenos_micro_engine_size;
@@ -2572,6 +2595,8 @@ void dispatch_xenos_interrupt(u32 mask, u32 source, KernelLock& guard) {
         xenos_irq_active |= 1u << cpu;
         guard.release();
         callback(ctx, guest_base);
+        if (present_wakeup && !source && cpu == 2)
+            sceKernelSetEventFlag(present_wakeup, 1);
         guard.acquire();
         xenos_irq_active &= ~(1u << cpu);
         ctx.fpscr.SetCSR(host_fpscr);
@@ -2588,11 +2613,38 @@ void* run_vblank(void*) {
     constexpr u64 interval = 16667;
     unsigned observed_swaps = 0;
     u64 next_tick = sceKernelGetProcessTime();
+#ifdef OTOMEDIUS_GNM
+    int checked_port = -1;
+    bool display_clock = false;
+    unsigned check_in = 0;
+#endif
     for (;;) {
-        next_tick += interval;
-        const u64 now = sceKernelGetProcessTime();
-        if (next_tick > now) sceKernelUsleep(static_cast<u32>(next_tick - now));
-        else next_tick = now;
+        bool ticked = false;
+#ifdef OTOMEDIUS_GNM
+        const int port = main_video_port.load();
+        if (port != checked_port || !check_in) {
+            checked_port = port;
+            check_in = 120;
+            OrbisVideoOutResolutionStatus mode{};
+            // 3 is the VideoOut 59.94 Hz mode, the guest's nominal 60 Hz clock.
+            const bool native = port >= 0 && sceVideoOutGetResolutionStatus(port, &mode) == 0 &&
+                                mode.refreshRate == 3;
+            if (native != display_clock) trace("OTOMEDIUS VBLANK display_clock=%d", int(native));
+            display_clock = native;
+        }
+        --check_in;
+        if (display_clock) {
+            ticked = wait_video_vblank(port) == 0;
+            if (ticked) next_tick = sceKernelGetProcessTime();
+            else display_clock = false;
+        }
+#endif
+        if (!ticked) {
+            next_tick += interval;
+            const u64 now = sceKernelGetProcessTime();
+            if (next_tick > now) sceKernelUsleep(static_cast<u32>(next_tick - now));
+            else next_tick = now;
+        }
         KernelLock guard;
         if (xenos_display_enabled) {
             const u32 pending = xenos_pending_interrupts;
@@ -3120,6 +3172,9 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 const u32 address = stream.word(2);
                 const u32 reference = stream.word(3);
                 const u32 mask = stream.word(4);
+                const u32 scratch = xenos_registers[static_cast<u32>(Register::SCRATCH_ADDR)] & 0x1fffffff;
+                const bool present_interval = !conditional && (info & 0x10) && scratch &&
+                    (address & 0x1ffffffc) == scratch + sizeof(u32);
                 const u64 deadline = sceKernelGetProcessTime() + 2'000'000;
                 for (;;) {
                     u32 value;
@@ -3157,6 +3212,15 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
 #ifdef OTOMEDIUS_GNM
                             ++retries;
 #endif
+                            if (present_interval && present_wakeup) {
+                                // The interrupt updates guest memory before signaling. A missed or
+                                // unrelated notification is harmless: always re-read the condition.
+                                OrbisKernelUseconds timeout = 2000;
+                                const auto rc = sceKernelWaitEventFlag(present_wakeup, 1,
+                                    ORBIS_KERNEL_EVF_WAITMODE_OR | ORBIS_KERNEL_EVF_WAITMODE_CLEAR_PAT,
+                                    nullptr, &timeout);
+                                if (rc == 0 || u32(rc) == ORBIS_KERNEL_ERROR_ETIMEDOUT) continue;
+                            }
                             sceKernelUsleep(50);
                             continue;
                         }
@@ -3168,10 +3232,6 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 }
 #ifdef OTOMEDIUS_GNM
                 if (!conditional && gnm_scene::prof.enabled) {
-                    // SCRATCH_REG1 writes the guest present interval to the second scratch word.
-                    const u32 scratch = xenos_registers[static_cast<u32>(Register::SCRATCH_ADDR)] & 0x1fffffff;
-                    const bool present_interval = (info & 0x10) && scratch &&
-                        (address & 0x1ffffffc) == scratch + sizeof(u32);
                     gnm_scene::prof.record_wait(sceKernelGetProcessTime() - wt0, retries, address, info,
                                                 reference, mask, present_interval);
                 }
@@ -3498,6 +3558,9 @@ int main() {
     ctx.r13.u64 = pcr_address;
     ctx.lr = 0xbcbcbcbc;
     ctx.vscr.nj = 1;
+    if (sceKernelCreateEventFlag(&present_wakeup, "oto_present", ORBIS_KERNEL_EVF_ATTR_SINGLE,
+                                 0, nullptr) != 0) present_wakeup = nullptr;
+    trace("OTOMEDIUS PRESENT WAKE event=%u", unsigned(present_wakeup != nullptr));
     pthread_t display_thread;
     pthread_t command_thread;
     {

@@ -54,6 +54,7 @@ if [[ ${OTOMEDIUS_GNM:-0} == 1 ]]; then
     extra_libs=(
         "$graphics/libc_threads.o"
         --wrap=sceVideoOutSubmitFlip --wrap=sceKernelWaitEqueue
+        --wrap=sceVideoOutOpen --wrap=sceVideoOutClose
         --start-group
         "$graphics/libgow2-graphics.a"
         "$stack/vulkan-ps4/libvulkan_ps4.a"

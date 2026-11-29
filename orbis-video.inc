@@ -14,7 +14,7 @@ void flush_refl_if_active();
 void flush_before_present();
 void end_frame();
 bool prof_is_enabled();
-void prof_add_swap_us(u64 us);
+void prof_record_swap(u64 start, u64 end, unsigned frame);
 void prof_add_idle_us(u64 us);
 void prof_add_irq_us(u64 us);
 void prof_add_sleep_us(u64 us);
@@ -165,7 +165,7 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
         gnm_scene::flush_before_present();
         const u64 st0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
         if (cordial_gl_present()) stop("Orbis GNM/GL GPU scene present failed");
-        if (gnm_scene::prof_is_enabled()) gnm_scene::prof_add_swap_us(sceKernelGetProcessTime() - st0);
+        if (gnm_scene::prof_is_enabled()) gnm_scene::prof_record_swap(st0, sceKernelGetProcessTime(), scanout.frame + 1);
         present_timing.record(scanout.frame + 1);
         gnm_scene::end_frame();
         ++scanout.frame;
