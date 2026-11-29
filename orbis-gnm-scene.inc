@@ -23,6 +23,8 @@ static GLuint black_opaque_tex = 0;
 static GLuint mesh_vbo = 0;
 static GLuint direct_vbo = 0;
 static GLuint mesh_ibo = 0;
+static GLuint quad_ibo = 0;
+static constexpr unsigned kQuadBatchVertices = 16384;
 static GLuint sprite_vbo = 0;
 static GLuint sprite_ibo = 0;
 
@@ -184,6 +186,8 @@ struct DiffBucket {
     u16 idx[kDiffBucketMaxIdx];
 };
 static DiffBucket diff_buckets[kDiffBuckets]{};
+static bool uber_pending = false;
+static bool diffuse_pending = false;
 
 static void flush_depth_batch();
 static void flush_uber_batch();
@@ -527,6 +531,16 @@ static void ensure_init() {
     glGenBuffers(1, &mesh_ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, 65536 * sizeof(u16), nullptr, GL_DYNAMIC_DRAW);
+    // Every four consecutive effect vertices form the same two triangles.
+    static u16 quad_indices[kQuadBatchVertices / 4 * 6];
+    for (unsigned v = 0, i = 0; v < kQuadBatchVertices; v += 4) {
+        quad_indices[i++] = u16(v);     quad_indices[i++] = u16(v + 1);
+        quad_indices[i++] = u16(v + 2); quad_indices[i++] = u16(v);
+        quad_indices[i++] = u16(v + 2); quad_indices[i++] = u16(v + 3);
+    }
+    glGenBuffers(1, &quad_ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quad_ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(quad_indices), quad_indices, GL_STATIC_DRAW);
     glGenBuffers(1, &sprite_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
     glBufferData(GL_ARRAY_BUFFER, 8192 * 8 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
@@ -2231,7 +2245,7 @@ static void apply_mesh_state() {
 }
 
 static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts, unsigned n_attribs,
-                                const u16* idx, unsigned n_indices) {
+                                const u16* idx, unsigned n_indices, GLuint static_ibo = 0) {
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     const size_t vbytes = size_t(n_verts) * n_attribs * 16u;
     void* direct = ps4glProgramIsContiguousFloat4(prog, n_attribs)
@@ -2255,8 +2269,8 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
         }
         for (unsigned a = n_attribs; a < 14u; ++a) glDisableVertexAttribArray(a);
     }
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh_ibo);
-    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(n_indices * sizeof(u16)), idx);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_ibo ? static_ibo : mesh_ibo);
+    if (!static_ibo) glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GLsizeiptr(n_indices * sizeof(u16)), idx);
     glDrawElements(GL_TRIANGLES, GLsizei(n_indices), GL_UNSIGNED_SHORT, nullptr);
     cached_prog = 0;
     mesh_state_valid = false;
@@ -2266,7 +2280,7 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
         prof.gl_draw_us += dt;
         prof.gl_dyn_us += dt;
         prof.dyn_vbytes += vbytes;
-        prof.dyn_ibytes += size_t(n_indices) * sizeof(u16);
+        if (!static_ibo) prof.dyn_ibytes += size_t(n_indices) * sizeof(u16);
         ++prof.draws;
     }
 }
@@ -2451,6 +2465,8 @@ static void flush_one_uber_simple_bucket(UberSimpleBucket& ub) {
 }
 
 static void flush_uber_batch() {
+    if (!uber_pending) return;
+    uber_pending = false;
     for (auto& ub : uber_buckets)
         if (ub.indices) flush_one_uber_bucket(ub);
     for (auto& ub : uber_norm_buckets)
@@ -2500,6 +2516,8 @@ static void flush_one_diff_bucket(DiffBucket& db) {
 }
 
 static void flush_diff_batch() {
+    if (!diffuse_pending) return;
+    diffuse_pending = false;
     for (auto& db : diff_buckets)
         if (db.indices) flush_one_diff_bucket(db);
 }
@@ -3628,6 +3646,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             target->idx[target->indices + k] = u16(vbase + gpu_idx_buf[k]);
         target->verts += unique_count;
         target->indices += out_indices;
+        uber_pending = true;
         return true;
     }
 
@@ -3701,6 +3720,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             target->idx[target->indices + k] = u16(vbase + gpu_idx_buf[k]);
         target->verts += unique_count;
         target->indices += out_indices;
+        uber_pending = true;
         return true;
     }
 
@@ -3768,6 +3788,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             target->idx[target->indices + k] = u16(vbase + gpu_idx_buf[k]);
         target->verts += unique_count;
         target->indices += out_indices;
+        uber_pending = true;
         return true;
     }
 
@@ -3827,6 +3848,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             target->idx[target->indices + k] = u16(vbase + gpu_idx_buf[k]);
         target->verts += unique_count;
         target->indices += out_indices;
+        diffuse_pending = true;
         return true;
     }
 
@@ -4437,16 +4459,14 @@ static bool draw_movie_gpu() {
     return true;
 }
 
-static float quad_batch_vbuf[16384 * 12]; // pos(4) + v0(4) + v1(4)
-static u16 quad_batch_ibuf[24576];
+static float quad_batch_vbuf[kQuadBatchVertices * 12]; // pos(4) + v0(4) + v1(4)
 static unsigned quad_batch_verts = 0;
-static unsigned quad_batch_indices = 0;
 static GLuint quad_batch_tex = 0;
 static u32 quad_batch_state[3]{}; // depthcontrol, color_mask, blend0
 static float quad_batch_params[4]{};
 
 static void flush_quad_batch() {
-    if (!quad_batch_indices) return;
+    if (!quad_batch_verts) return;
     using namespace rex::xenos;
     begin_scene_if_needed();
     reg::RB_DEPTHCONTROL depth{}; depth.value = quad_batch_state[0];
@@ -4470,9 +4490,8 @@ static void flush_quad_batch() {
     static constexpr float kOne[4]{1.f, 1.f, 1.f, 1.f};
     glUniform4fv(u_diff_tint, 1, kOne);
     glUniform4fv(u_diff_params, 1, quad_batch_params);
-    draw_interleaved_f4(prog_diffuse, quad_batch_vbuf, quad_batch_verts, 3u, quad_batch_ibuf, quad_batch_indices);
+    draw_interleaved_f4(prog_diffuse, quad_batch_vbuf, quad_batch_verts, 3u, nullptr, (quad_batch_verts / 4) * 6, quad_ibo);
     quad_batch_verts = 0;
-    quad_batch_indices = 0;
 }
 
 static bool draw_quad_list_gpu(u32 count) {
@@ -4519,20 +4538,19 @@ static bool draw_quad_list_gpu(u32 count) {
         xenos_registers[unsigned(Register::RB_BLENDCONTROL0)],
     };
     const float params[4]{1.f, atest, aref, 0.f};
-    if (quad_batch_indices &&
+    if (quad_batch_verts &&
         (quad_batch_tex != qtex || std::memcmp(quad_batch_state, st, sizeof(st)) != 0 ||
          std::memcmp(quad_batch_params, params, sizeof(params)) != 0 ||
-         quad_batch_verts + count > 16384u || quad_batch_indices + (count / 4u) * 6u > 24576u)) {
+         quad_batch_verts + count > kQuadBatchVertices)) {
         flush_quad_batch();
     }
-    if (!quad_batch_indices) {
+    if (!quad_batch_verts) {
         quad_batch_tex = qtex;
         std::memcpy(quad_batch_state, st, sizeof(st));
         std::memcpy(quad_batch_params, params, sizeof(params));
     }
 
     const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
-    const u16 vbase = u16(quad_batch_verts);
     gnm_vs::VStream qvf0{};
     if (xenos_shaders[0].hash == 0x2e6276f399f0694full && qvf0.init(0)) {
         gnm_vs::VSConsts qvc{}; qvc.init();
@@ -4593,14 +4611,6 @@ static bool draw_quad_list_gpu(u32 count) {
                 dst[8] = c0[0]; dst[9] = c0[1]; dst[10] = c0[2]; dst[11] = c0[3];
             }
         }
-    }
-    for (u32 q = 0; q < count; q += 4) {
-        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 0);
-        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 1);
-        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 2);
-        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 0);
-        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 2);
-        quad_batch_ibuf[quad_batch_indices++] = u16(vbase + q + 3);
     }
     quad_batch_verts += count;
     if (prof.enabled) {
@@ -4676,10 +4686,11 @@ void flush_before_present() {
 }
 
 void end_frame() {
+    uber_pending = false;
+    diffuse_pending = false;
     depth_batch_verts = 0;
     depth_batch_indices = 0;
     quad_batch_verts = 0;
-    quad_batch_indices = 0;
     for (auto& ub : uber_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& ub : uber_norm_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& ub : uber_simple_buckets) { ub.verts = 0; ub.indices = 0; }
