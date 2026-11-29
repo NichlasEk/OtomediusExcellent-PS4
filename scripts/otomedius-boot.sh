@@ -72,7 +72,7 @@ scripts/rex-orbis-build.sh --objects "$out" "$source" "$shader_dir/interpreter.c
     -I"$g" -I"$out" "${extra_flags[@]}"
 sed -e 's/\*(\.data)/\*(.data .data.*)/' \
     -e 's/\*(\.text \.text\.\*)/*(.text .text.* rexguest)/' "$sdk/link.x" > "$out/link.x"
-ld.lld -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
+ld.lld --wrap=memcmp -m elf_x86_64 -pie --script "$out/link.x" --eh-frame-hdr \
     -L"$sdk/lib" "$sdk/lib/crt1.o" "$out/orbis-boot.cpp.o" "$out/interpreter.cpp.o" "$out/ucode.cpp.o" "$out/format.cpp.o" "$obj/otomedius_excellent.o" "$out/input.o" \
     "${extra_libs[@]}" -o "$out/app.elf"
 create_fself=${OTOMEDIUS_CREATE_FSELF:-/run/media/nichlas/Kingston1TB/ut99-orbis/build/create-fself-current}

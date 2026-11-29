@@ -22,6 +22,7 @@
 #include <orbis/libkernel.h>
 #include <orbis/_types/errors.h>
 #include <errno.h>
+#include <emmintrin.h>
 
 // OpenOrbis libc's stub access() always returns 0, which tricks ps4gl/gl_bridge into
 // enabling slow diagnostic policies (scalar packing, native_vertex_fetch, disabled
@@ -265,6 +266,8 @@ unsigned xenos_vblanks;
 OrbisKernelEventFlag present_wakeup{};
 OrbisKernelEventFlag fence_wakeup{};
 std::atomic<bool> main_polling_fence{};
+std::atomic<u64> main_fence_sleep_us{0};
+
 
 
 unsigned xenos_queued_swaps;
@@ -2711,6 +2714,20 @@ struct PacketStream {
     u32 word(u32 index) const { return read_word(data + ((offset + index) & mask) * 4); }
 };
 
+// Ordinary graphics state registers have no writeback or coherence side effects.
+bool ordinary_graphics_range(u32 first, u32 count) {
+    static_assert(coher_status < 0x2000);
+    static_assert(static_cast<u32>(rex::xenos::Register::SCRATCH_REG7) < 0x2000);
+    return first >= 0x2000 && first + count <= rex::xenos::RegisterFile::kRegisterCount;
+}
+
+void copy_packet_registers(const PacketStream& stream, u32 index, u32 first, u32 count) {
+    const u32 start = (stream.offset + index) & stream.mask;
+    const u32 leading = std::min<u64>(count, u64(stream.mask) + 1 - start);
+    copy_xenos_constants(first, stream.data + size_t(start) * 4, leading);
+    if (leading < count) copy_xenos_constants(first + leading, stream.data, count - leading);
+}
+
 u32 xenos_constant_register(u32 type_offset) {
     constexpr u32 bases[]{0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
     const u32 type = (type_offset >> 16) & 0xff;
@@ -2784,7 +2801,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
         if (header && type == 0) {
             const u32 reg = header & 0x7fff;
             const u32 stride = (header & 0x8000) ? 0 : 1;
-            for (u32 i = 0; i < payload; ++i) write_xenos_register(reg + i * stride, stream.word(i + 1));
+            if (stride && ordinary_graphics_range(reg, payload))
+                copy_packet_registers(stream, 1, reg, payload);
+            else
+                for (u32 i = 0; i < payload; ++i) write_xenos_register(reg + i * stride, stream.word(i + 1));
         } else if (type == 1) {
             write_xenos_register(header & 0x7ff, stream.word(1));
             write_xenos_register((header >> 11) & 0x7ff, stream.word(2));
@@ -2841,7 +2861,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 if (!count) break;
                 const u8* data = gpu_memory(address, count * 4);
                 if (!data || (address & 3)) stop("unmapped Xenos constant source");
-                if (first >= 0x4000u && first + count <= rex::xenos::RegisterFile::kRegisterCount)
+                if (ordinary_graphics_range(first, count))
                     copy_xenos_constants(first, data, count);
                 else
                     for (u32 i = 0; i < count; ++i) write_xenos_register(first + i, read_word(data + i * 4));
@@ -2853,14 +2873,8 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 const u32 offset = stream.word(1);
                 const u32 first = opcode == PM4_SET_CONSTANT ? xenos_constant_register(offset) : offset & 0xffff;
                 const u32 count = payload - 1;
-                if (first >= 0x4000u && first + count <= rex::xenos::RegisterFile::kRegisterCount) {
-                    u32* dst = xenos_registers + first;
-                    const u32 start_idx = (stream.offset + 2) & stream.mask;
-                    if (stream.mask == UINT32_MAX || start_idx + count <= stream.mask + 1) {
-                        copy_xenos_constants(first, stream.data + size_t(start_idx) * 4, count);
-                    } else {
-                        for (u32 i = 0; i < count; ++i) dst[i] = stream.word(i + 2);
-                    }
+                if (ordinary_graphics_range(first, count)) {
+                    copy_packet_registers(stream, 2, first, count);
                 } else {
                     for (u32 i = 1; i < payload; ++i) write_xenos_register(first + i - 1, stream.word(i + 1));
                 }
@@ -3516,9 +3530,16 @@ extern "C" void sub_822CBBF0(PPCContext& ctx, uint8_t* base) {
     const u32 next = read_word(checked(device + 11036, 4));
     const u32 completed_value = fence->Load(std::memory_order_acquire);
     if (next - target < next - completed_value) {
+        const u64 begin =
+#ifdef OTOMEDIUS_GNM
+            gnm_scene::prof.enabled ? sceKernelGetProcessTime() : 0;
+#else
+            0;
+#endif
         OrbisKernelUseconds timeout = 300;
         sceKernelWaitEventFlag(fence_wakeup, 1,
             ORBIS_KERNEL_EVF_WAITMODE_OR | ORBIS_KERNEL_EVF_WAITMODE_CLEAR_PAT, nullptr, &timeout);
+        if (begin) main_fence_sleep_us.fetch_add(sceKernelGetProcessTime() - begin, std::memory_order_relaxed);
     }
     main_polling_fence.store(false, std::memory_order_seq_cst);
 }
@@ -3649,4 +3670,24 @@ int main() {
     trace("OTOMEDIUS entering Xbox 360 xstart");
     xstart(ctx, guest_base);
     stop("guest returned before checkpoint");
+}
+// Compare complete blocks only, preserving unsigned byte ordering at the first difference.
+extern "C" int __wrap_memcmp(const void* left, const void* right, size_t size) {
+    const auto* a = static_cast<const unsigned char*>(left);
+    const auto* b = static_cast<const unsigned char*>(right);
+    while (size >= 16) {
+        const auto x = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(a));
+        const auto y = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(b));
+        const unsigned diff = unsigned(_mm_movemask_epi8(_mm_cmpeq_epi8(x, y))) ^ 0xffffu;
+        if (diff) {
+            const unsigned i = __builtin_ctz(diff);
+            return int(a[i]) - int(b[i]);
+        }
+        a += 16;
+        b += 16;
+        size -= 16;
+    }
+    for (size_t i = 0; i < size; ++i)
+        if (a[i] != b[i]) return int(a[i]) - int(b[i]);
+    return 0;
 }

@@ -225,6 +225,22 @@ int main() {
     put(2, 0x001ff800);
     put(3, 0);
     assert(bc.texel(0, 0)[3] == 1 && bc.texel(1, 0)[3] == 0);
+    // The wide BC3 upload must match the old pair filter, including 565 bit replication.
+    put(0, 0x75319e42);
+    put(1, 0x17ab642d);
+    put(2, 0x9abc2345);
+    put(3, 0xe44e1bb1);
+    u32 half_width[32]{};
+    bc.decode_rgba8_rows<true>(half_width, 0, 2);
+    for (unsigned y = 0; y < 8; ++y) {
+        for (unsigned x = 0; x < 4; ++x) {
+            const auto average = (bc.texel(2 * x, y) + bc.texel(2 * x + 1, y)) * 0.5f;
+            u32 expected = 0;
+            for (unsigned c = 0; c < 4; ++c)
+                expected |= u32(average[c] * 255.f + 0.5f) << (c * 8);
+            assert(half_width[y * 4 + x] == expected);
+        }
+    }
     texture.format = TextureFormat::k_DXT2_3;
     bc = bind_format();
     put(0, 0x0f);

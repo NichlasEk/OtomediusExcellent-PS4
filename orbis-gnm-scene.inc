@@ -337,12 +337,23 @@ struct FrameProf {
     SwapSample last_swap{};
     u64 reflection_start_us{}, reflection_pass_us{};
     u64 queue_empty_us{}, queue_wake_us{}, static_water_draw_us{};
+    struct TextureMissTime {
+        u64 decode{}, upload{}, longest{};
+        unsigned misses{}, width{}, height{}, format{};
+    };
+    TextureMissTime texture_misses{};
+    struct ProducerTime {
+        u64 fence, wait, sleep, critical, mmio;
+    };
+    ProducerTime last_producer{}, window_producer{};
     struct FrameSample {
         u64 clock, wait, vs1, vs2, gl, texture, quad;
         unsigned quad_calls, draws, gpu_models;
         WaitSample waits{};
         SwapSample swap{};
         u64 reflection_us{}, queue_empty_us{}, queue_wake_us{}, static_water_draw_us{};
+        ProducerTime producer{};
+        TextureMissTime textures{};
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
@@ -350,11 +361,20 @@ struct FrameProf {
     void sample_frame() {
         const FrameSample cur{sceKernelGetProcessTime(), wait_us, vs_native_us, vs2_us,
                               gl_draw_us, tex_us, quad_us, quad_draws, draws, gpu_model_draws};
+        const ProducerTime producer{
+            main_fence_sleep_us.load(std::memory_order_relaxed), main_wait_us.load(std::memory_order_relaxed),
+            main_sleep_us.load(std::memory_order_relaxed), main_cs_wait_us.load(std::memory_order_relaxed),
+            main_mmio_us.load(std::memory_order_relaxed)};
         samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
                            cur.vs2 - previous.vs2, cur.gl - previous.gl,
                            cur.texture - previous.texture, cur.quad - previous.quad,
                            cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait, last_swap, reflection_pass_us,
-                           queue_empty_us, queue_wake_us, static_water_draw_us};
+                           queue_empty_us, queue_wake_us, static_water_draw_us,
+                           {producer.fence - last_producer.fence, producer.wait - last_producer.wait,
+                            producer.sleep - last_producer.sleep, producer.critical - last_producer.critical,
+                            producer.mmio - last_producer.mmio}, texture_misses};
+        texture_misses = {};
+        last_producer = producer;
         queue_empty_us = queue_wake_us = static_water_draw_us = 0;
         reflection_pass_us = 0;
         last_swap = {};
@@ -363,12 +383,12 @@ struct FrameProf {
         scene_timestamp = cur.clock;
     }
     void write_samples() {
-        static char block[28672];
+        static char block[40960];
         size_t used = 0;
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u\n",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
@@ -380,7 +400,12 @@ struct FrameProf {
                 (unsigned long long)s.swap.end_us, (unsigned long long)s.swap.displayed_us,
                 (unsigned long long)s.swap.displayed_count, s.swap.frame, (unsigned long long)s.reflection_us,
                 (unsigned long long)s.queue_empty_us, (unsigned long long)s.queue_wake_us,
-                (unsigned long long)s.static_water_draw_us);
+                (unsigned long long)s.static_water_draw_us, (unsigned long long)s.producer.fence,
+                (unsigned long long)s.producer.wait, (unsigned long long)s.producer.sleep,
+                (unsigned long long)s.producer.critical, (unsigned long long)s.producer.mmio,
+                (unsigned long long)s.textures.decode, (unsigned long long)s.textures.upload,
+                (unsigned long long)s.textures.longest, s.textures.misses, s.textures.width,
+                s.textures.height, s.textures.format);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
         }
@@ -404,7 +429,7 @@ struct FrameProf {
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us,queue_empty_us,queue_wake_us,static_water_draw_us\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us,queue_empty_us,queue_wake_us,static_water_draw_us,main_fence_sleep_us,main_wait_us,main_sleep_us,main_cs_wait_us,main_mmio_us,texture_decode_us,texture_upload_us,longest_texture_miss_us,texture_misses,miss_width,miss_height,miss_format\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;
@@ -440,11 +465,15 @@ struct FrameProf {
         debug_menu::last_gl_x10.store(unsigned(gl_draw_us * inv * 10.0 + 0.5), std::memory_order_relaxed);
         debug_menu::last_draws.store(unsigned(draws / 60u), std::memory_order_relaxed);
         const u64 slp = guest_sleep_us.exchange(0, std::memory_order_relaxed);
-        const u64 mw = main_wait_us.exchange(0, std::memory_order_relaxed);
-        const u64 mslp = main_sleep_us.exchange(0, std::memory_order_relaxed);
-        const u64 mcsw = main_cs_wait_us.exchange(0, std::memory_order_relaxed);
+        const u64 mw = main_wait_us.load(std::memory_order_relaxed) - window_producer.wait;
+        const u64 mslp = main_sleep_us.load(std::memory_order_relaxed) - window_producer.sleep;
+        const u64 mcsw = main_cs_wait_us.load(std::memory_order_relaxed) - window_producer.critical;
         const u64 mmmio_c = main_mmio_calls.exchange(0, std::memory_order_relaxed);
-        const u64 mmmio_u = main_mmio_us.exchange(0, std::memory_order_relaxed);
+        const u64 mmmio_u = main_mmio_us.load(std::memory_order_relaxed) - window_producer.mmio;
+        window_producer.wait += mw;
+        window_producer.sleep += mslp;
+        window_producer.critical += mcsw;
+        window_producer.mmio += mmmio_u;
         const u64 mcs = main_cs_calls.exchange(0, std::memory_order_relaxed);
         const u64 mimp = main_imp_calls.exchange(0, std::memory_order_relaxed);
         const unsigned nslots = std::min(main_imp_slot_count.load(std::memory_order_relaxed), kMaxMainImpSlots);
@@ -2119,12 +2148,19 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         const unsigned step_y = sampler.height > 2048u ? ((sampler.height + 2047u) / 2048u) : 1u;
         const unsigned up_w = sampler.width / step_x;
         const unsigned up_h = sampler.height / step_y;
+        const u64 decode_start = prof.enabled ? sceKernelGetProcessTime() : 0;
         if (step_x == 1u && step_y == 1u) {
             // A compressed row contains a whole row of 4x4 blocks. Keeping each
             // block on one worker also handles partial blocks at the image edges.
             const unsigned rows = (sampler.height + sampler.block_size - 1u) / sampler.block_size;
             render_workers.run(rows, up_w * up_h >= 256u * 256u, [&](unsigned first, unsigned end) {
                 sampler.decode_rgba8_rows(rgba_upload_buf, first, end);
+            });
+        } else if (step_x == 2 && step_y == 1 && !(sampler.width & 1u) &&
+                   sampler.fetch.format == TextureFormat::k_DXT4_5) {
+            const unsigned block_rows = (sampler.height + 3) / 4;
+            render_workers.run(block_rows, up_w * up_h >= 256u * 256u, [&](unsigned first, unsigned end) {
+                sampler.decode_rgba8_rows<true>(rgba_upload_buf, first, end);
             });
         } else {
             const float inv_n = 1.f / float(step_x * step_y);
@@ -2145,6 +2181,7 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
                 }
             });
         }
+        const u64 upload_start = prof.enabled ? sceKernelGetProcessTime() : 0;
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);
         const GLint mag_f = sampler.fetch.mag_filter == TextureFilter::kPoint ? GL_NEAREST : GL_LINEAR;
@@ -2160,6 +2197,19 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_wrap(sampler.fetch.clamp_y));
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, up_w, up_h, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
+        if (prof.enabled) {
+            const u64 end = sceKernelGetProcessTime();
+            auto& sample = prof.texture_misses;
+            sample.decode += upload_start - decode_start;
+            sample.upload += end - upload_start;
+            ++sample.misses;
+            if (end - t0 > sample.longest) {
+                sample.longest = end - t0;
+                sample.width = sampler.width;
+                sample.height = sampler.height;
+                sample.format = unsigned(sampler.fetch.format);
+            }
+        }
     } else if (bind_now) {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);

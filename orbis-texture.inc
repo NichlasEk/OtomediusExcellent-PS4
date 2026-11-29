@@ -212,6 +212,7 @@ struct TextureSampler {
 
     // Fast block-level integer decoder directly to GL_RGBA (u32 LE: R|G<<8|B<<16|A<<24).
     // 20-30x faster than per-pixel texel() for BC1/BC2/BC3/CTX1/8888 texture uploads.
+    template<bool HalfWidth = false>
     void decode_rgba8_rows(u32* dst, unsigned first_row, unsigned end_row) const {
         using namespace rex::xenos;
         const unsigned sw[4]{
@@ -272,12 +273,16 @@ struct TextureSampler {
                         const u32 ep = dxt1 ? load(0) : load(2);
                         const u32 sels = dxt1 ? load(1) : load(3);
                         const unsigned a = ep & 65535u, b = ep >> 16;
-                        const unsigned r0 = ((a >> 11) & 31u) * 255u / 31u;
-                        const unsigned g0 = ((a >> 5) & 63u) * 255u / 63u;
-                        const unsigned b0 = (a & 31u) * 255u / 31u;
-                        const unsigned r1 = ((b >> 11) & 31u) * 255u / 31u;
-                        const unsigned g1 = ((b >> 5) & 63u) * 255u / 63u;
-                        const unsigned b1 = (b & 31u) * 255u / 31u;
+                        // The two-texel filter originally uses texel()'s replicated 565 bits.
+                        auto expand5 = [](unsigned v) {
+                            return HalfWidth ? ((v << 3) | (v >> 2)) : v * 255u / 31u;
+                        };
+                        auto expand6 = [](unsigned v) {
+                            return HalfWidth ? ((v << 2) | (v >> 4)) : v * 255u / 63u;
+                        };
+                        const unsigned r0 = expand5((a >> 11) & 31u), r1 = expand5((b >> 11) & 31u);
+                        const unsigned g0 = expand6((a >> 5) & 63u), g1 = expand6((b >> 5) & 63u);
+                        const unsigned b0 = expand5(a & 31u), b1 = expand5(b & 31u);
                         u32 cpal[4];
                         cpal[0] = r0 | (g0 << 8) | (b0 << 16);
                         cpal[1] = r1 | (g1 << 8) | (b1 << 16);
@@ -331,10 +336,18 @@ struct TextureSampler {
                         }
                     }
                     for (unsigned dy = 0; dy < max_dy; ++dy) {
-                        u32* row_dst = dst + (py0 + dy) * width + px0;
                         const u32* row_src = px_rgba + dy * 4;
-                        for (unsigned dx = 0; dx < max_dx; ++dx)
-                            row_dst[dx] = row_src[dx];
+                        if constexpr (HalfWidth) {
+                            u32* row_dst = dst + (py0 + dy) * (width / 2) + px0 / 2;
+                            for (unsigned dx = 0; dx + 1 < max_dx; dx += 2) {
+                                const u32 l = row_src[dx], r = row_src[dx + 1];
+                                // Rounded-up average of each independent RGBA byte.
+                                row_dst[dx / 2] = (l | r) - (((l ^ r) & 0xfefefefeu) >> 1);
+                            }
+                        } else {
+                            u32* row_dst = dst + (py0 + dy) * width + px0;
+                            for (unsigned dx = 0; dx < max_dx; ++dx) row_dst[dx] = row_src[dx];
+                        }
                     }
                 }
             }
