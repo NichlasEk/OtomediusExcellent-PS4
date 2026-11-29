@@ -308,13 +308,61 @@ struct FrameProf {
             vs_stats[vs_stat_count++] = {h, ps, us, 1u, verts, mode};
         }
     }
+    struct FrameSample {
+        u64 clock, wait, vs1, vs2, gl, texture, quad;
+        unsigned quad_calls, draws;
+    };
+    FrameSample samples[60]{}, previous{};
+    int log_fd = -1;
+    void sample_frame() {
+        const FrameSample cur{sceKernelGetProcessTime(), wait_us, vs_native_us, vs2_us,
+                              gl_draw_us, tex_us, quad_us, quad_draws, draws};
+        samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
+                           cur.vs2 - previous.vs2, cur.gl - previous.gl,
+                           cur.texture - previous.texture, cur.quad - previous.quad,
+                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws};
+        previous = cur;
+    }
+    void write_samples() {
+        char block[12288];
+        size_t used = 0;
+        for (unsigned i = 0; i < frames; ++i) {
+            const auto& s = samples[i];
+            const int n = std::snprintf(block + used, sizeof(block) - used,
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u\n",
+                (unsigned long long)s.clock, (unsigned long long)s.wait,
+                (unsigned long long)s.vs1, (unsigned long long)s.vs2,
+                (unsigned long long)s.gl, (unsigned long long)s.texture,
+                (unsigned long long)s.quad, s.quad_calls, s.draws);
+            if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
+            used += size_t(n);
+        }
+        size_t pos = 0;
+        while (pos < used) {
+            auto n = sceKernelWrite(log_fd, block + pos, used - pos);
+            if (n <= 0) { sceKernelClose(log_fd); log_fd = -1; break; }
+            pos += size_t(n);
+        }
+        previous = {};
+    }
     void init_once() {
         if (checked) return;
         checked = true;
-        const int fd = sceKernelOpen("/otosave/.prof", 0, 0);
+        char path[128];
+        std::snprintf(path, sizeof(path), "%s/.prof", resolve_storage_root());
+        const int fd = sceKernelOpen(path, O_RDONLY, 0);
         if (fd >= 0) {
             sceKernelClose(fd);
             enabled = true;
+            std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
+            log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (log_fd >= 0) {
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws\n";
+                if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
+                    sceKernelClose(log_fd);
+                    log_fd = -1;
+                }
+            }
             window_start_us = sceKernelGetProcessTime();
         }
     }
@@ -334,7 +382,9 @@ struct FrameProf {
     }
     void on_present() {
         if (!enabled) return;
+        if (log_fd >= 0) sample_frame();
         if (++frames < 60) return;
+        if (log_fd >= 0) write_samples();
         const u64 now = sceKernelGetProcessTime();
         const double dt_ms = double(now - window_start_us) / 1000.0;
         const double fps = dt_ms > 0.0 ? (60000.0 / dt_ms) : 0.0;
