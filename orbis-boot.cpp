@@ -211,6 +211,11 @@ pthread_mutex_t kernel_lock;
 pthread_cond_t kernel_changed;
 pthread_cond_t xenos_ring_cond;
 bool xenos_ring_waiting;
+#ifdef OTOMEDIUS_GNM
+// Read and written only while holding kernel_lock.
+bool measuring_empty_ring;
+u64 ring_doorbell_us;
+#endif
 bool worker_checkpoint;
 
 struct Worker {
@@ -258,6 +263,9 @@ u32 xenos_irq_active;
 u32 xenos_pending_interrupts;
 unsigned xenos_vblanks;
 OrbisKernelEventFlag present_wakeup{};
+OrbisKernelEventFlag fence_wakeup{};
+std::atomic<bool> main_polling_fence{};
+
 
 unsigned xenos_queued_swaps;
 u32 xenos_micro_engine[0x4000];
@@ -2683,6 +2691,8 @@ void write_xenos_register(u32 reg, u32 value) {
             u8* target = address & 3 ? nullptr : gpu_memory(address + index * 4, 4);
             if (!target) stop("unmapped Xenos scratch writeback");
             reinterpret_cast<be_u32*>(target)->Store(value, std::memory_order_release);
+            if (!index && main_polling_fence.load(std::memory_order_seq_cst))
+                sceKernelSetEventFlag(fence_wakeup, 1);
         }
     }
 }
@@ -3276,9 +3286,21 @@ void* run_xenos_ring(void*) {
         const u64 it0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
 #endif
         while (!xenos_ring.data || xenos_ring.read == xenos_registers[reg]) {
+#ifdef OTOMEDIUS_GNM
+            const u64 empty_start = it0 ? sceKernelGetProcessTime() : 0;
+            measuring_empty_ring = empty_start != 0;
+            ring_doorbell_us = 0;
+#endif
             xenos_ring_waiting = true;
             if (pthread_cond_wait(&xenos_ring_cond, &kernel_lock)) stop("xenos ring wait failed");
             xenos_ring_waiting = false;
+#ifdef OTOMEDIUS_GNM
+            if (ring_doorbell_us) {
+                gnm_scene::prof.queue_empty_us += ring_doorbell_us - empty_start;
+                gnm_scene::prof.queue_wake_us += sceKernelGetProcessTime() - ring_doorbell_us;
+            }
+            measuring_empty_ring = false;
+#endif
         }
 #ifdef OTOMEDIUS_GNM
         if (it0) gnm_scene::prof_add_idle_us(sceKernelGetProcessTime() - it0);
@@ -3450,6 +3472,10 @@ void MMIOStore32(u32 address, u32 value) {
     write_xenos_register(reg, value);
     if (reg == static_cast<u32>(xenos::Register::CP_RB_WPTR)) {
         if (!xenos_ring.data || value >= xenos_ring.words) stop("invalid Xenos write pointer");
+#ifdef OTOMEDIUS_GNM
+        if (measuring_empty_ring && !ring_doorbell_us && value != xenos_ring.read)
+            ring_doorbell_us = sceKernelGetProcessTime();
+#endif
         if (xenos_ring_waiting && pthread_cond_signal(&xenos_ring_cond)) stop("xenos ring wake failed");
     }
 #ifdef OTOMEDIUS_GNM
@@ -3463,6 +3489,38 @@ u64 rex::Clock::QueryGuestTickCount() {
 }
 extern "C" void __assert_fail(const char*, const char*, int, const char*) {
     stop("generated PPC assertion");
+}
+
+// The game's main D3D wait loop polls a scratch fence until its unsigned
+// distance test succeeds. Its callback also handles timeout and cancellation.
+extern "C" void __imp__sub_822CBBF0(PPCContext&, uint8_t*);
+extern "C" void sub_822CBBF0(PPCContext& ctx, uint8_t* base) {
+    const bool main_wait = ctx.lr == 0x822C79D8 && ctx.r13.u32 == pcr_address;
+    __imp__sub_822CBBF0(ctx, base);
+    if (!main_wait || !ctx.r3.u32 || !fence_wakeup) return;
+    static u32 prior_device, prior_target;
+    static unsigned polls;
+    const u32 device = ctx.r31.u32;
+    const u32 target = ctx.r30.u32;
+    if (prior_device != device || prior_target != target) {
+        prior_device = device;
+        prior_target = target;
+        polls = 0;
+    }
+    if (++polls < 8) return;
+    polls = 0;
+    const u32 address = read_word(checked(device + 11024, 4));
+    if (address & 3) return;
+    const auto* fence = reinterpret_cast<const be_u32*>(checked(address, 4));
+    main_polling_fence.store(true, std::memory_order_seq_cst);
+    const u32 next = read_word(checked(device + 11036, 4));
+    const u32 completed_value = fence->Load(std::memory_order_acquire);
+    if (next - target < next - completed_value) {
+        OrbisKernelUseconds timeout = 300;
+        sceKernelWaitEventFlag(fence_wakeup, 1,
+            ORBIS_KERNEL_EVF_WAITMODE_OR | ORBIS_KERNEL_EVF_WAITMODE_CLEAR_PAT, nullptr, &timeout);
+    }
+    main_polling_fence.store(false, std::memory_order_seq_cst);
 }
 
 // Override weak sub_8217ACA0 (matrix -> XYZ Euler angles).
@@ -3565,6 +3623,8 @@ int main() {
     ctx.r13.u64 = pcr_address;
     ctx.lr = 0xbcbcbcbc;
     ctx.vscr.nj = 1;
+    if (sceKernelCreateEventFlag(&fence_wakeup, "oto_fence", ORBIS_KERNEL_EVF_ATTR_SINGLE,
+                                 0, nullptr) != 0) fence_wakeup = nullptr;
     if (sceKernelCreateEventFlag(&present_wakeup, "oto_present", ORBIS_KERNEL_EVF_ATTR_SINGLE,
                                  0, nullptr) != 0) present_wakeup = nullptr;
     trace("OTOMEDIUS PRESENT WAKE event=%u", unsigned(present_wakeup != nullptr));

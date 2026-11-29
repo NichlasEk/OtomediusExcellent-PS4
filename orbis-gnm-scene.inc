@@ -336,12 +336,13 @@ struct FrameProf {
     };
     SwapSample last_swap{};
     u64 reflection_start_us{}, reflection_pass_us{};
+    u64 queue_empty_us{}, queue_wake_us{}, static_water_draw_us{};
     struct FrameSample {
         u64 clock, wait, vs1, vs2, gl, texture, quad;
         unsigned quad_calls, draws, gpu_models;
         WaitSample waits{};
         SwapSample swap{};
-        u64 reflection_us{};
+        u64 reflection_us{}, queue_empty_us{}, queue_wake_us{}, static_water_draw_us{};
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
@@ -352,7 +353,9 @@ struct FrameProf {
         samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
                            cur.vs2 - previous.vs2, cur.gl - previous.gl,
                            cur.texture - previous.texture, cur.quad - previous.quad,
-                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait, last_swap, reflection_pass_us};
+                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait, last_swap, reflection_pass_us,
+                           queue_empty_us, queue_wake_us, static_water_draw_us};
+        queue_empty_us = queue_wake_us = static_water_draw_us = 0;
         reflection_pass_us = 0;
         last_swap = {};
         current_wait = {};
@@ -365,7 +368,7 @@ struct FrameProf {
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu\n",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
@@ -375,7 +378,9 @@ struct FrameProf {
                 s.waits.reference, s.waits.mask, (unsigned long long)s.waits.present_interval_us,
                 (unsigned long long)s.swap.scene_us, (unsigned long long)s.swap.begin_us,
                 (unsigned long long)s.swap.end_us, (unsigned long long)s.swap.displayed_us,
-                (unsigned long long)s.swap.displayed_count, s.swap.frame, (unsigned long long)s.reflection_us);
+                (unsigned long long)s.swap.displayed_count, s.swap.frame, (unsigned long long)s.reflection_us,
+                (unsigned long long)s.queue_empty_us, (unsigned long long)s.queue_wake_us,
+                (unsigned long long)s.static_water_draw_us);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
         }
@@ -399,7 +404,7 @@ struct FrameProf {
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us,queue_empty_us,queue_wake_us,static_water_draw_us\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;
@@ -2891,7 +2896,13 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 }
             }
             ++prof.hud_draws;
-            if (prof.enabled) { prof.gl_draw_us += sceKernelGetProcessTime() - gl0; ++prof.draws; ++prof.draws_static; }
+            if (prof.enabled) {
+                const u64 elapsed = sceKernelGetProcessTime() - gl0;
+                prof.gl_draw_us += elapsed;
+                prof.static_water_draw_us += elapsed;
+                ++prof.draws;
+                ++prof.draws_static;
+            }
             visible = entry->n_indices / 3;
             return true;
         }
