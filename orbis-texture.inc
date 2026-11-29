@@ -212,7 +212,7 @@ struct TextureSampler {
 
     // Fast block-level integer decoder directly to GL_RGBA (u32 LE: R|G<<8|B<<16|A<<24).
     // 20-30x faster than per-pixel texel() for BC1/BC2/BC3/CTX1/8888 texture uploads.
-    void decode_rgba8(u32* dst) const {
+    void decode_rgba8_rows(u32* dst, unsigned first_row, unsigned end_row) const {
         using namespace rex::xenos;
         const unsigned sw[4]{
             (fetch.swizzle >> 0) & 7u,
@@ -238,9 +238,8 @@ struct TextureSampler {
 
         if (block_size == 4) {
             const unsigned bw = (width + 3u) >> 2;
-            const unsigned bh = (height + 3u) >> 2;
             const TextureFormat fmt = fetch.format;
-            for (unsigned by = 0; by < bh; ++by) {
+            for (unsigned by = first_row; by < end_row; ++by) {
                 const unsigned py0 = by << 2;
                 const unsigned max_dy = std::min(4u, height - py0);
                 for (unsigned bx = 0; bx < bw; ++bx) {
@@ -343,7 +342,7 @@ struct TextureSampler {
         }
 
         if (log_bytes == 2) { // k_8_8_8_8
-            for (unsigned y = 0; y < height; ++y) {
+            for (unsigned y = first_row; y < end_row; ++y) {
                 u32* row_dst = dst + y * width;
                 const unsigned oby = origin_y + y;
                 for (unsigned x = 0; x < width; ++x) {
@@ -359,7 +358,7 @@ struct TextureSampler {
         }
 
         // k_8
-        for (unsigned y = 0; y < height; ++y) {
+        for (unsigned y = first_row; y < end_row; ++y) {
             u32* row_dst = dst + y * width;
             const unsigned oby = origin_y + y;
             for (unsigned x = 0; x < width; ++x) {

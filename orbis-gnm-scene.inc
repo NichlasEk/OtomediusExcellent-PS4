@@ -1819,6 +1819,89 @@ static void ensure_init() {
           ps4glProgramIsContiguousFloat4(prog_uber_tiny, 4));
 }
 
+// The ring thread and its workers process disjoint ranges of the current draw or texture.
+struct RenderWorkerPool {
+    static constexpr unsigned kWorkers = 3;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    unsigned active_workers = 0;
+    bool started = false;
+    std::atomic<unsigned> gen{0};
+    std::atomic<unsigned> done{0};
+    const void* job = nullptr;
+    void (*run_range)(const void*, unsigned, unsigned) = nullptr;
+    unsigned count = 0;
+
+    static void* entry(void* arg) {
+        auto* pair = static_cast<std::pair<RenderWorkerPool*, unsigned>*>(arg);
+        RenderWorkerPool& self = *pair->first;
+        const unsigned id = pair->second;
+        unsigned seen = 0;
+        for (;;) {
+            pthread_mutex_lock(&self.mu);
+            while (self.gen.load(std::memory_order_acquire) == seen)
+                pthread_cond_wait(&self.cv, &self.mu);
+            seen = self.gen.load(std::memory_order_acquire);
+            pthread_mutex_unlock(&self.mu);
+
+            const unsigned lanes = self.active_workers + 1;
+            self.run_range(self.job, self.count * id / lanes, self.count * (id + 1) / lanes);
+            self.done.fetch_add(1, std::memory_order_release);
+        }
+        return nullptr;
+    }
+
+    template<class Task>
+    void run(unsigned n, bool parallel, const Task& task) {
+        if (!parallel) {
+            task(0, n);
+            return;
+        }
+        if (!started) {
+            started = true;
+            static std::pair<RenderWorkerPool*, unsigned> args[kWorkers];
+            for (unsigned i = 0; i < kWorkers; ++i) {
+                pthread_t thread;
+                args[i] = {this, i};
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setstacksize(&attr, 512u << 10);
+                const int rc = pthread_create(&thread, &attr, entry, &args[i]);
+                pthread_attr_destroy(&attr);
+                if (rc != 0) break;
+                pthread_detach(thread);
+                ++active_workers;
+            }
+        }
+        job = &task;
+        count = n;
+        run_range = [](const void* context, unsigned first, unsigned end) {
+            (*static_cast<const Task*>(context))(first, end);
+        };
+        done.store(0, std::memory_order_relaxed);
+        pthread_mutex_lock(&mu);
+        gen.fetch_add(1, std::memory_order_release);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
+
+        task(n * active_workers / (active_workers + 1), n);
+        while (done.load(std::memory_order_acquire) < active_workers) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
+};
+static RenderWorkerPool render_workers{};
+
+static void shade_uber_vertices(const gnm_vs::NativeVSUber& shader, const u32* ids,
+                                float* dst, unsigned stride, unsigned count, int pack) {
+    render_workers.run(count, count >= 192u, [&](unsigned first, unsigned end) {
+        for (unsigned i = first; i < end; ++i)
+            shader.eval(ids[i], dst + size_t(i) * stride, pack);
+    });
+}
+
 static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid) {
     using namespace rex::xenos;
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
@@ -1894,23 +1977,30 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         const unsigned up_w = sampler.width / step_x;
         const unsigned up_h = sampler.height / step_y;
         if (step_x == 1u && step_y == 1u) {
-            sampler.decode_rgba8(rgba_upload_buf);
+            // A compressed row contains a whole row of 4x4 blocks. Keeping each
+            // block on one worker also handles partial blocks at the image edges.
+            const unsigned rows = (sampler.height + sampler.block_size - 1u) / sampler.block_size;
+            render_workers.run(rows, up_w * up_h >= 256u * 256u, [&](unsigned first, unsigned end) {
+                sampler.decode_rgba8_rows(rgba_upload_buf, first, end);
+            });
         } else {
             const float inv_n = 1.f / float(step_x * step_y);
-            for (unsigned y = 0; y < up_h; ++y) {
-                for (unsigned x = 0; x < up_w; ++x) {
-                    Sample4 px{0.f, 0.f, 0.f, 0.f};
-                    for (unsigned dy = 0; dy < step_y; ++dy)
-                        for (unsigned dx = 0; dx < step_x; ++dx)
-                            px += sampler.texel(int(x * step_x + dx), int(y * step_y + dy));
-                    px *= inv_n;
-                    const u32 r = u32(std::clamp(px[0], 0.f, 1.f) * 255.f + 0.5f);
-                    const u32 g = u32(std::clamp(px[1], 0.f, 1.f) * 255.f + 0.5f);
-                    const u32 b = u32(std::clamp(px[2], 0.f, 1.f) * 255.f + 0.5f);
-                    const u32 a = u32(std::clamp(px[3], 0.f, 1.f) * 255.f + 0.5f);
-                    rgba_upload_buf[y * up_w + x] = r | (g << 8) | (b << 16) | (a << 24);
+            render_workers.run(up_h, up_w * up_h >= 256u * 256u, [&](unsigned first, unsigned end) {
+                for (unsigned y = first; y < end; ++y) {
+                    for (unsigned x = 0; x < up_w; ++x) {
+                        Sample4 px{0.f, 0.f, 0.f, 0.f};
+                        for (unsigned dy = 0; dy < step_y; ++dy)
+                            for (unsigned dx = 0; dx < step_x; ++dx)
+                                px += sampler.texel(int(x * step_x + dx), int(y * step_y + dy));
+                        px *= inv_n;
+                        const u32 r = u32(std::clamp(px[0], 0.f, 1.f) * 255.f + 0.5f);
+                        const u32 g = u32(std::clamp(px[1], 0.f, 1.f) * 255.f + 0.5f);
+                        const u32 b = u32(std::clamp(px[2], 0.f, 1.f) * 255.f + 0.5f);
+                        const u32 a = u32(std::clamp(px[3], 0.f, 1.f) * 255.f + 0.5f);
+                        rgba_upload_buf[y * up_w + x] = r | (g << 8) | (b << 16) | (a << 24);
+                    }
                 }
-            }
+            });
         }
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -2422,89 +2512,6 @@ void flush_refl_if_active() {
     flush_quad_batch();
     active_is_refl = false;
 }
-
-// 3-worker Jaguar vertex shading pool (4 threads total with Xenos ring thread) for parallel NativeVSUber Pass 2.
-struct VsWorkerPool {
-    static constexpr unsigned kWorkers = 3;
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    pthread_t threads[kWorkers]{};
-    bool started = false;
-    std::atomic<unsigned> gen{0};
-    std::atomic<unsigned> done{0};
-    const gnm_vs::NativeVSUber* cur_uber = nullptr;
-    const u32* cur_vids = nullptr;
-    float* cur_dst = nullptr;
-    unsigned cur_stride = 0;
-    unsigned cur_count = 0;
-    int cur_pack = 0;
-
-    static void* entry(void* arg) {
-        auto* pair = static_cast<std::pair<VsWorkerPool*, unsigned>*>(arg);
-        VsWorkerPool& self = *pair->first;
-        const unsigned id = pair->second;
-        unsigned seen = 0;
-        for (;;) {
-            pthread_mutex_lock(&self.mu);
-            while (self.gen.load(std::memory_order_acquire) == seen)
-                pthread_cond_wait(&self.cv, &self.mu);
-            seen = self.gen.load(std::memory_order_acquire);
-            pthread_mutex_unlock(&self.mu);
-
-            const unsigned n = self.cur_count;
-            const unsigned begin = (n * id) / (kWorkers + 1);
-            const unsigned end = (n * (id + 1)) / (kWorkers + 1);
-            const auto& u = *self.cur_uber;
-            const u32* vids = self.cur_vids;
-            float* base = self.cur_dst;
-            const unsigned st = self.cur_stride;
-            const int pk = self.cur_pack;
-            for (unsigned i = begin; i < end; ++i)
-                u.eval(vids[i], base + size_t(i) * st, pk);
-
-            self.done.fetch_add(1, std::memory_order_release);
-        }
-        return nullptr;
-    }
-
-    void run(const gnm_vs::NativeVSUber& uber, const u32* vids, float* dst, unsigned stride, unsigned count, int pack) {
-        if (!started) {
-            started = true;
-            static std::pair<VsWorkerPool*, unsigned> args[kWorkers];
-            for (unsigned i = 0; i < kWorkers; ++i) {
-                args[i] = {this, i};
-                pthread_attr_t attr;
-                pthread_attr_init(&attr);
-                pthread_attr_setstacksize(&attr, 512u << 10);
-                pthread_create(&threads[i], &attr, entry, &args[i]);
-                pthread_attr_destroy(&attr);
-                pthread_detach(threads[i]);
-            }
-        }
-        cur_uber = &uber;
-        cur_vids = vids;
-        cur_dst = dst;
-        cur_stride = stride;
-        cur_count = count;
-        cur_pack = pack;
-        done.store(0, std::memory_order_relaxed);
-        pthread_mutex_lock(&mu);
-        gen.fetch_add(1, std::memory_order_release);
-        pthread_cond_broadcast(&cv);
-        pthread_mutex_unlock(&mu);
-
-        const unsigned begin = (count * kWorkers) / (kWorkers + 1);
-        for (unsigned i = begin; i < count; ++i)
-            uber.eval(vids[i], dst + size_t(i) * stride, pack);
-
-        while (done.load(std::memory_order_acquire) < kWorkers) {
-#if defined(__x86_64__)
-            __builtin_ia32_pause();
-#endif
-        }
-    }
-};
-static VsWorkerPool vs_pool{};
 
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
                           rex::xenos::reg::VGT_DMA_SIZE dma, unsigned& visible,
@@ -3321,6 +3328,24 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     const auto clip = xenos_reg<reg::PA_CL_CLIP_CNTL>();
     const auto mesh_dc = xenos_reg<reg::RB_DEPTHCONTROL>();
     const bool no_z_clamp = !mesh_dc.z_enable && !mesh_dc.z_write_enable;
+    // Skin once on the vertex workers. The complete shader already emits the clip
+    // position; use it for rejection before submitting the surviving triangles.
+    const bool shade_before_clip = native_vs == NativeVS::Uber && !nvs_uber.static_mesh;
+    auto clip_flags = [&](const float* pos, float* clamped) -> int {
+        for (int k = 0; k < 4; ++k) if (!std::isfinite(pos[k])) return -1;
+        const float w = pos[3];
+        float z = pos[2];
+        if (no_z_clamp && w > 0.f && z > w * 0.9999f) {
+            z = w * 0.9999f;
+            if (clamped) clamped[2] = z;
+        }
+        int flags = (pos[0] < -w) | ((pos[0] > w) << 1) |
+                    ((pos[1] < -w) << 2) | ((pos[1] > w) << 3);
+        if (!clip.clip_disable)
+            flags |= ((z < (clip.dx_clip_space_def ? 0.f : -w)) << 4) |
+                     ((!no_z_clamp && z > w) << 5);
+        return flags;
+    };
     unsigned unique_count = 0;
     unsigned out_indices = 0;
     if (count > 65536) return false;
@@ -3344,6 +3369,16 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             } else {
                 if (unique_count >= 32768) return false;
                 vidx = u16(unique_count++);
+                map_gen[slot] = cur_gen;
+                map_vid[slot] = vid;
+                map_idx[slot] = vidx;
+                if (shade_before_clip) {
+                    env_vids[vidx] = vid;
+                    map_flags[slot] = 0;
+                    tri_idx[corner] = vidx;
+                    outside = 0;
+                    continue;
+                }
                 float* dst = gpu_vtx_buf + size_t(vidx) * stride_floats;
                 if (native_vs == NativeVS::Depth) {
                     nvs_depth.eval(vid, dst);
@@ -3380,18 +3415,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                         if (n_varyings) std::memcpy(dst + 4, v.varyings, n_varyings * 16);
                     }
                 }
-                for (int k = 0; k < 4; ++k) if (!std::isfinite(dst[k])) return false;
-                if (no_z_clamp && dst[3] > 0.f && dst[2] > dst[3] * 0.9999f)
-                    dst[2] = dst[3] * 0.9999f;
-                unsigned flags =
-                    (dst[0] < -dst[3]) | ((dst[0] > dst[3]) << 1) | ((dst[1] < -dst[3]) << 2) | ((dst[1] > dst[3]) << 3);
-                if (!clip.clip_disable)
-                    flags |= ((dst[2] < (clip.dx_clip_space_def ? 0.f : -dst[3])) << 4) |
-                             ((!no_z_clamp && dst[2] > dst[3]) << 5);
+                const int flags = clip_flags(dst, no_z_clamp ? dst : nullptr);
+                if (flags < 0) return false;
                 outside &= flags;
-                map_gen[slot] = cur_gen;
-                map_vid[slot] = vid;
-                map_idx[slot] = vidx;
                 map_flags[slot] = u8(flags);
             }
             tri_idx[corner] = vidx;
@@ -3400,8 +3426,27 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             gpu_idx_buf[out_indices++] = tri_idx[0];
             gpu_idx_buf[out_indices++] = tri_idx[1];
             gpu_idx_buf[out_indices++] = tri_idx[2];
-            ++visible;
+            if (!shade_before_clip) ++visible;
         }
+    }
+    if (shade_before_clip) {
+        shade_uber_vertices(nvs_uber, env_vids, gpu_vtx_buf, stride_floats, unique_count, uber_pack);
+
+        static u8 vertex_clip_flags[32768];
+        for (unsigned i = 0; i < unique_count; ++i) {
+            const int flags = clip_flags(gpu_vtx_buf + size_t(i) * stride_floats, nullptr);
+            if (flags < 0) return false;
+            vertex_clip_flags[i] = u8(flags);
+        }
+        out_indices = 0;
+        for (unsigned i = 0; i < count; i += 3) {
+            const u16 a = gpu_idx_buf[i], b = gpu_idx_buf[i + 1], c = gpu_idx_buf[i + 2];
+            if (vertex_clip_flags[a] & vertex_clip_flags[b] & vertex_clip_flags[c]) continue;
+            gpu_idx_buf[out_indices++] = a;
+            gpu_idx_buf[out_indices++] = b;
+            gpu_idx_buf[out_indices++] = c;
+        }
+        visible += out_indices / 3;
     }
     if (prof.enabled) {
         const u64 dt = sceKernelGetProcessTime() - prof_t0;
@@ -3431,28 +3476,30 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     }
     if (!out_indices) return true;
     const u64 vs2_t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
-    if (native_vs == NativeVS::Env || native_vs == NativeVS::Uber) {
+    if (!shade_before_clip && (native_vs == NativeVS::Env || native_vs == NativeVS::Uber)) {
         static u32 compact_vids[32768];
-        if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
-        unsigned compact = 0;
-        for (unsigned k = 0; k < out_indices; ++k) {
-            const u16 old_i = gpu_idx_buf[k];
-            if (vis_gen_arr[old_i] != cur_vis_gen) {
-                vis_gen_arr[old_i] = cur_vis_gen;
-                const u16 ni = u16(compact++);
-                vis_remap[old_i] = ni;
-                compact_vids[ni] = env_vids[old_i];
+        unsigned compact = unique_count;
+        const u32* ids = env_vids;
+        if (out_indices != count) {
+            if (++cur_vis_gen == 0) { std::fill_n(vis_gen_arr, 32768, 0u); cur_vis_gen = 1; }
+            compact = 0;
+            for (unsigned k = 0; k < out_indices; ++k) {
+                const u16 old_i = gpu_idx_buf[k];
+                if (vis_gen_arr[old_i] != cur_vis_gen) {
+                    vis_gen_arr[old_i] = cur_vis_gen;
+                    const u16 ni = u16(compact++);
+                    vis_remap[old_i] = ni;
+                    compact_vids[ni] = env_vids[old_i];
+                }
+                gpu_idx_buf[k] = vis_remap[old_i];
             }
-            gpu_idx_buf[k] = vis_remap[old_i];
+            ids = compact_vids;
         }
-        if (native_vs == NativeVS::Uber && compact >= 192u) {
-            vs_pool.run(nvs_uber, compact_vids, gpu_vtx_buf, stride_floats, compact, uber_pack);
-        } else if (native_vs == NativeVS::Uber) {
-            for (unsigned i = 0; i < compact; ++i)
-                nvs_uber.eval(compact_vids[i], gpu_vtx_buf + size_t(i) * stride_floats, uber_pack);
+        if (native_vs == NativeVS::Uber) {
+            shade_uber_vertices(nvs_uber, ids, gpu_vtx_buf, stride_floats, compact, uber_pack);
         } else {
             for (unsigned i = 0; i < compact; ++i)
-                nvs_env.eval(compact_vids[i], gpu_vtx_buf + size_t(i) * stride_floats, 1);
+                nvs_env.eval(ids[i], gpu_vtx_buf + size_t(i) * stride_floats, 1);
         }
         unique_count = compact;
     } else if (unique_count > 32 && out_indices < count * 3 / 4) {

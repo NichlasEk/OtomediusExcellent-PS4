@@ -160,12 +160,12 @@ static void render_overlay(GLuint prog_sprite, GLint u_sprite_alpha, GLuint spri
     if (fps_on) {
         char buf[80];
         if (ds > 0) {
-            std::snprintf(buf, sizeof(buf), "[SHIELD:%s] %u.%u FPS  GL %u.%uMS  DRW %u",
+            std::snprintf(buf, sizeof(buf), "[SHIELD:%s] %u.%u FPS  MAX %uMS  GL %u.%uMS  DRW %u",
                           ds == 2 ? "NOHIT" : "NODEATH",
-                          fps10 / 10u, fps10 % 10u, gl10 / 10u, gl10 % 10u, drw);
+                          fps10 / 10u, fps10 % 10u, present_timing.worst_ms, gl10 / 10u, gl10 % 10u, drw);
         } else {
-            std::snprintf(buf, sizeof(buf), "%u.%u FPS  GL %u.%uMS  DRW %u",
-                          fps10 / 10u, fps10 % 10u, gl10 / 10u, gl10 % 10u, drw);
+            std::snprintf(buf, sizeof(buf), "%u.%u FPS  MAX %uMS  GL %u.%uMS  DRW %u",
+                          fps10 / 10u, fps10 % 10u, present_timing.worst_ms, gl10 / 10u, gl10 % 10u, drw);
         }
         const float w = float(std::strlen(buf)) * 12.f + 16.f;
         qb.rect(1268.f - w, 10.f, 1268.f, 34.f, 0.f, 0.f, 0.f, 0.65f);

@@ -35,6 +35,28 @@ Scanout scanout{};
 extern "C" u32 otomedius_video_frame_count() { return scanout.frame; }
 
 #ifdef OTOMEDIUS_GNM
+// Submission intervals on the VideoOut producer, including frames that use CPU scanout.
+struct PresentTiming {
+    u64 previous_us = 0;
+    u64 intervals[60]{};
+    unsigned count = 0;
+    unsigned worst_ms = 0;
+
+    void record(unsigned frame) {
+        const u64 now = sceKernelGetProcessTime();
+        if (previous_us) intervals[count++] = now - previous_us;
+        previous_us = now;
+        if (count < 60) return;
+        std::sort(intervals, intervals + count);
+        worst_ms = unsigned((intervals[59] + 500) / 1000);
+        trace("OTOMEDIUS PACING end=%u p95_us=%llu max_us=%llu",
+              frame, static_cast<unsigned long long>(intervals[56]),
+              static_cast<unsigned long long>(intervals[59]));
+        count = 0;
+    }
+};
+static PresentTiming present_timing{};
+
 static u32 gnm_scanout_pixels[1280 * 720];
 
 void open_scanout(u32 width, u32 height) {
@@ -144,6 +166,7 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
         const u64 st0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
         if (cordial_gl_present()) stop("Orbis GNM/GL GPU scene present failed");
         if (gnm_scene::prof_is_enabled()) gnm_scene::prof_add_swap_us(sceKernelGetProcessTime() - st0);
+        present_timing.record(scanout.frame + 1);
         gnm_scene::end_frame();
         ++scanout.frame;
         if (scanout.frame <= 3 || !(scanout.frame % 60)) {
@@ -215,6 +238,7 @@ void present_xenos_scanout(u32 address, u32 width, u32 height) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, output);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (cordial_gl_present()) stop("Orbis GNM/GL present failed");
+    present_timing.record(scanout.frame + 1);
     ++scanout.frame;
 #else
     if (sceVideoOutSubmitFlip(scanout.port, index, ORBIS_VIDEO_OUT_FLIP_VSYNC, ++scanout.frame) < 0)
