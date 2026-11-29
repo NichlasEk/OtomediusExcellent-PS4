@@ -399,7 +399,9 @@ static void ensure_init() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 320, 180, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    // Match scene_fbo (1280x720) so PS4 GNM viewport/scissor never shrinks to 320x180
+    // across render-pass transitions on real hardware (water shader samples u_tex5 in [0,1] UV).
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1280, 720, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
     glGenFramebuffers(1, &refl_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
@@ -1725,7 +1727,7 @@ static void begin_scene_if_needed() {
     if (active_is_refl) {
         if (cached_fbo != 2) {
             glBindFramebuffer(GL_FRAMEBUFFER, refl_fbo);
-            glViewport(0, 0, 320, 180);
+            glViewport(0, 0, 1280, 720);
             glDisable(GL_SCISSOR_TEST);
             cached_fbo = 2;
         }

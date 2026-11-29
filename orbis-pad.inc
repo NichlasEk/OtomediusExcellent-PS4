@@ -69,7 +69,7 @@ std::atomic<int> dev_shield{0};      // 0=OFF, 1=NO DEATH, 2=NO HIT (Konami @ 0x
 std::atomic<int> stage_select{0};    // 0=OFF, 1..8=ST1..ST8, 9..11=EX1..EX3 (playlist[0] @ 0x845884d0)
 std::atomic<int> power_shot{0};      // 0..3 (Konami @ 0x8270722c)
 std::atomic<bool> konami_debug{false}; // 0/1 (Konami @ 0x8448e9e0)
-std::atomic<int> refl_mode{3};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF (default OFF for real PS4 GNM)
+std::atomic<int> refl_mode{1};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF (1280x720 refl_fbo safe on real PS4)
 std::atomic<bool> quad_no_depth{false};
 std::atomic<int> cursor{0};
 std::atomic<unsigned> last_fps_x10{0};
