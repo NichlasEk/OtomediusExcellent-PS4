@@ -86,7 +86,7 @@ struct StaticUberNormLocs {
 };
 static StaticUberNormLocs u_uns{};
 struct SkinUberLocs {
-    GLint bones, vp0, vp1, vp2, vp3;
+    GLint vp0, vp1, vp2, vp3;
     GLint eye, uv_fog, fog_y, hemi_dir, hemi_c0, hemi_cd, vcol_add, rim_col;
     GLint ld0, lc0, ls0, ld1, lc1, ls1;
     GLint bools, c0, c2, c3, c4567, c8a, c254, c255;
@@ -221,7 +221,6 @@ struct StaticMeshEntry {
     GLuint ibo{};
     unsigned n_verts{};
     unsigned n_indices{};
-    u16 max_bone_vec4{};
     float bmin[3]{};
     float bmax[3]{};
     bool valid{};
@@ -308,19 +307,20 @@ struct FrameProf {
             vs_stats[vs_stat_count++] = {h, ps, us, 1u, verts, mode};
         }
     }
+    unsigned gpu_model_draws = 0;
     struct FrameSample {
         u64 clock, wait, vs1, vs2, gl, texture, quad;
-        unsigned quad_calls, draws;
+        unsigned quad_calls, draws, gpu_models;
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
     void sample_frame() {
         const FrameSample cur{sceKernelGetProcessTime(), wait_us, vs_native_us, vs2_us,
-                              gl_draw_us, tex_us, quad_us, quad_draws, draws};
+                              gl_draw_us, tex_us, quad_us, quad_draws, draws, gpu_model_draws};
         samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
                            cur.vs2 - previous.vs2, cur.gl - previous.gl,
                            cur.texture - previous.texture, cur.quad - previous.quad,
-                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws};
+                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models};
         previous = cur;
     }
     void write_samples() {
@@ -329,11 +329,11 @@ struct FrameProf {
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u\n",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
-                (unsigned long long)s.quad, s.quad_calls, s.draws);
+                (unsigned long long)s.quad, s.quad_calls, s.draws, s.gpu_models);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
         }
@@ -357,7 +357,7 @@ struct FrameProf {
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;
@@ -451,6 +451,7 @@ struct FrameProf {
             }
             vs_stat_count = 0;
         }
+        gpu_model_draws = 0;
         frames = 0;
         window_start_us = now;
         mesh_us = vs_native_us = vs_interp_us = vs2_us = gl_draw_us = gl_dyn_us = gl_st_us = gl_sk_us = dyn_vbytes = dyn_ibytes = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
@@ -1182,15 +1183,14 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_uber_norm_static, "u_tex5"), 3);
     }
 
-    // 3g. GPU-side skinned uber-tiny (uber_pack==2: 4-bone linear blend skinning on PS4 GPU!)
+    // 3g. Animated uber-tiny; blended transform rows arrive as vertex attributes.
     {
-        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "a_wgt", "a_idx"};
+        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "m0", "m1", "m2"};
         prog_uber_skin = compile_program(
             "#version 100\n"
             "attribute vec4 a_pos_u; attribute vec4 a_nrm_v; attribute vec4 a_col;\n"
-            "attribute vec4 a_wgt; attribute vec4 a_idx;\n"
+            "attribute vec4 m0; attribute vec4 m1; attribute vec4 m2;\n"
             "varying vec4 v_uv; varying vec4 v_lit; varying vec4 v_add;\n"
-            "uniform vec4 u_bones[192];\n"
             "uniform vec4 u_vp0; uniform vec4 u_vp1; uniform vec4 u_vp2; uniform vec4 u_vp3;\n"
             "uniform vec4 u_eye; uniform vec4 u_uv_fog; uniform vec4 u_fog_y;\n"
             "uniform vec4 u_hemi_dir; uniform vec4 u_hemi_c0; uniform vec4 u_hemi_cd;\n"
@@ -1198,14 +1198,6 @@ static void ensure_init() {
             "uniform vec4 u_ld0; uniform vec4 u_lc0; uniform vec4 u_ls0;\n"
             "uniform vec4 u_ld1; uniform vec4 u_lc1; uniform vec4 u_ls1;\n"
             "void main(){\n"
-            "  int i0 = int(a_idx.x + 0.5);\n"
-            "  int i1 = int(a_idx.y + 0.5);\n"
-            "  int i2 = int(a_idx.z + 0.5);\n"
-            "  int i3 = int(a_idx.w + 0.5);\n"
-            "  float w3 = u_fog_y.z - a_wgt.x - a_wgt.y - a_wgt.z;\n"
-            "  vec4 m0 = u_bones[i0] * a_wgt.x + u_bones[i1] * a_wgt.y + u_bones[i2] * a_wgt.z + u_bones[i3] * w3;\n"
-            "  vec4 m1 = u_bones[i0 + 1] * a_wgt.x + u_bones[i1 + 1] * a_wgt.y + u_bones[i2 + 1] * a_wgt.z + u_bones[i3 + 1] * w3;\n"
-            "  vec4 m2 = u_bones[i0 + 2] * a_wgt.x + u_bones[i1 + 2] * a_wgt.y + u_bones[i2 + 2] * a_wgt.z + u_bones[i3 + 2] * w3;\n"
             "  vec4 p = vec4(a_pos_u.xyz, 1.0);\n"
             "  vec3 wpos = vec3(dot(m0, p), dot(m1, p), dot(m2, p));\n"
             "  vec4 wp = vec4(wpos, 1.0);\n"
@@ -1272,21 +1264,20 @@ static void ensure_init() {
             "  }\n"
             "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
             "}\n",
-            attribs, 5);
+            attribs, 6);
         glUseProgram(prog_uber_skin);
         glUniform1i(glGetUniformLocation(prog_uber_skin, "u_tex0"), 0);
     }
 
-    // 3h. GPU-side skinned uber-simple (uber_pack==1: spec + env maps, reuses 20-float skinned VBO)
+    // 3h. Animated uber-simple with specular and environment maps.
     {
-        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "a_wgt", "a_idx"};
+        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "m0", "m1", "m2"};
         prog_uber_simple_skin = compile_program(
             "#version 100\n"
             "attribute vec4 a_pos_u; attribute vec4 a_nrm_v; attribute vec4 a_col;\n"
-            "attribute vec4 a_wgt; attribute vec4 a_idx;\n"
+            "attribute vec4 m0; attribute vec4 m1; attribute vec4 m2;\n"
             "varying vec4 v_uv; varying vec4 v6; varying vec4 v7;\n"
             "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
-            "uniform vec4 u_bones[192];\n"
             "uniform vec4 u_vp0; uniform vec4 u_vp1; uniform vec4 u_vp2; uniform vec4 u_vp3;\n"
             "uniform vec4 u_eye; uniform vec4 u_uv_fog; uniform vec4 u_fog_y;\n"
             "uniform vec4 u_hemi_dir; uniform vec4 u_hemi_c0; uniform vec4 u_hemi_cd;\n"
@@ -1294,14 +1285,6 @@ static void ensure_init() {
             "uniform vec4 u_ld0; uniform vec4 u_lc0; uniform vec4 u_ls0;\n"
             "uniform vec4 u_ld1; uniform vec4 u_lc1; uniform vec4 u_ls1;\n"
             "void main(){\n"
-            "  int i0 = int(a_idx.x + 0.5);\n"
-            "  int i1 = int(a_idx.y + 0.5);\n"
-            "  int i2 = int(a_idx.z + 0.5);\n"
-            "  int i3 = int(a_idx.w + 0.5);\n"
-            "  float w3 = u_fog_y.z - a_wgt.x - a_wgt.y - a_wgt.z;\n"
-            "  vec4 m0 = u_bones[i0] * a_wgt.x + u_bones[i1] * a_wgt.y + u_bones[i2] * a_wgt.z + u_bones[i3] * w3;\n"
-            "  vec4 m1 = u_bones[i0 + 1] * a_wgt.x + u_bones[i1 + 1] * a_wgt.y + u_bones[i2 + 1] * a_wgt.z + u_bones[i3 + 1] * w3;\n"
-            "  vec4 m2 = u_bones[i0 + 2] * a_wgt.x + u_bones[i1 + 2] * a_wgt.y + u_bones[i2 + 2] * a_wgt.z + u_bones[i3 + 2] * w3;\n"
             "  vec4 p = vec4(a_pos_u.xyz, 1.0);\n"
             "  vec3 wpos = vec3(dot(m0, p), dot(m1, p), dot(m2, p));\n"
             "  vec4 wp = vec4(wpos, 1.0);\n"
@@ -1382,7 +1365,7 @@ static void ensure_init() {
             "  }\n"
             "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
             "}\n",
-            attribs, 5);
+            attribs, 6);
         glUseProgram(prog_uber_simple_skin);
         glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex0"), 0);
         glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex1"), 1);
@@ -1803,7 +1786,6 @@ static void ensure_init() {
     u_uns.l11 = glGetUniformLocation(prog_uber_norm_static, "u_l11");
     u_uns.uvoff = glGetUniformLocation(prog_uber_norm_static, "u_uvoff");
     auto init_skin_locs = [](GLuint p, SkinUberLocs& u) {
-        u.bones = glGetUniformLocation(p, "u_bones");
         u.vp0 = glGetUniformLocation(p, "u_vp0");
         u.vp1 = glGetUniformLocation(p, "u_vp1");
         u.vp2 = glGetUniformLocation(p, "u_vp2");
@@ -3162,124 +3144,67 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         }
     }
 
-    // Fast GPU-side skinned mesh path for NativeVS::Uber (uber_pack 2 & 1): caches decoded
-    // pos/nrm/uv/col/weights/bone_indices in GL_STATIC_DRAW VBO/IBO and uploads only the active
-    // bone matrix slice (u_bones[0..max_bone_vec4]) per draw — eliminates 100% of CPU skinning!
-    // Disabled on real PS4 hardware: dynamic UBO array indexing (u_bones[i0]) in psbc triggers
-    // GPU Protection fault (TC0 unmapped page read) on real GCN silicon when UBO nears page end.
-    const bool skin_uber_ok = false && native_vs == NativeVS::Uber && !nvs_uber.static_mesh &&
+    // The CPU resolves guest bone indices. The vertex shader transforms and lights
+    // each animated vertex using three explicit rows, including during clipping.
+    static float gpu_vtx_buf[32768 * 14 * 4];
+    static u16 gpu_idx_buf[65536];
+    const bool skin_uber_ok = native_vs == NativeVS::Uber && !nvs_uber.static_mesh &&
         nvs_uber.no_model_mat && !nvs_uber.normal_map_branch &&
         nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 &&
-        nvs_uber.bone_stride >= 3 && nvs_uber.bone_stride <= 4 &&
-        count <= 65536 && (uber_pack == 2 || uber_pack == 1);
+        nvs_uber.c254[0] == 0.f && nvs_uber.c254[2] == 0.5f && nvs_uber.c255[3] == 1.f &&
+        xenos_reg<reg::RB_DEPTHCONTROL>().z_enable &&
+        count >= 600 && count <= 65536 && (uber_pack == 2 || uber_pack == 1);
     if (skin_uber_ok) {
-        const auto vf0_desc = register_file.GetVertexFetch(95u);
-        const u32 vf0_addr = vf0_desc.address * 4u;
         const u32 indx_offset = xenos_registers[unsigned(Register::VGT_INDX_OFFSET)];
-        const u32 fmt_swap = (unsigned(format) << 4) | unsigned(dma.swap_mode) |
-                             0x2000u | (unsigned(nvs_uber.bone_stride & 7) << 8);
-        const u64 mhash = fast_hash_bytes(indices, std::min(bytes, 128u)) ^
-                          (u64(vf0_addr) * 1099511628211ull) ^ (u64(address) << 17) ^
-                          (u64(nvs_uber.bone_stride) << 48) ^ 0x534b494eull;
-        const unsigned set_base = static_mesh_set(mhash, address);
-        const u64 tick = ++static_mesh_tick;
-        StaticMeshEntry* entry = nullptr;
-        for (unsigned k = 0; k < kStaticMeshWays; ++k) {
-            auto& e = static_mesh_cache[set_base + k];
-            if (e.valid && e.vf0_addr == vf0_addr && e.vf1_addr == 0u && e.idx_addr == address &&
-                e.count == count && e.indx_offset == indx_offset && e.fmt_swap == fmt_swap && e.hash == mhash) {
-                e.last_used = tick;
-                entry = &e;
-                break;
-            }
-        }
-        if (!entry) {
-            ensure_init();
-            unsigned victim = set_base;
-            u64 oldest = UINT64_MAX;
-            for (unsigned k = 0; k < kStaticMeshWays; ++k) {
-                const auto& cand = static_mesh_cache[set_base + k];
-                if (!cand.valid) { victim = set_base + k; break; }
-                if (cand.last_used < oldest) { oldest = cand.last_used; victim = set_base + k; }
-            }
-            entry = &static_mesh_cache[victim];
-            static float sk_vtx[32768 * 20];
-            static u16 sk_idx[65536];
-            constexpr unsigned kSkMap = 4096;
-            static u32 sk_vid[kSkMap];
-            static u32 sk_gen[kSkMap];
-            static u16 sk_vidx[kSkMap];
-            static u32 cur_sk_gen = 0;
-            if (++cur_sk_gen == 0) { std::fill_n(sk_gen, kSkMap, 0u); cur_sk_gen = 1; }
-            unsigned nv = 0;
-            u16 max_bv4 = 3;
-            bool ok = true;
-            for (unsigned i = 0; i < count; ++i) {
-                const unsigned offset = (address & 3) + i * width;
-                u32 raw;
-                std::memcpy(&raw, indices + (offset & ~3u), 4);
-                u32 id = GPUSwap(raw, dma.swap_mode);
-                if (width == 2) id = (id >> (8 * (offset & 2))) & 65535;
-                const u32 vid = (id + indx_offset) & 0xffffffu;
-                const unsigned slot = vid & (kSkMap - 1);
-                u16 vidx = 0;
-                if (sk_gen[slot] == cur_sk_gen && sk_vid[slot] == vid) {
-                    vidx = sk_vidx[slot];
-                } else {
-                    if (nv >= 32768) { ok = false; break; }
-                    vidx = u16(nv++);
-                    const u32 off0 = vid * 8u;
-                    const float px = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 0));
-                    const float py = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 1));
-                    const float pz = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 2));
-                    float w[3], nrm[3], vcol[4];
-                    int bi[4];
-                    gnm_vs::unpack_u2_10_10_10(nvs_uber.vf0.load(off0 + 3), w);
-                    gnm_vs::unpack_u8_8_8_8_int(nvs_uber.vf0.load(off0 + 4), bi);
-                    gnm_vs::unpack_s2_10_10_10(nvs_uber.vf0.load(off0 + 5), nrm);
-                    gnm_vs::unpack_u8_8_8_8_norm_bgra(nvs_uber.vf0.load(off0 + 6), vcol);
-                    const u32 uv_raw = nvs_uber.vf0.load(off0 + 7);
-                    const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
-                    const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
-                    const float w4[4]{w[0], w[1], w[2], 1.f - w[0] - w[1] - w[2]};
-                    int ai[4]{0, 0, 0, 0};
-                    for (int k = 0; k < 4; ++k) {
-                        if (k == 0 || std::fabs(w4[k]) > 1e-6f) {
-                            const int a = std::clamp(bi[k] * nvs_uber.bone_stride, 0, 189);
-                            ai[k] = a;
-                            if (u16(a + 3) > max_bv4) max_bv4 = u16(a + 3);
-                        }
-                    }
-                    float* d = sk_vtx + size_t(vidx) * 20u;
-                    d[0] = px; d[1] = py; d[2] = pz; d[3] = u;
-                    d[4] = nrm[0]; d[5] = nrm[1]; d[6] = nrm[2]; d[7] = v;
-                    d[8] = vcol[0]; d[9] = vcol[1]; d[10] = vcol[2]; d[11] = vcol[3];
-                    d[12] = w[0]; d[13] = w[1]; d[14] = w[2]; d[15] = 0.f;
-                    d[16] = float(ai[0]); d[17] = float(ai[1]); d[18] = float(ai[2]); d[19] = float(ai[3]);
-                    sk_gen[slot] = cur_sk_gen; sk_vid[slot] = vid; sk_vidx[slot] = vidx;
-                }
-                sk_idx[i] = vidx;
-            }
-            if (ok && nv > 0) {
-                if (!entry->vbo) glGenBuffers(1, &entry->vbo);
-                if (!entry->ibo) glGenBuffers(1, &entry->ibo);
-                glBindBuffer(GL_ARRAY_BUFFER, entry->vbo);
-                glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(size_t(nv) * 20u * sizeof(float)), sk_vtx, GL_STATIC_DRAW);
-                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
-                glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(size_t(count) * sizeof(u16)), sk_idx, GL_STATIC_DRAW);
-                entry->vf0_addr = vf0_addr; entry->vf1_addr = 0u; entry->idx_addr = address;
-                entry->count = count; entry->indx_offset = indx_offset; entry->fmt_swap = fmt_swap;
-                entry->hash = mhash; entry->last_used = tick; entry->n_verts = nv; entry->n_indices = count;
-                entry->max_bone_vec4 = max_bv4;
-                entry->valid = true;
+        constexpr unsigned kSkMap = 4096;
+        static u32 sk_vid[kSkMap];
+        static u32 sk_gen[kSkMap];
+        static u16 sk_vidx[kSkMap];
+        static u32 cur_sk_gen = 0;
+        if (++cur_sk_gen == 0) { std::fill_n(sk_gen, kSkMap, 0u); cur_sk_gen = 1; }
+        unsigned nv = 0;
+        bool ok = true;
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned offset = (address & 3) + i * width;
+            u32 raw;
+            std::memcpy(&raw, indices + (offset & ~3u), 4);
+            u32 id = GPUSwap(raw, dma.swap_mode);
+            if (width == 2) id = (id >> (8 * (offset & 2))) & 65535;
+            const u32 vid = (id + indx_offset) & 0xffffffu;
+            const unsigned slot = vid & (kSkMap - 1);
+            u16 vidx = 0;
+            if (sk_gen[slot] == cur_sk_gen && sk_vid[slot] == vid) {
+                vidx = sk_vidx[slot];
             } else {
-                entry = nullptr;
+                if (nv >= 32768) { ok = false; break; }
+                vidx = u16(nv++);
+                const u32 off0 = vid * 8u;
+                const float px = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 0));
+                const float py = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 1));
+                const float pz = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 2));
+                float w[3], nrm[3], vcol[4];
+                int bi[4];
+                gnm_vs::unpack_u2_10_10_10(nvs_uber.vf0.load(off0 + 3), w);
+                gnm_vs::unpack_u8_8_8_8_int(nvs_uber.vf0.load(off0 + 4), bi);
+                gnm_vs::unpack_s2_10_10_10(nvs_uber.vf0.load(off0 + 5), nrm);
+                gnm_vs::unpack_u8_8_8_8_norm_bgra(nvs_uber.vf0.load(off0 + 6), vcol);
+                const u32 uv_raw = nvs_uber.vf0.load(off0 + 7);
+                const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
+                const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
+                float* d = gpu_vtx_buf + size_t(vidx) * 24u;
+                const float w3 = nvs_uber.c255[3] - w[0] - w[1] - w[2];
+                gnm_vs::blend_bones(nvs_uber.vc, nvs_uber.bone_stride, bi,
+                                    w[0], w[1], w[2], w3, d + 12, d + 16, d + 20);
+                d[0] = px; d[1] = py; d[2] = pz; d[3] = u;
+                d[4] = nrm[0]; d[5] = nrm[1]; d[6] = nrm[2]; d[7] = v;
+                d[8] = vcol[0]; d[9] = vcol[1]; d[10] = vcol[2]; d[11] = vcol[3];
+                sk_gen[slot] = cur_sk_gen; sk_vid[slot] = vid; sk_vidx[slot] = vidx;
             }
+            gpu_idx_buf[i] = vidx;
         }
-        if (entry) {
-            if (!xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable) {
-                flush_uber_batch(); flush_diff_batch(); flush_depth_batch();
-            }
+        if (ok && nv > 0) {
+            if (prof.enabled) prof.vs_native_us += sceKernelGetProcessTime() - prof_t0;
+            flush_uber_batch(); flush_diff_batch(); flush_depth_batch();
             const u64 gl0 = prof.enabled ? sceKernelGetProcessTime() : 0;
             begin_scene_if_needed();
             apply_mesh_state();
@@ -3314,9 +3239,6 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             load_ps_const(8, c8); load_ps_const(254, c254);
             const float c4567[4]{c4[3], c5[3], c6[0], c7[0]};
             const float c8a[4]{c8[0], atest, aref, afunc};
-            const u16 avail_bv4 = nvs_uber.vc.limit > 4u ? u16(std::min<unsigned>(nvs_uber.vc.limit - 4u, 192u)) : 0u;
-            const u16 upload_bv4 = std::min<u16>(entry->max_bone_vec4, avail_bv4);
-
             auto& uc = (uber_pack == 2) ? uc_usk : uc_usk_s;
             const auto& u = (uber_pack == 2) ? u_usk : u_usk_s;
             use_prog_cached(uber_pack == 2 ? prog_uber_skin : prog_uber_simple_skin);
@@ -3329,7 +3251,6 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 if (b & 8u) bind_xenos_texture(5, 3, false);
                 else { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, zero_tex); }
             }
-            if (upload_bv4 > 0) glUniform4fv(u.bones, GLsizei(upload_bv4), nvs_uber.c4);
             uc.set(0, u.vp0, nvs_uber.c0);
             uc.set(1, u.vp1, nvs_uber.c1);
             uc.set(2, u.vp2, nvs_uber.c2);
@@ -3359,18 +3280,13 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 uc.set(24, u.c0, c0);
                 uc.set(25, u.c255, c255);
             }
-            ps4glBindInterleavedFloat4VBO(entry->vbo, 5u);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
-            glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
-            ++prof.hud_draws;
+            draw_interleaved_f4(uber_pack == 2 ? prog_uber_skin : prog_uber_simple_skin,
+                                gpu_vtx_buf, nv, 6u, gpu_idx_buf, count);
             if (prof.enabled) {
-                const u64 dt = sceKernelGetProcessTime() - gl0;
-                prof.gl_draw_us += dt;
-                prof.gl_sk_us += dt;
-                ++prof.draws;
-                ++prof.draws_static;
+                prof.gl_sk_us += sceKernelGetProcessTime() - gl0;
+                ++prof.gpu_model_draws;
             }
-            visible = entry->n_indices / 3;
+            visible = count / 3;
             return true;
         }
     }
@@ -3378,8 +3294,6 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     const unsigned stride_floats = (1u + n_varyings) * 4u;
 
     // Compact unique vertices into gpu_vtx_buf and 16-bit indices into gpu_idx_buf.
-    static float gpu_vtx_buf[32768 * 14 * 4];
-    static u16 gpu_idx_buf[65536];
     static u32 env_vids[32768];
     static u16 vis_remap[32768];
     static u32 vis_gen_arr[32768];
