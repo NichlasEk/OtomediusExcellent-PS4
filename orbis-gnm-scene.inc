@@ -8,6 +8,7 @@
 extern "C" void* ps4glAllocDirectStaticVBO(GLuint vbo, size_t bytes, uint64_t* out_epoch);
 extern "C" void ps4glBindInterleavedFloat4VBO(GLuint vbo, unsigned n_attribs);
 extern "C" int ps4glProgramIsContiguousFloat4(GLuint prog_name, unsigned n_attribs);
+extern "C" uint64_t ps4glVboPoolEpoch(void);
 
 namespace gnm_scene {
 
@@ -220,21 +221,40 @@ struct StaticMeshEntry {
     float bmax[3]{};
     bool valid{};
 };
-static constexpr unsigned kStaticMeshSets = 64;
+static constexpr unsigned kStaticMeshSets = 256;
 static constexpr unsigned kStaticMeshWays = 8;
 static constexpr unsigned kStaticMeshSlots = kStaticMeshSets * kStaticMeshWays;
 static StaticMeshEntry static_mesh_cache[kStaticMeshSlots]{};
 static u64 static_mesh_tick = 0;
+
+static inline unsigned static_mesh_set(u64 h, u32 idx_addr) {
+    u64 x = h ^ (u64(idx_addr) * 0x9e3779b97f4a7c15ull);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    return unsigned(x & (kStaticMeshSets - 1u)) * kStaticMeshWays;
+}
 
 struct FrameProf {
     bool checked = false;
     bool enabled = false;
     unsigned frames = 0;
     u64 window_start_us = 0;
+    unsigned hud_frames = 0;
+    unsigned hud_draws = 0;
+    u64 hud_start_us = 0;
     u64 mesh_us = 0;
     u64 vs_native_us = 0;
     u64 vs_interp_us = 0;
     u64 gl_draw_us = 0;
+    u64 gl_dyn_us = 0;
+    u64 gl_st_us = 0;
+    u64 gl_sk_us = 0;
+    u64 dyn_vbytes = 0;
+    u64 dyn_ibytes = 0;
+    unsigned sm_hits = 0;
+    unsigned sm_misses = 0;
+    u64 last_pool_epoch = 0;
     u64 tex_us = 0;
     u64 sprite_us = 0;
     u64 present_us = 0;
@@ -294,6 +314,18 @@ struct FrameProf {
         }
     }
     void on_present() {
+        // Always update the L3+R3 HUD FPS & draw counter (even without /otosave/.prof on real PS4).
+        if (!hud_start_us) hud_start_us = sceKernelGetProcessTime();
+        if (++hud_frames >= 30) {
+            const u64 now = sceKernelGetProcessTime();
+            const double dt_ms = double(now - hud_start_us) / 1000.0;
+            const double fps = dt_ms > 0.0 ? (30000.0 / dt_ms) : 0.0;
+            debug_menu::last_fps_x10.store(unsigned(fps * 10.0 + 0.5), std::memory_order_relaxed);
+            debug_menu::last_draws.store(unsigned((hud_draws + 15u) / 30u), std::memory_order_relaxed);
+            hud_frames = 0;
+            hud_draws = 0;
+            hud_start_us = now;
+        }
         if (!enabled) return;
         if (++frames < 60) return;
         const u64 now = sceKernelGetProcessTime();
@@ -325,9 +357,12 @@ struct FrameProf {
                 }
             }
         }
-        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f mw=%.2f cs=%.0f imp=%.0f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f,q=%.0f)",
+        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f mw=%.2f cs=%.0f imp=%.0f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f(dyn=%.2f,st=%.2f,sk=%.2f) dyn=%.0f+%.0fKB sm=%.0f/%.0f ep=%llu tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f,q=%.0f)",
               fps, dt_ms / 60.0, ring_us * inv, idle_us * inv, mw * inv, mcs / 60.0, mimp / 60.0, wait_us * inv,
-              vs_native_us * inv, vs2_us * inv, gl_draw_us * inv, tex_us * inv,
+              vs_native_us * inv, vs2_us * inv, gl_draw_us * inv, gl_dyn_us * inv, gl_st_us * inv, gl_sk_us * inv,
+              dyn_vbytes / (60.0 * 1024.0), dyn_ibytes / (60.0 * 1024.0),
+              sm_hits / 60.0, sm_misses / 60.0,
+              static_cast<unsigned long long>(ps4glVboPoolEpoch()), tex_us * inv,
               quad_us * inv, draws / 60.0,
               draws_static / 60.0, draws_bucket / 60.0, draws_direct / 60.0, quad_draws / 60.0);
         trace("OTOMEDIUS MAIN slp=%.2f csw=%.2f mmio=%.0f(%.2f) pres=%.2f clr=%.2f sq=%.2f top=%s:%.0f,%s:%.0f,%s:%.0f,%s:%.0f",
@@ -361,9 +396,9 @@ struct FrameProf {
         }
         frames = 0;
         window_start_us = now;
-        mesh_us = vs_native_us = vs_interp_us = vs2_us = gl_draw_us = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
+        mesh_us = vs_native_us = vs_interp_us = vs2_us = gl_draw_us = gl_dyn_us = gl_st_us = gl_sk_us = dyn_vbytes = dyn_ibytes = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
         wait_us = idle_us = irq_us = imload_us = sq_us = clr_us = 0;
-        draws = draws_static = draws_bucket = draws_direct = dr_u0 = dr_u1 = dr_tr = dr_ot = mesh_draws = quad_draws = quad_verts = interp_draws = interp_verts = native_verts = 0;
+        draws = draws_static = draws_bucket = draws_direct = dr_u0 = dr_u1 = dr_tr = dr_ot = mesh_draws = quad_draws = quad_verts = interp_draws = interp_verts = native_verts = sm_hits = sm_misses = 0;
         top_interp_vs = top_interp_ps = last_quad_vs = 0;
         top_interp_verts = 0;
     }
@@ -2110,11 +2145,7 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
                        ? ps4glAllocDirectStaticVBO(direct_vbo, vbytes, nullptr)
                        : nullptr;
     if (direct) {
-        auto* dst64 = static_cast<u64*>(direct);
-        const auto* src64 = reinterpret_cast<const u64*>(vtx);
-        const size_t n_u64 = vbytes >> 3;
-        for (size_t i = 0; i < n_u64; ++i) dst64[i] = src64[i];
-        if (vbytes & 7u) std::memcpy(dst64 + n_u64, src64 + n_u64, vbytes & 7u);
+        std::memcpy(direct, vtx, vbytes);
         ps4glBindInterleavedFloat4VBO(direct_vbo, n_attribs);
     } else {
         glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
@@ -2132,8 +2163,13 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
     glDrawElements(GL_TRIANGLES, GLsizei(n_indices), GL_UNSIGNED_SHORT, nullptr);
     cached_prog = 0;
     mesh_state_valid = false;
+    ++prof.hud_draws;
     if (prof.enabled) {
-        prof.gl_draw_us += sceKernelGetProcessTime() - t0;
+        const u64 dt = sceKernelGetProcessTime() - t0;
+        prof.gl_draw_us += dt;
+        prof.gl_dyn_us += dt;
+        prof.dyn_vbytes += vbytes;
+        prof.dyn_ibytes += size_t(n_indices) * sizeof(u16);
         ++prof.draws;
     }
 }
@@ -2566,7 +2602,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         const u32 fmt_swap = (unsigned(format) << 4) | unsigned(dma.swap_mode) | 0x8000u;
         const u64 mhash = fast_hash_bytes(indices, std::min(bytes, 128u)) ^
                           (u64(vf0_addr) * 1099511628211ull) ^ (u64(address) << 17) ^ 0x5741544552ull;
-        const unsigned set_base = unsigned((mhash ^ (u64(address) >> 6)) & (kStaticMeshSets - 1u)) * kStaticMeshWays;
+        const unsigned set_base = static_mesh_set(mhash, address);
         const u64 tick = ++static_mesh_tick;
         StaticMeshEntry* entry = nullptr;
         for (unsigned k = 0; k < kStaticMeshWays; ++k) {
@@ -2688,6 +2724,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                           rb, refl_resolved_addr, count, c1[0], c1[1], c1[2], c1[3], c2[0], c3[0], c4[0]);
                 }
             }
+            ++prof.hud_draws;
             if (prof.enabled) { prof.gl_draw_us += sceKernelGetProcessTime() - gl0; ++prof.draws; ++prof.draws_static; }
             visible = entry->n_indices / 3;
             return true;
@@ -2711,7 +2748,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         const u64 mhash = fast_hash_bytes(indices, std::min(bytes, 128u)) ^
                           (u64(vf0_addr) * 1099511628211ull) ^ (u64(vf1_addr) * 1469598103934665603ull) ^
                           (u64(address) << 17) ^ (need_tb ? 0x4e4f524dull : 0ull);
-        const unsigned set_base = unsigned((mhash ^ (u64(address) >> 6)) & (kStaticMeshSets - 1u)) * kStaticMeshWays;
+        const unsigned set_base = static_mesh_set(mhash, address);
         const u64 tick = ++static_mesh_tick;
         StaticMeshEntry* entry = nullptr;
         for (unsigned k = 0; k < kStaticMeshWays; ++k) {
@@ -2720,10 +2757,12 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 e.count == count && e.indx_offset == indx_offset && e.fmt_swap == fmt_swap && e.hash == mhash) {
                 e.last_used = tick;
                 entry = &e;
+                if (prof.enabled) ++prof.sm_hits;
                 break;
             }
         }
         if (!entry) {
+            if (prof.enabled) ++prof.sm_misses;
             ensure_init();
             unsigned victim = set_base;
             u64 oldest = UINT64_MAX;
@@ -3026,8 +3065,11 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             ps4glBindInterleavedFloat4VBO(entry->vbo, need_tb ? 5u : 3u);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
             glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
+            ++prof.hud_draws;
             if (prof.enabled) {
-                prof.gl_draw_us += sceKernelGetProcessTime() - gl0;
+                const u64 dt = sceKernelGetProcessTime() - gl0;
+                prof.gl_draw_us += dt;
+                prof.gl_st_us += dt;
                 ++prof.draws;
                 ++prof.draws_static;
             }
@@ -3053,7 +3095,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         const u64 mhash = fast_hash_bytes(indices, std::min(bytes, 128u)) ^
                           (u64(vf0_addr) * 1099511628211ull) ^ (u64(address) << 17) ^
                           (u64(nvs_uber.bone_stride) << 48) ^ 0x534b494eull;
-        const unsigned set_base = unsigned((mhash ^ (u64(address) >> 6)) & (kStaticMeshSets - 1u)) * kStaticMeshWays;
+        const unsigned set_base = static_mesh_set(mhash, address);
         const u64 tick = ++static_mesh_tick;
         StaticMeshEntry* entry = nullptr;
         for (unsigned k = 0; k < kStaticMeshWays; ++k) {
@@ -3234,8 +3276,11 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             ps4glBindInterleavedFloat4VBO(entry->vbo, 5u);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
             glDrawElements(GL_TRIANGLES, GLsizei(entry->n_indices), GL_UNSIGNED_SHORT, nullptr);
+            ++prof.hud_draws;
             if (prof.enabled) {
-                prof.gl_draw_us += sceKernelGetProcessTime() - gl0;
+                const u64 dt = sceKernelGetProcessTime() - gl0;
+                prof.gl_draw_us += dt;
+                prof.gl_sk_us += dt;
                 ++prof.draws;
                 ++prof.draws_static;
             }
