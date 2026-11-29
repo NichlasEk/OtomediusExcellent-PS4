@@ -71,13 +71,15 @@ std::atomic<int> power_shot{0};      // 0..3 (Konami @ 0x8270722c)
 std::atomic<bool> konami_debug{false}; // 0/1 (Konami @ 0x8448e9e0)
 std::atomic<int> refl_mode{1};       // 0=60Hz, 1=30Hz, 2=15Hz, 3=OFF (1280x720 refl_fbo safe on real PS4)
 std::atomic<bool> quad_no_depth{false};
+std::atomic<bool> scene_540p{false};
+std::atomic<bool> cache_small_meshes{true};
 std::atomic<int> cursor{0};
 std::atomic<unsigned> last_fps_x10{0};
 std::atomic<unsigned> last_gl_x10{0};
 std::atomic<unsigned> last_draws{0};
 std::atomic<int> cam_roll_x10{0};
 
-static constexpr int kNumItems = 8;
+static constexpr int kNumItems = 10;
 static u16 prev_dbg_buttons = 0;
 
 static void sync_konami_flags() {
@@ -157,6 +159,14 @@ static void on_pad_input(u16& buttons, i16 lx, i16 ly) {
         } else if (cur == 6) {
             show_fps.store(!show_fps.load(std::memory_order_relaxed), std::memory_order_relaxed);
         } else if (cur == 7) {
+            const bool low = !scene_540p.load(std::memory_order_relaxed);
+            scene_540p.store(low, std::memory_order_relaxed);
+            trace("OTOMEDIUS SCENE RES=%dp", low ? 540 : 720);
+        } else if (cur == 8) {
+            const bool cache = !cache_small_meshes.load(std::memory_order_relaxed);
+            cache_small_meshes.store(cache, std::memory_order_relaxed);
+            trace("OTOMEDIUS SMALL MESH CACHE=%d", int(cache));
+        } else if (cur == 9) {
             open.store(false, std::memory_order_relaxed);
         }
     }

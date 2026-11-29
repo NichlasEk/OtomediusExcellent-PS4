@@ -13,6 +13,7 @@ extern "C" uint64_t ps4glVboPoolEpoch(void);
 namespace gnm_scene {
 
 static bool initialized = false;
+static bool scene_540p_this_frame = false;
 static GLuint scene_fbo = 0;
 static GLuint scene_color_tex = 0;
 static GLuint refl_fbo = 0;
@@ -2074,7 +2075,7 @@ static void begin_scene_if_needed() {
     }
     if (cached_fbo != 1) {
         glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
-        glViewport(0, 0, 1280, 720);
+        glViewport(0, 0, scene_540p_this_frame ? 960 : 1280, scene_540p_this_frame ? 540 : 720);
         glDisable(GL_SCISSOR_TEST);
         cached_fbo = 1;
     }
@@ -2740,8 +2741,10 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     // Fast GPU-side static mesh path for static uber meshes (uber_pack 1, 2, 3): caches decoded
     // vertices in GL_STATIC_DRAW VBO/IBO, does 30ns AABB cull, and shades 100% on PS4 GPU.
     // Smaller meshes stay in buckets so draw count stays low.
+    const bool cache_small = count >= 150 && xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable &&
+                             ::debug_menu::cache_small_meshes.load(std::memory_order_relaxed);
     const bool static_uber_ok = native_vs == NativeVS::Uber && nvs_uber.static_mesh && count <= 65536 && (
-        (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 600) ||
+        (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && (count >= 600 || cache_small)) ||
         (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 300) ||
         (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && count >= 300));
     if (static_uber_ok) {
@@ -4000,11 +4003,12 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     const float alpha_params[4]{0.f, 0.f, 1.f, 0.f};
     glUniform4fv(u_sprite_alpha, 1, alpha_params);
     // FBO texture v=1 is top (NDC +y), v=0 is bottom (NDC -y).
+    const float uv = scene_540p_this_frame ? 0.75f : 1.f;
     const float vbuf[4 * 8]{
-           0.f,   0.f, 1.f, 1.f, 1.f, 1.f, 0.f, 1.f,
-        1280.f,   0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f,
+           0.f,   0.f, 1.f, 1.f, 1.f, 1.f, 0.f, uv,
+        1280.f,   0.f, 1.f, 1.f, 1.f, 1.f, uv,  uv,
            0.f, 720.f, 1.f, 1.f, 1.f, 1.f, 0.f, 0.f,
-        1280.f, 720.f, 1.f, 1.f, 1.f, 1.f, 1.f, 0.f,
+        1280.f, 720.f, 1.f, 1.f, 1.f, 1.f, uv,  0.f,
     };
     glBindBuffer(GL_ARRAY_BUFFER, sprite_vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vbuf), vbuf);
@@ -4634,6 +4638,7 @@ void end_frame() {
     for (auto& ub : uber_simple_buckets) { ub.verts = 0; ub.indices = 0; }
     for (auto& db : diff_buckets) { db.verts = 0; db.indices = 0; }
     had_scene_prev_frame = (scene_resolved_addr != 0);
+    scene_540p_this_frame = ::debug_menu::scene_540p.load(std::memory_order_relaxed);
     scene_cleared_this_frame = false;
     scene_drawn_this_frame = false;
     scene_presented_this_frame = false;
