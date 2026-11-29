@@ -308,9 +308,30 @@ struct FrameProf {
         }
     }
     unsigned gpu_model_draws = 0;
+    struct WaitSample {
+        unsigned packets{}, retries{};
+        u64 blocked_us{}, longest_us{}, present_interval_us{};
+        u32 address{}, info{}, reference{}, mask{};
+    };
+    WaitSample current_wait{};
+    void record_wait(u64 elapsed, unsigned retries, u32 address, u32 info, u32 reference, u32 mask, bool present_interval) {
+        wait_us += elapsed;
+        ++current_wait.packets;
+        current_wait.retries += retries;
+        if (!retries) return;
+        current_wait.blocked_us += elapsed;
+        if (present_interval) current_wait.present_interval_us += elapsed;
+        if (elapsed <= current_wait.longest_us) return;
+        current_wait.longest_us = elapsed;
+        current_wait.address = address;
+        current_wait.info = info;
+        current_wait.reference = reference;
+        current_wait.mask = mask;
+    }
     struct FrameSample {
         u64 clock, wait, vs1, vs2, gl, texture, quad;
         unsigned quad_calls, draws, gpu_models;
+        WaitSample waits{};
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
@@ -320,20 +341,24 @@ struct FrameProf {
         samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
                            cur.vs2 - previous.vs2, cur.gl - previous.gl,
                            cur.texture - previous.texture, cur.quad - previous.quad,
-                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models};
+                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait};
+        current_wait = {};
         previous = cur;
     }
     void write_samples() {
-        char block[12288];
+        static char block[20480];
         size_t used = 0;
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu\n",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
-                (unsigned long long)s.quad, s.quad_calls, s.draws, s.gpu_models);
+                (unsigned long long)s.quad, s.quad_calls, s.draws, s.gpu_models,
+                s.waits.packets, s.waits.retries, (unsigned long long)s.waits.blocked_us,
+                (unsigned long long)s.waits.longest_us, s.waits.address, s.waits.info,
+                s.waits.reference, s.waits.mask, (unsigned long long)s.waits.present_interval_us);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
         }
@@ -357,7 +382,7 @@ struct FrameProf {
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;

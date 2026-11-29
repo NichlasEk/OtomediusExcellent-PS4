@@ -3112,6 +3112,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
             case PM4_WAIT_REG_MEM: {
                 const bool conditional = opcode == PM4_COND_WRITE;
 #ifdef OTOMEDIUS_GNM
+                unsigned retries = 0;
                 const u64 wt0 = (!conditional && gnm_scene::prof.enabled) ? sceKernelGetProcessTime() : 0;
 #endif
                 if (payload != (conditional ? 6u : 5u)) stop("invalid Xenos wait packet");
@@ -3153,6 +3154,9 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                         }
                     } else if (!matched[info & 7]) {
                         if (xenos_display_enabled && sceKernelGetProcessTime() < deadline) {
+#ifdef OTOMEDIUS_GNM
+                            ++retries;
+#endif
                             sceKernelUsleep(50);
                             continue;
                         }
@@ -3163,7 +3167,14 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                     break;
                 }
 #ifdef OTOMEDIUS_GNM
-                if (!conditional && gnm_scene::prof.enabled) gnm_scene::prof.wait_us += sceKernelGetProcessTime() - wt0;
+                if (!conditional && gnm_scene::prof.enabled) {
+                    // SCRATCH_REG1 writes the guest present interval to the second scratch word.
+                    const u32 scratch = xenos_registers[static_cast<u32>(Register::SCRATCH_ADDR)] & 0x1fffffff;
+                    const bool present_interval = (info & 0x10) && scratch &&
+                        (address & 0x1ffffffc) == scratch + sizeof(u32);
+                    gnm_scene::prof.record_wait(sceKernelGetProcessTime() - wt0, retries, address, info,
+                                                reference, mask, present_interval);
+                }
 #endif
                 break;
             }
