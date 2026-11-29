@@ -37,6 +37,7 @@ static GLuint prog_uber_tiny = 0;
 static GLuint prog_uber_static = 0;
 static GLuint prog_uber_simple_static = 0;
 static GLuint prog_uber_norm_static = 0;
+static GLint palette_locations[2]{-1, -1};
 static GLuint prog_uber_skin = 0;
 static GLuint prog_uber_simple_skin = 0;
 static GLuint prog_env = 0;
@@ -565,6 +566,44 @@ static GLuint compile_program(const char* vs_src, const char* fs_src,
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     if (!ok) stop("GNM scene program link failed");
     return prog;
+}
+
+// Use constant uniform offsets for every leaf. The PS4 shader backend previously
+// faulted on a vertex shader with a dynamically indexed bone uniform array.
+static GLuint compile_skin_program(const char* body, const char* fragment,
+                                   const char* const* attributes, unsigned count) {
+    std::string vertex = R"glsl(#version 100
+attribute vec4 a_weight;
+attribute vec4 a_bone;
+uniform vec4 bank[120];
+#define BONE(i) r0=bank[3*(i)]; r1=bank[3*(i)+1]; r2=bank[3*(i)+2];
+#define PAIR(i) if(id<float((i)+1)){BONE(i)}else{BONE((i)+1)}
+#define FOUR(i) if(id<float((i)+2)){PAIR(i)}else{PAIR((i)+2)}
+#define EIGHT(i) if(id<float((i)+4)){FOUR(i)}else{FOUR((i)+4)}
+void boneRows(float id, out vec4 r0, out vec4 r1, out vec4 r2) {
+    if (id < 16.0) {
+        if (id < 8.0) { EIGHT(0) } else { EIGHT(8) }
+    } else if (id < 32.0) {
+        if (id < 24.0) { EIGHT(16) } else { EIGHT(24) }
+    } else { EIGHT(32) }
+}
+void addBone(float id, float weight, inout vec4 m0, inout vec4 m1, inout vec4 m2) {
+    if (weight != 0.0) {
+        vec4 r0,r1,r2;
+        boneRows(id,r0,r1,r2);
+        m0+=r0*weight; m1+=r1*weight; m2+=r2*weight;
+    }
+}
+void blendedRows(out vec4 m0, out vec4 m1, out vec4 m2) {
+    boneRows(a_bone.x,m0,m1,m2);
+    m0*=a_weight.x; m1*=a_weight.x; m2*=a_weight.x;
+    addBone(a_bone.y,a_weight.y,m0,m1,m2);
+    addBone(a_bone.z,a_weight.z,m0,m1,m2);
+    addBone(a_bone.w,a_weight.w,m0,m1,m2);
+}
+)glsl";
+    vertex += body;
+    return compile_program(vertex.c_str(), fragment, attributes, count);
 }
 
 static void ensure_init() {
@@ -1232,13 +1271,11 @@ static void ensure_init() {
         glUniform1i(glGetUniformLocation(prog_uber_norm_static, "u_tex5"), 3);
     }
 
-    // 3g. Animated uber-tiny; blended transform rows arrive as vertex attributes.
+    // 3g. Animated uber-tiny; per-vertex weights and indices address a draw-local bone palette.
     {
-        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "m0", "m1", "m2"};
-        prog_uber_skin = compile_program(
-            "#version 100\n"
+        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "a_weight", "a_bone"};
+        prog_uber_skin = compile_skin_program(
             "attribute vec4 a_pos_u; attribute vec4 a_nrm_v; attribute vec4 a_col;\n"
-            "attribute vec4 m0; attribute vec4 m1; attribute vec4 m2;\n"
             "varying vec4 v_uv; varying vec4 v_lit; varying vec4 v_add;\n"
             "uniform vec4 u_vp0; uniform vec4 u_vp1; uniform vec4 u_vp2; uniform vec4 u_vp3;\n"
             "uniform vec4 u_eye; uniform vec4 u_uv_fog; uniform vec4 u_fog_y;\n"
@@ -1247,6 +1284,7 @@ static void ensure_init() {
             "uniform vec4 u_ld0; uniform vec4 u_lc0; uniform vec4 u_ls0;\n"
             "uniform vec4 u_ld1; uniform vec4 u_lc1; uniform vec4 u_ls1;\n"
             "void main(){\n"
+            "  vec4 m0,m1,m2; blendedRows(m0,m1,m2);\n"
             "  vec4 p = vec4(a_pos_u.xyz, 1.0);\n"
             "  vec3 wpos = vec3(dot(m0, p), dot(m1, p), dot(m2, p));\n"
             "  vec4 wp = vec4(wpos, 1.0);\n"
@@ -1313,18 +1351,16 @@ static void ensure_init() {
             "  }\n"
             "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
             "}\n",
-            attribs, 6);
+            attribs, 5);
         glUseProgram(prog_uber_skin);
         glUniform1i(glGetUniformLocation(prog_uber_skin, "u_tex0"), 0);
     }
 
     // 3h. Animated uber-simple with specular and environment maps.
     {
-        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "m0", "m1", "m2"};
-        prog_uber_simple_skin = compile_program(
-            "#version 100\n"
+        const char* attribs[]{"a_pos_u", "a_nrm_v", "a_col", "a_weight", "a_bone"};
+        prog_uber_simple_skin = compile_skin_program(
             "attribute vec4 a_pos_u; attribute vec4 a_nrm_v; attribute vec4 a_col;\n"
-            "attribute vec4 m0; attribute vec4 m1; attribute vec4 m2;\n"
             "varying vec4 v_uv; varying vec4 v6; varying vec4 v7;\n"
             "varying vec4 v8; varying vec4 v10; varying vec4 v12;\n"
             "uniform vec4 u_vp0; uniform vec4 u_vp1; uniform vec4 u_vp2; uniform vec4 u_vp3;\n"
@@ -1334,6 +1370,7 @@ static void ensure_init() {
             "uniform vec4 u_ld0; uniform vec4 u_lc0; uniform vec4 u_ls0;\n"
             "uniform vec4 u_ld1; uniform vec4 u_lc1; uniform vec4 u_ls1;\n"
             "void main(){\n"
+            "  vec4 m0,m1,m2; blendedRows(m0,m1,m2);\n"
             "  vec4 p = vec4(a_pos_u.xyz, 1.0);\n"
             "  vec3 wpos = vec3(dot(m0, p), dot(m1, p), dot(m2, p));\n"
             "  vec4 wp = vec4(wpos, 1.0);\n"
@@ -1414,7 +1451,7 @@ static void ensure_init() {
             "  }\n"
             "  gl_FragColor = clamp(vec4(out_rgb, out_a), 0.0, 1.0);\n"
             "}\n",
-            attribs, 6);
+            attribs, 5);
         glUseProgram(prog_uber_simple_skin);
         glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex0"), 0);
         glUniform1i(glGetUniformLocation(prog_uber_simple_skin, "u_tex1"), 1);
@@ -1862,6 +1899,8 @@ static void ensure_init() {
         u.c254 = glGetUniformLocation(p, "u_c254");
         u.c255 = glGetUniformLocation(p, "u_c255");
     };
+    palette_locations[0] = glGetUniformLocation(prog_uber_skin, "bank");
+    palette_locations[1] = glGetUniformLocation(prog_uber_simple_skin, "bank");
     init_skin_locs(prog_uber_skin, u_usk);
     init_skin_locs(prog_uber_simple_skin, u_usk_s);
     u_env_c0 = glGetUniformLocation(prog_env, "u_c0");
@@ -3207,8 +3246,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         }
     }
 
-    // The CPU resolves guest bone indices. The vertex shader transforms and lights
-    // each animated vertex using three explicit rows, including during clipping.
+    // Keep animated geometry resident while updating the live guest bone palette.
     static float gpu_vtx_buf[32768 * 14 * 4];
     static u16 gpu_idx_buf[65536];
     const bool skin_uber_ok = native_vs == NativeVS::Uber && !nvs_uber.static_mesh &&
@@ -3225,15 +3263,18 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         static u16 sk_vidx[kSkMap];
         static u32 cur_sk_gen = 0;
         if (++cur_sk_gen == 0) { std::fill_n(sk_gen, kSkMap, 0u); cur_sk_gen = 1; }
-        // Bone transforms and vertex streams are live. Only reuse index topology
-        // after checking every guest byte, including the endian-aligned edge words.
-        constexpr unsigned max_cached_indices = 8192;
+        // Include the endian-aligned edge words when comparing guest indices.
+        constexpr unsigned max_cached_indices = 12288;
         struct Topology {
             u32 address{}, count{}, offset{}, format_swap{}, verts{};
             u64 last_use{};
             GLuint ibo{};
             u8 source[max_cached_indices * 4 + 4];
             u32 vertex_ids[max_cached_indices];
+            u32 first_vertex{}, span{}, mesh_endian{}, palette_size{};
+            u8 bone_ids[40]{};
+            GLuint vbo{};
+            u32 source_vertices[8192 * 8];
         };
         static Topology topologies[16]{};
         static u64 topology_clock = 0;
@@ -3288,7 +3329,28 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 std::memcpy(entry->source, indices, bytes);
             }
         }
-        for (unsigned vidx = 0; ok && vidx < nv; ++vidx) {
+        // A cache hit requires both the complete index stream and all source vertex
+        // bytes to match. Bone matrices come from live constants on every draw.
+        const auto& stream = nvs_uber.vf0;
+        if (entry && !hit) {
+            const auto bounds = std::minmax_element(ids, ids + nv);
+            entry->first_vertex = *bounds.first;
+            entry->span = *bounds.second - *bounds.first + 1;
+            entry->palette_size = 0;
+        }
+        const bool cacheable =
+            entry && entry->span <= 8192 && (size_t(entry->first_vertex) + entry->span) * 8 <= stream.size_words;
+        const size_t source_bytes = cacheable ? size_t(entry->span) * 32 : 0;
+        const u32* source = cacheable ? stream.base_words + size_t(entry->first_vertex) * 8 : nullptr;
+        bool resident = cacheable && entry->palette_size && entry->mesh_endian == u32(stream.endian) &&
+                        std::memcmp(entry->source_vertices, source, source_bytes) == 0;
+        constexpr unsigned max_bones = 40;
+        u8 palette_bones[max_bones]{};
+        u8 bone_slot[256];
+        std::memset(bone_slot, 255, sizeof(bone_slot));
+        unsigned bone_count = 0;
+        float palette[max_bones * 3][4]{};
+        for (unsigned vidx = 0; !resident && ok && vidx < nv; ++vidx) {
             const u32 vid = ids[vidx];
             const u32 off0 = vid * 8u;
             const float px = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 0));
@@ -3303,16 +3365,62 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
             const u32 uv_raw = nvs_uber.vf0.load(off0 + 7);
             const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
             const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
-            float* d = gpu_vtx_buf + size_t(vidx) * 24u;
+            float* d = gpu_vtx_buf + size_t(vidx) * 20u;
             const float w3 = nvs_uber.c255[3] - w[0] - w[1] - w[2];
-            gnm_vs::blend_bones(nvs_uber.vc, nvs_uber.bone_stride, bi,
-                                w[0], w[1], w[2], w3, d + 12, d + 16, d + 20);
-            d[0] = px; d[1] = py; d[2] = pz; d[3] = u;
-            d[4] = nrm[0]; d[5] = nrm[1]; d[6] = nrm[2]; d[7] = v;
-            d[8] = vcol[0]; d[9] = vcol[1]; d[10] = vcol[2]; d[11] = vcol[3];
+            d[12] = w[0];
+            d[13] = w[1];
+            d[14] = w[2];
+            d[15] = w3;
+            for (unsigned k = 0; k < 4; k++) {
+                if (k && d[12 + k] == 0.f) {
+                    d[16 + k] = 0.f;
+                    continue;
+                }
+                u8& slot = bone_slot[bi[k]];
+                if (slot == 255) {
+                    if (bone_count == max_bones) {
+                        ok = false;
+                        break;
+                    }
+                    slot = u8(bone_count++);
+                    palette_bones[slot] = u8(bi[k]);
+                }
+                d[16 + k] = float(slot);
+            }
+            d[0] = px;
+            d[1] = py;
+            d[2] = pz;
+            d[3] = u;
+            d[4] = nrm[0];
+            d[5] = nrm[1];
+            d[6] = nrm[2];
+            d[7] = v;
+            d[8] = vcol[0];
+            d[9] = vcol[1];
+            d[10] = vcol[2];
+            d[11] = vcol[3];
         }
+        if (cacheable && !resident && ok) {
+            if (!entry->vbo)
+                glGenBuffers(1, &entry->vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, entry->vbo);
+            glBufferData(GL_ARRAY_BUFFER, size_t(nv) * 80, gpu_vtx_buf, GL_STATIC_DRAW);
+            entry->mesh_endian = u32(stream.endian);
+            entry->palette_size = bone_count;
+            std::memcpy(entry->source_vertices, source, source_bytes);
+            std::memcpy(entry->bone_ids, palette_bones, bone_count);
+            resident = true;
+        }
+        const u8* bones = resident ? entry->bone_ids : palette_bones;
+        if (resident)
+            bone_count = entry->palette_size;
+        for (unsigned slot = 0; slot < bone_count; slot++)
+            for (int row = 0; row < 3; row++)
+                std::memcpy(palette[3 * slot + row], nvs_uber.vc.c(4 + bones[slot] * nvs_uber.bone_stride + row),
+                            16);
         if (ok && nv > 0) {
-            if (prof.enabled) prof.vs_native_us += sceKernelGetProcessTime() - prof_t0;
+            if (prof.enabled)
+                prof.vs_native_us += sceKernelGetProcessTime() - prof_t0;
             flush_uber_batch(); flush_diff_batch(); flush_depth_batch();
             const u64 gl0 = prof.enabled ? sceKernelGetProcessTime() : 0;
             begin_scene_if_needed();
@@ -3389,12 +3497,27 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 uc.set(24, u.c0, c0);
                 uc.set(25, u.c255, c255);
             }
-            draw_interleaved_f4(uber_pack == 2 ? prog_uber_skin : prog_uber_simple_skin,
-                                gpu_vtx_buf, nv, 6u, gpu_idx_buf, count, entry ? entry->ibo : 0);
+            glUniform4fv(palette_locations[uber_pack == 2 ? 0 : 1], max_bones * 3, palette[0]);
+            if (resident) {
+                const u64 issue = prof.enabled ? sceKernelGetProcessTime() : 0;
+                ps4glBindInterleavedFloat4VBO(entry->vbo, 5u);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
+                glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, nullptr);
+                ++prof.hud_draws;
+                if (prof.enabled) {
+                    prof.gl_draw_us += sceKernelGetProcessTime() - issue;
+                    ++prof.draws;
+                    ++prof.draws_static;
+                }
+            } else {
+                draw_interleaved_f4(uber_pack == 2 ? prog_uber_skin : prog_uber_simple_skin, gpu_vtx_buf, nv, 5u,
+                                    gpu_idx_buf, count, entry ? entry->ibo : 0);
+            }
             if (prof.enabled) {
                 prof.gl_sk_us += sceKernelGetProcessTime() - gl0;
                 ++prof.gpu_model_draws;
-                if (hit) ++prof.topology_hits;
+                if (hit)
+                    ++prof.topology_hits;
             }
             visible = count / 3;
             return true;
