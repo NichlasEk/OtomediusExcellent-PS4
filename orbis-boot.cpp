@@ -2687,6 +2687,11 @@ void write_xenos_register(u32 reg, u32 value) {
     }
 }
 
+void copy_xenos_constants(u32 first, const u8* data, u32 count) {
+    for (u32 i = 0; i < count; ++i)
+        xenos_registers[first + i] = read_word(data + size_t(i) * 4);
+}
+
 struct PacketStream {
     const u8* data;
     u32 offset;
@@ -2826,7 +2831,10 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                 if (!count) break;
                 const u8* data = gpu_memory(address, count * 4);
                 if (!data || (address & 3)) stop("unmapped Xenos constant source");
-                for (u32 i = 0; i < count; ++i) write_xenos_register(first + i, read_word(data + i * 4));
+                if (first >= 0x4000u && first + count <= rex::xenos::RegisterFile::kRegisterCount)
+                    copy_xenos_constants(first, data, count);
+                else
+                    for (u32 i = 0; i < count; ++i) write_xenos_register(first + i, read_word(data + i * 4));
                 break;
             }
             case PM4_SET_CONSTANT:
@@ -2839,8 +2847,7 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
                     u32* dst = xenos_registers + first;
                     const u32 start_idx = (stream.offset + 2) & stream.mask;
                     if (stream.mask == UINT32_MAX || start_idx + count <= stream.mask + 1) {
-                        const u32* src = reinterpret_cast<const u32*>(stream.data + size_t(start_idx) * 4);
-                        for (u32 i = 0; i < count; ++i) dst[i] = __builtin_bswap32(src[i]);
+                        copy_xenos_constants(first, stream.data + size_t(start_idx) * 4, count);
                     } else {
                         for (u32 i = 0; i < count; ++i) dst[i] = stream.word(i + 2);
                     }

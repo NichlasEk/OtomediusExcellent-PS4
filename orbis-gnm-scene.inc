@@ -307,7 +307,7 @@ struct FrameProf {
             vs_stats[vs_stat_count++] = {h, ps, us, 1u, verts, mode};
         }
     }
-    unsigned gpu_model_draws = 0;
+    unsigned gpu_model_draws = 0, topology_hits = 0;
     struct WaitSample {
         unsigned packets{}, retries{};
         u64 blocked_us{}, longest_us{}, present_interval_us{};
@@ -334,11 +334,13 @@ struct FrameProf {
         unsigned frame{};
     };
     SwapSample last_swap{};
+    u64 reflection_start_us{}, reflection_pass_us{};
     struct FrameSample {
         u64 clock, wait, vs1, vs2, gl, texture, quad;
         unsigned quad_calls, draws, gpu_models;
         WaitSample waits{};
         SwapSample swap{};
+        u64 reflection_us{};
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
@@ -349,7 +351,8 @@ struct FrameProf {
         samples[frames] = {cur.clock, cur.wait - previous.wait, cur.vs1 - previous.vs1,
                            cur.vs2 - previous.vs2, cur.gl - previous.gl,
                            cur.texture - previous.texture, cur.quad - previous.quad,
-                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait, last_swap};
+                           cur.quad_calls - previous.quad_calls, cur.draws - previous.draws, cur.gpu_models - previous.gpu_models, current_wait, last_swap, reflection_pass_us};
+        reflection_pass_us = 0;
         last_swap = {};
         current_wait = {};
         previous = cur;
@@ -361,7 +364,7 @@ struct FrameProf {
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu\n",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
@@ -371,7 +374,7 @@ struct FrameProf {
                 s.waits.reference, s.waits.mask, (unsigned long long)s.waits.present_interval_us,
                 (unsigned long long)s.swap.scene_us, (unsigned long long)s.swap.begin_us,
                 (unsigned long long)s.swap.end_us, (unsigned long long)s.swap.displayed_us,
-                (unsigned long long)s.swap.displayed_count, s.swap.frame);
+                (unsigned long long)s.swap.displayed_count, s.swap.frame, (unsigned long long)s.reflection_us);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
         }
@@ -395,7 +398,7 @@ struct FrameProf {
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;
@@ -452,14 +455,14 @@ struct FrameProf {
                 }
             }
         }
-        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f mw=%.2f cs=%.0f imp=%.0f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f(dyn=%.2f,st=%.2f,sk=%.2f) dyn=%.0f+%.0fKB sm=%.0f/%.0f ep=%llu tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f,q=%.0f)",
+        trace("OTOMEDIUS PROF fps=%.1f frame=%.2fms ring=%.2f idle=%.2f mw=%.2f cs=%.0f imp=%.0f wait=%.2f vs1=%.2f vs2=%.2f gl=%.2f(dyn=%.2f,st=%.2f,sk=%.2f) dyn=%.0f+%.0fKB sm=%.0f/%.0f ep=%llu tex=%.2f quad=%.2f draws=%.1f(st=%.0f,bk=%.0f,dr=%.0f,q=%.0f) topology=%.1f/%.1f",
               fps, dt_ms / 60.0, ring_us * inv, idle_us * inv, mw * inv, mcs / 60.0, mimp / 60.0, wait_us * inv,
               vs_native_us * inv, vs2_us * inv, gl_draw_us * inv, gl_dyn_us * inv, gl_st_us * inv, gl_sk_us * inv,
               dyn_vbytes / (60.0 * 1024.0), dyn_ibytes / (60.0 * 1024.0),
               sm_hits / 60.0, sm_misses / 60.0,
               static_cast<unsigned long long>(ps4glVboPoolEpoch()), tex_us * inv,
               quad_us * inv, draws / 60.0,
-              draws_static / 60.0, draws_bucket / 60.0, draws_direct / 60.0, quad_draws / 60.0);
+              draws_static / 60.0, draws_bucket / 60.0, draws_direct / 60.0, quad_draws / 60.0, topology_hits / 60.0, gpu_model_draws / 60.0);
         trace("OTOMEDIUS MAIN slp=%.2f csw=%.2f mmio=%.0f(%.2f) pres=%.2f clr=%.2f sq=%.2f top=%s:%.0f,%s:%.0f,%s:%.0f,%s:%.0f",
               mslp * inv, mcsw * inv, mmmio_c / 60.0, mmmio_u * inv,
               present_us * inv, clr_us * inv, sq_us * inv,
@@ -489,7 +492,7 @@ struct FrameProf {
             }
             vs_stat_count = 0;
         }
-        gpu_model_draws = 0;
+        topology_hits = gpu_model_draws = 0;
         frames = 0;
         window_start_us = now;
         mesh_us = vs_native_us = vs_interp_us = vs2_us = gl_draw_us = gl_dyn_us = gl_st_us = gl_sk_us = dyn_vbytes = dyn_ibytes = tex_us = sprite_us = present_us = quad_us = swap_us = ring_us = 0;
@@ -1994,14 +1997,16 @@ static void shade_uber_vertices(const gnm_vs::NativeVSUber& shader, const u32* i
     });
 }
 
-static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid) {
+static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid, bool bind_now = true) {
     using namespace rex::xenos;
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
     if (refl_resolved_addr && !active_is_refl) {
         const auto tf = register_file.GetTextureFetch(xenos_slot);
         if (tf.base_address && (tf.base_address << 12) == refl_resolved_addr) {
-            glActiveTexture(GL_TEXTURE0 + gl_unit);
-            glBindTexture(GL_TEXTURE_2D, refl_color_tex);
+            if (bind_now) {
+                glActiveTexture(GL_TEXTURE0 + gl_unit);
+                glBindTexture(GL_TEXTURE_2D, refl_color_tex);
+            }
             if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
             return refl_color_tex;
         }
@@ -2029,8 +2034,10 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
                       tf.base_address << 12);
             }
         }
-        glActiveTexture(GL_TEXTURE0 + gl_unit);
-        glBindTexture(GL_TEXTURE_2D, zero_tex);
+        if (bind_now) {
+            glActiveTexture(GL_TEXTURE0 + gl_unit);
+            glBindTexture(GL_TEXTURE_2D, zero_tex);
+        }
         if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
         return zero_tex;
     }
@@ -2109,7 +2116,7 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_wrap(sampler.fetch.clamp_y));
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, up_w, up_h, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
-    } else {
+    } else if (bind_now) {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);
     }
@@ -2600,13 +2607,23 @@ static void flush_diff_batch() {
         if (db.indices) flush_one_diff_bucket(db);
 }
 
+static void set_reflection_active(bool active) {
+    if (active_is_refl == active) return;
+    if (prof.enabled) {
+        const u64 now = sceKernelGetProcessTime();
+        if (active) prof.reflection_start_us = now;
+        else prof.reflection_pass_us += now - prof.reflection_start_us;
+    }
+    active_is_refl = active;
+}
+
 void flush_refl_if_active() {
     if (!active_is_refl) return;
     flush_uber_batch();
     flush_diff_batch();
     flush_depth_batch();
     flush_quad_batch();
-    active_is_refl = false;
+    set_reflection_active(false);
 }
 
 static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format,
@@ -2641,7 +2658,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         flush_diff_batch();
         flush_depth_batch();
         flush_quad_batch();
-        active_is_refl = is_refl;
+        set_reflection_active(is_refl);
     }
     const auto win_off = xenos_reg<reg::PA_SC_WINDOW_OFFSET>();
     if (win_off.window_y_offset < 0) {
@@ -2844,12 +2861,12 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     // Fast GPU-side static mesh path for static uber meshes (uber_pack 1, 2, 3): caches decoded
     // vertices in GL_STATIC_DRAW VBO/IBO, does 30ns AABB cull, and shades 100% on PS4 GPU.
     // Smaller meshes stay in buckets so draw count stays low.
-    const bool cache_small = count >= 150 && xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable &&
+    const bool cache_small = count >= 72 && xenos_reg<reg::RB_DEPTHCONTROL>().z_write_enable &&
                              ::debug_menu::cache_small_meshes.load(std::memory_order_relaxed);
     const bool static_uber_ok = native_vs == NativeVS::Uber && nvs_uber.static_mesh && count <= 65536 && (
         (uber_pack == 2 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && (count >= 600 || cache_small)) ||
-        (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && count >= 300) ||
-        (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && count >= 300));
+        (uber_pack == 1 && !nvs_uber.normal_map_branch && nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 && (count >= 300 || cache_small)) ||
+        (uber_pack == 3 && nvs_uber.normal_map_branch && nvs_uber.nm_const_lights && (count >= 300 || cache_small)));
     if (static_uber_ok) {
         const bool need_tb = (uber_pack == 3);
         const auto vf0_desc = register_file.GetVertexFetch(95u);
@@ -3208,45 +3225,91 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         static u16 sk_vidx[kSkMap];
         static u32 cur_sk_gen = 0;
         if (++cur_sk_gen == 0) { std::fill_n(sk_gen, kSkMap, 0u); cur_sk_gen = 1; }
-        unsigned nv = 0;
-        bool ok = true;
-        for (unsigned i = 0; i < count; ++i) {
-            const unsigned offset = (address & 3) + i * width;
-            u32 raw;
-            std::memcpy(&raw, indices + (offset & ~3u), 4);
-            u32 id = GPUSwap(raw, dma.swap_mode);
-            if (width == 2) id = (id >> (8 * (offset & 2))) & 65535;
-            const u32 vid = (id + indx_offset) & 0xffffffu;
-            const unsigned slot = vid & (kSkMap - 1);
-            u16 vidx = 0;
-            if (sk_gen[slot] == cur_sk_gen && sk_vid[slot] == vid) {
-                vidx = sk_vidx[slot];
-            } else {
-                if (nv >= 32768) { ok = false; break; }
-                vidx = u16(nv++);
-                const u32 off0 = vid * 8u;
-                const float px = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 0));
-                const float py = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 1));
-                const float pz = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 2));
-                float w[3], nrm[3], vcol[4];
-                int bi[4];
-                gnm_vs::unpack_u2_10_10_10(nvs_uber.vf0.load(off0 + 3), w);
-                gnm_vs::unpack_u8_8_8_8_int(nvs_uber.vf0.load(off0 + 4), bi);
-                gnm_vs::unpack_s2_10_10_10(nvs_uber.vf0.load(off0 + 5), nrm);
-                gnm_vs::unpack_u8_8_8_8_norm_bgra(nvs_uber.vf0.load(off0 + 6), vcol);
-                const u32 uv_raw = nvs_uber.vf0.load(off0 + 7);
-                const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
-                const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
-                float* d = gpu_vtx_buf + size_t(vidx) * 24u;
-                const float w3 = nvs_uber.c255[3] - w[0] - w[1] - w[2];
-                gnm_vs::blend_bones(nvs_uber.vc, nvs_uber.bone_stride, bi,
-                                    w[0], w[1], w[2], w3, d + 12, d + 16, d + 20);
-                d[0] = px; d[1] = py; d[2] = pz; d[3] = u;
-                d[4] = nrm[0]; d[5] = nrm[1]; d[6] = nrm[2]; d[7] = v;
-                d[8] = vcol[0]; d[9] = vcol[1]; d[10] = vcol[2]; d[11] = vcol[3];
-                sk_gen[slot] = cur_sk_gen; sk_vid[slot] = vid; sk_vidx[slot] = vidx;
+        // Bone transforms and vertex streams are live. Only reuse index topology
+        // after checking every guest byte, including the endian-aligned edge words.
+        constexpr unsigned max_cached_indices = 8192;
+        struct Topology {
+            u32 address{}, count{}, offset{}, format_swap{}, verts{};
+            u64 last_use{};
+            GLuint ibo{};
+            u8 source[max_cached_indices * 4 + 4];
+            u32 vertex_ids[max_cached_indices];
+        };
+        static Topology topologies[16]{};
+        static u64 topology_clock = 0;
+        static u32 uncached_ids[32768];
+        Topology* entry = nullptr;
+        bool hit = false;
+        const u32 format_swap = (unsigned(format) << 4) | unsigned(dma.swap_mode);
+        if (count <= max_cached_indices) {
+            entry = &topologies[0];
+            for (auto& slot : topologies) {
+                if (slot.count == count && slot.address == address && slot.offset == indx_offset &&
+                    slot.format_swap == format_swap) {
+                    entry = &slot;
+                    hit = std::memcmp(slot.source, indices, bytes) == 0;
+                    break;
+                }
+                if (slot.last_use < entry->last_use) entry = &slot;
             }
-            gpu_idx_buf[i] = vidx;
+            entry->last_use = ++topology_clock;
+        }
+        u32* ids = entry ? entry->vertex_ids : uncached_ids;
+        unsigned nv = hit ? entry->verts : 0;
+        bool ok = true;
+        if (!hit) {
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned offset = (address & 3) + i * width;
+                u32 raw;
+                std::memcpy(&raw, indices + (offset & ~3u), 4);
+                u32 id = GPUSwap(raw, dma.swap_mode);
+                if (width == 2) id = (id >> (8 * (offset & 2))) & 65535;
+                const u32 vid = (id + indx_offset) & 0xffffffu;
+                const unsigned slot = vid & (kSkMap - 1);
+                if (sk_gen[slot] != cur_sk_gen || sk_vid[slot] != vid) {
+                    if (nv >= 32768) { ok = false; break; }
+                    sk_gen[slot] = cur_sk_gen;
+                    sk_vid[slot] = vid;
+                    sk_vidx[slot] = u16(nv);
+                    ids[nv++] = vid;
+                }
+                gpu_idx_buf[i] = sk_vidx[slot];
+            }
+            if (entry) {
+                ensure_init();
+                if (!entry->ibo) glGenBuffers(1, &entry->ibo);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry->ibo);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(count * sizeof(u16)), gpu_idx_buf, GL_STATIC_DRAW);
+                entry->count = count;
+                entry->address = address;
+                entry->offset = indx_offset;
+                entry->format_swap = format_swap;
+                entry->verts = nv;
+                std::memcpy(entry->source, indices, bytes);
+            }
+        }
+        for (unsigned vidx = 0; ok && vidx < nv; ++vidx) {
+            const u32 vid = ids[vidx];
+            const u32 off0 = vid * 8u;
+            const float px = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 0));
+            const float py = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 1));
+            const float pz = std::bit_cast<float>(nvs_uber.vf0.load(off0 + 2));
+            float w[3], nrm[3], vcol[4];
+            int bi[4];
+            gnm_vs::unpack_u2_10_10_10(nvs_uber.vf0.load(off0 + 3), w);
+            gnm_vs::unpack_u8_8_8_8_int(nvs_uber.vf0.load(off0 + 4), bi);
+            gnm_vs::unpack_s2_10_10_10(nvs_uber.vf0.load(off0 + 5), nrm);
+            gnm_vs::unpack_u8_8_8_8_norm_bgra(nvs_uber.vf0.load(off0 + 6), vcol);
+            const u32 uv_raw = nvs_uber.vf0.load(off0 + 7);
+            const float u = rex::xenos::HalfToFloat(u16(uv_raw >> 16));
+            const float v = rex::xenos::HalfToFloat(u16(uv_raw & 0xffffu));
+            float* d = gpu_vtx_buf + size_t(vidx) * 24u;
+            const float w3 = nvs_uber.c255[3] - w[0] - w[1] - w[2];
+            gnm_vs::blend_bones(nvs_uber.vc, nvs_uber.bone_stride, bi,
+                                w[0], w[1], w[2], w3, d + 12, d + 16, d + 20);
+            d[0] = px; d[1] = py; d[2] = pz; d[3] = u;
+            d[4] = nrm[0]; d[5] = nrm[1]; d[6] = nrm[2]; d[7] = v;
+            d[8] = vcol[0]; d[9] = vcol[1]; d[10] = vcol[2]; d[11] = vcol[3];
         }
         if (ok && nv > 0) {
             if (prof.enabled) prof.vs_native_us += sceKernelGetProcessTime() - prof_t0;
@@ -3327,10 +3390,11 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
                 uc.set(25, u.c255, c255);
             }
             draw_interleaved_f4(uber_pack == 2 ? prog_uber_skin : prog_uber_simple_skin,
-                                gpu_vtx_buf, nv, 6u, gpu_idx_buf, count);
+                                gpu_vtx_buf, nv, 6u, gpu_idx_buf, count, entry ? entry->ibo : 0);
             if (prof.enabled) {
                 prof.gl_sk_us += sceKernelGetProcessTime() - gl0;
                 ++prof.gpu_model_draws;
+                if (hit) ++prof.topology_hits;
             }
             visible = count / 3;
             return true;
@@ -3591,7 +3655,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     if (cur_opaque && stage_uber && uber_pack == 2 && unique_count <= kUberBucketMaxVerts && out_indices <= kUberBucketMaxIdx) {
         ensure_init();
         const u32 b = uber_bools;
-        const GLuint tex0 = (b & 1u) ? bind_xenos_texture(0, 0, true) : zero_tex;
+        const GLuint tex0 = (b & 1u) ? bind_xenos_texture(0, 0, true, false) : zero_tex;
         const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
         const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
         const float atest = cc.alpha_test_enable ? 1.f : 0.f;
@@ -3664,10 +3728,10 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         ensure_init();
         const u32 b = uber_bools;
         const GLuint tex[4]{
-            (b & 1u) ? bind_xenos_texture(0, 0, true) : zero_tex,
-            (b & 4u) ? bind_xenos_texture(1, 1, true) : zero_tex,
-            (b & 2u) ? bind_xenos_texture(2, 2, true) : zero_tex,
-            (b & 8u) ? bind_xenos_texture(5, 3, false) : zero_tex,
+            (b & 1u) ? bind_xenos_texture(0, 0, true, false) : zero_tex,
+            (b & 4u) ? bind_xenos_texture(1, 1, true, false) : zero_tex,
+            (b & 2u) ? bind_xenos_texture(2, 2, true, false) : zero_tex,
+            (b & 8u) ? bind_xenos_texture(5, 3, false, false) : zero_tex,
         };
         const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
         const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
@@ -3738,9 +3802,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
         ensure_init();
         const u32 b = uber_bools;
         const GLuint tex[3]{
-            (b & 1u) ? bind_xenos_texture(0, 0, true) : zero_tex,
-            (b & 4u) ? bind_xenos_texture(1, 1, true) : zero_tex,
-            (b & 8u) ? bind_xenos_texture(5, 3, false) : zero_tex,
+            (b & 1u) ? bind_xenos_texture(0, 0, true, false) : zero_tex,
+            (b & 4u) ? bind_xenos_texture(1, 1, true, false) : zero_tex,
+            (b & 8u) ? bind_xenos_texture(5, 3, false, false) : zero_tex,
         };
         const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
         const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
@@ -3805,7 +3869,7 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     if (cur_opaque && !is_particle_ps && native_vs != NativeVS::City1 && (stage_diffuse || stage_color) &&
         unique_count <= kDiffBucketMaxVerts && out_indices <= kDiffBucketMaxIdx) {
         ensure_init();
-        const GLuint tex0 = stage_diffuse ? bind_xenos_texture(0, 0, true) : zero_tex;
+        const GLuint tex0 = stage_diffuse ? bind_xenos_texture(0, 0, true, false) : zero_tex;
         const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
         const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
         const float atest = cc.alpha_test_enable ? 1.f : 0.f;
@@ -4058,7 +4122,7 @@ static bool present_scene_filter_gpu(u32 tex_addr) {
     flush_diff_batch();
     flush_depth_batch();
     flush_quad_batch();
-    active_is_refl = false;
+    set_reflection_active(false);
     if (!scene_drawn_this_frame || !tex_addr || tex_addr != scene_resolved_addr)
         return false;
     int gw = 0, gh = 0;
@@ -4208,7 +4272,7 @@ static bool draw_sprite_quad_gpu(u32 vertex_offset) {
         flush_uber_batch();
         flush_diff_batch();
         flush_depth_batch();
-        active_is_refl = false;
+        set_reflection_active(false);
         begin_scene_if_needed();
     } else {
         int gw = 0, gh = 0;
@@ -4325,7 +4389,7 @@ static bool draw_indexed_sprites_gpu(u32 address, u32 count, rex::xenos::IndexFo
         flush_uber_batch();
         flush_diff_batch();
         flush_depth_batch();
-        active_is_refl = false;
+        set_reflection_active(false);
         begin_scene_if_needed();
     } else {
         int gw = 0, gh = 0;
@@ -4534,7 +4598,7 @@ static bool draw_quad_list_gpu(u32 count) {
         cached_quad_hash = xenos_shaders[0].hash;
     }
 
-    const GLuint qtex = bind_xenos_texture(0, 0, true);
+    const GLuint qtex = bind_xenos_texture(0, 0, true, false);
     const auto cc = xenos_reg<reg::RB_COLORCONTROL>();
     const float aref = std::bit_cast<float>(xenos_registers[unsigned(Register::RB_ALPHA_REF)]);
     const float atest = cc.alpha_test_enable ? 1.f : 0.f;
@@ -4714,7 +4778,7 @@ void end_frame() {
     refl_drawn_this_frame = false;
     refl_resolved_this_frame = false;
     ++refl_frame_counter;
-    active_is_refl = false;
+    set_reflection_active(false);
     presenting_on_gpu = false;
     scene_resolved_addr = 0;
     invalidate_gl_state();
