@@ -313,8 +313,8 @@ struct FrameProf {
             window_start_us = sceKernelGetProcessTime();
         }
     }
-    void on_present() {
-        // Always update the L3+R3 HUD FPS & draw counter (even without /otosave/.prof on real PS4).
+    void on_hud_frame() {
+        // Always update the L3+R3 HUD FPS & draw counter on every frame (even in menus and without /otosave/.prof).
         if (!hud_start_us) hud_start_us = sceKernelGetProcessTime();
         if (++hud_frames >= 30) {
             const u64 now = sceKernelGetProcessTime();
@@ -326,6 +326,8 @@ struct FrameProf {
             hud_draws = 0;
             hud_start_us = now;
         }
+    }
+    void on_present() {
         if (!enabled) return;
         if (++frames < 60) return;
         const u64 now = sceKernelGetProcessTime();
@@ -2145,7 +2147,11 @@ static void draw_interleaved_f4(GLuint prog, const float* vtx, unsigned n_verts,
                        ? ps4glAllocDirectStaticVBO(direct_vbo, vbytes, nullptr)
                        : nullptr;
     if (direct) {
-        std::memcpy(direct, vtx, vbytes);
+        auto* dst64 = static_cast<u64*>(direct);
+        const auto* src64 = reinterpret_cast<const u64*>(vtx);
+        const size_t n_u64 = vbytes >> 3;
+        for (size_t i = 0; i < n_u64; ++i) dst64[i] = src64[i];
+        if (vbytes & 7u) std::memcpy(dst64 + n_u64, src64 + n_u64, vbytes & 7u);
         ps4glBindInterleavedFloat4VBO(direct_vbo, n_attribs);
     } else {
         glBindBuffer(GL_ARRAY_BUFFER, mesh_vbo);
@@ -3081,7 +3087,9 @@ static bool draw_mesh_gpu(u32 address, u32 count, rex::xenos::IndexFormat format
     // Fast GPU-side skinned mesh path for NativeVS::Uber (uber_pack 2 & 1): caches decoded
     // pos/nrm/uv/col/weights/bone_indices in GL_STATIC_DRAW VBO/IBO and uploads only the active
     // bone matrix slice (u_bones[0..max_bone_vec4]) per draw — eliminates 100% of CPU skinning!
-    const bool skin_uber_ok = native_vs == NativeVS::Uber && !nvs_uber.static_mesh &&
+    // Disabled on real PS4 hardware: dynamic UBO array indexing (u_bones[i0]) in psbc triggers
+    // GPU Protection fault (TC0 unmapped page read) on real GCN silicon when UBO nears page end.
+    const bool skin_uber_ok = false && native_vs == NativeVS::Uber && !nvs_uber.static_mesh &&
         nvs_uber.no_model_mat && !nvs_uber.normal_map_branch &&
         nvs_uber.i1_count == 0 && nvs_uber.i0_count <= 2 &&
         nvs_uber.bone_stride >= 3 && nvs_uber.bone_stride <= 4 &&
@@ -4610,6 +4618,7 @@ void flush_before_present() {
     flush_depth_batch();
     flush_quad_batch();
     if (initialized) {
+        prof.on_hud_frame();
         debug_menu_ui::render_overlay(prog_sprite, u_sprite_alpha, sprite_vbo, sprite_ibo);
         invalidate_gl_state();
     }
