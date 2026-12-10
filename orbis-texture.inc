@@ -210,6 +210,28 @@ struct TextureSampler {
         return output;
     }
 
+#if defined(__SSSE3__)
+    static void store_bc1_rows(u32* dst, unsigned stride, unsigned rows, const u32 (&palette)[4], u32 selectors) {
+        // Each byte selects the four colors of one BC1 row. Shuffle all RGBA channels together.
+        alignas(16) static constexpr auto masks = [] {
+            std::array<std::array<u8, 16>, 256> table{};
+            for (unsigned bits = 0; bits < 256; ++bits) {
+                for (unsigned pixel = 0; pixel < 4; ++pixel) {
+                    const unsigned color = (bits >> (2 * pixel)) & 3;
+                    for (unsigned c = 0; c < 4; ++c) table[bits][4 * pixel + c] = 4 * color + c;
+                }
+            }
+            return table;
+        }();
+        const auto colors = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(palette));
+        for (unsigned y = 0; y < rows; ++y) {
+            const auto& mask = masks[(selectors >> (8 * y)) & 255];
+            const auto indices = _mm_load_si128(reinterpret_cast<const __m128i*>(mask.data()));
+            _mm_storeu_si128(reinterpret_cast<__m128i_u*>(dst + y * stride), _mm_shuffle_epi8(colors, indices));
+        }
+    }
+#endif
+
     // Fast block-level integer decoder directly to GL_RGBA (u32 LE: R|G<<8|B<<16|A<<24).
     // 20-30x faster than per-pixel texel() for BC1/BC2/BC3/CTX1/8888 texture uploads.
     template<bool HalfWidth = false>
@@ -300,6 +322,14 @@ struct TextureSampler {
                                 swizzle_word(cpal[2] | 0xff000000u),
                                 swizzle_word(cpal[3] | ((a <= b) ? 0u : 0xff000000u)),
                             };
+#if defined(__SSSE3__)
+                            if constexpr (!HalfWidth) {
+                                if (max_dx == 4) {
+                                    store_bc1_rows(dst + py0 * width + px0, width, max_dy, pal, sels);
+                                    continue;
+                                }
+                            }
+#endif
                             for (unsigned i = 0; i < 16; ++i)
                                 px_rgba[i] = pal[(sels >> (2 * i)) & 3u];
                         } else if (fmt == TextureFormat::k_DXT2_3) {
@@ -370,17 +400,26 @@ struct TextureSampler {
             return;
         }
 
-        // k_8
+        // Four adjacent 8-bit texels occupy one endian-swapped word when aligned.
+        const u32 fill = swizzle_word(0);
+        // Each output byte sourced from the sample contributes one bit to the multiplier.
+        const u32 channels = (swizzle_word(255) ^ fill) / 255u;
         for (unsigned y = first_row; y < end_row; ++y) {
             u32* row_dst = dst + y * width;
             const unsigned oby = origin_y + y;
             for (unsigned x = 0; x < width; ++x) {
                 const unsigned obx = origin_x + x;
-                const unsigned off = tiled ? scanout_tile_offset(obx, oby, pitch, 0) : (oby * pitch + obx);
+                const unsigned off = tiled ? scanout_tile_offset(obx, oby, pitch, 0) : oby * pitch + obx;
                 u32 raw;
-                std::memcpy(&raw, bytes + (off & ~3u), 4);
-                const u32 w = (GPUSwap(raw, end) >> (8 * (off & 3u))) & 255u;
-                row_dst[x] = swizzle_word(w);
+                std::memcpy(&raw, bytes + (off & ~3u), sizeof(raw));
+                const u32 samples = GPUSwap(raw, end);
+                if ((off & 3u) == 0 && (obx & 3u) == 0 && width - x >= 4) {
+                    for (unsigned lane = 0; lane < 4; ++lane)
+                        row_dst[x + lane] = fill | (((samples >> (8 * lane)) & 255u) * channels);
+                    x += 3;
+                } else {
+                    row_dst[x] = fill | (((samples >> (8 * (off & 3u))) & 255u) * channels);
+                }
             }
         }
     }

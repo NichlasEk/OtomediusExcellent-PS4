@@ -337,6 +337,8 @@ struct FrameProf {
     SwapSample last_swap{};
     u64 reflection_start_us{}, reflection_pass_us{};
     u64 queue_empty_us{}, queue_wake_us{}, static_water_draw_us{};
+    u64 branch_overlap_us{};
+    unsigned branch_invalid{};
     struct TextureMissTime {
         u64 decode{}, upload{}, longest{};
         unsigned misses{}, width{}, height{}, format{};
@@ -354,6 +356,9 @@ struct FrameProf {
         u64 reflection_us{}, queue_empty_us{}, queue_wake_us{}, static_water_draw_us{};
         ProducerTime producer{};
         TextureMissTime textures{};
+        u64 branch_overlap_us{};
+        unsigned branch_invalid{};
+        u64 effect_samples[std::size(effect_probes)]{};
     };
     FrameSample samples[60]{}, previous{};
     int log_fd = -1;
@@ -372,7 +377,11 @@ struct FrameProf {
                            queue_empty_us, queue_wake_us, static_water_draw_us,
                            {producer.fence - last_producer.fence, producer.wait - last_producer.wait,
                             producer.sleep - last_producer.sleep, producer.critical - last_producer.critical,
-                            producer.mmio - last_producer.mmio}, texture_misses};
+                            producer.mmio - last_producer.mmio}, texture_misses, branch_overlap_us, branch_invalid};
+        for (size_t i = 0; i < std::size(effect_probes); ++i)
+            samples[frames].effect_samples[i] = effect_probes[i].measured.exchange(0, std::memory_order_relaxed);
+        branch_overlap_us = 0;
+        branch_invalid = 0;
         texture_misses = {};
         last_producer = producer;
         queue_empty_us = queue_wake_us = static_water_draw_us = 0;
@@ -383,12 +392,12 @@ struct FrameProf {
         scene_timestamp = cur.clock;
     }
     void write_samples() {
-        static char block[40960];
+        static char block[65536];
         size_t used = 0;
         for (unsigned i = 0; i < frames; ++i) {
             const auto& s = samples[i];
             const int n = std::snprintf(block + used, sizeof(block) - used,
-                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u\n",
+                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%u,%llu,%llu,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%llu,%u",
                 (unsigned long long)s.clock, (unsigned long long)s.wait,
                 (unsigned long long)s.vs1, (unsigned long long)s.vs2,
                 (unsigned long long)s.gl, (unsigned long long)s.texture,
@@ -405,9 +414,16 @@ struct FrameProf {
                 (unsigned long long)s.producer.critical, (unsigned long long)s.producer.mmio,
                 (unsigned long long)s.textures.decode, (unsigned long long)s.textures.upload,
                 (unsigned long long)s.textures.longest, s.textures.misses, s.textures.width,
-                s.textures.height, s.textures.format);
+                s.textures.height, s.textures.format, (unsigned long long)s.branch_overlap_us, s.branch_invalid);
             if (n <= 0 || size_t(n) >= sizeof(block) - used) break;
             used += size_t(n);
+            for (u64 sample : s.effect_samples) {
+                const int length = std::snprintf(block + used, sizeof(block) - used, ",%u,%u",
+                                                 u32(sample >> 32), u32(sample));
+                if (length <= 0 || size_t(length) >= sizeof(block) - used) stop("effect profile row overflow");
+                used += size_t(length);
+            }
+            block[used++] = '\n';
         }
         size_t pos = 0;
         while (pos < used) {
@@ -426,10 +442,11 @@ struct FrameProf {
         if (fd >= 0) {
             sceKernelClose(fd);
             enabled = true;
+            branch_profile_enabled.store(true, std::memory_order_relaxed);
             std::snprintf(path, sizeof(path), "%s/.scene-profile.csv", resolve_storage_root());
             log_fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (log_fd >= 0) {
-                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us,queue_empty_us,queue_wake_us,static_water_draw_us,main_fence_sleep_us,main_wait_us,main_sleep_us,main_cs_wait_us,main_mmio_us,texture_decode_us,texture_upload_us,longest_texture_miss_us,texture_misses,miss_width,miss_height,miss_format\n";
+                static constexpr char header[] = "scene_time_us,ring_wait_us,vertex1_us,vertex2_us,gl_draw_us,texture_us,quad_us,quad_calls,draws,gpu_model_draws,wait_packets,wait_retries,blocked_wait_us,longest_wait_us,wait_addr,wait_info,wait_ref,wait_mask,present_interval_wait_us,prev_swap_scene_us,prev_swap_begin_us,prev_swap_end_us,displayed_time_us,displayed_count,prev_swap_frame,reflection_pass_us,queue_empty_us,queue_wake_us,static_water_draw_us,main_fence_sleep_us,main_wait_us,main_sleep_us,main_cs_wait_us,main_mmio_us,texture_decode_us,texture_upload_us,longest_texture_miss_us,texture_misses,miss_width,miss_height,miss_format,queue_empty_main_82286390_us,queue_empty_main_invalid,effect_setup_samples,effect_setup_sample_us,effect_enqueue_samples,effect_enqueue_sample_us,effect_parameters_samples,effect_parameters_sample_us,effect_transform_samples,effect_transform_sample_us,effect_signal_samples,effect_signal_sample_us\n";
                 if (sceKernelWrite(log_fd, header, sizeof(header) - 1) != sizeof(header) - 1) {
                     sceKernelClose(log_fd);
                     log_fd = -1;
@@ -2070,18 +2087,50 @@ static void shade_uber_vertices(const gnm_vs::NativeVSUber& shader, const u32* i
     });
 }
 
+struct FrameTexCacheEntry {
+    decltype(register_file.GetTextureFetch(0)) desc{};
+    GLuint gl_tex = 0;
+    u32 gen = 0;
+    u8 allow_invalid = 0;
+};
+constexpr unsigned kFrameTexSets = 64;
+constexpr unsigned kFrameTexWays = 4;
+static FrameTexCacheEntry frame_tex_cache[kFrameTexSets * kFrameTexWays]{};
+static u32 frame_tex_gen = 1;
+static u8 frame_tex_rr[kFrameTexSets]{};
+
 static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool allow_invalid, bool bind_now = true) {
     using namespace rex::xenos;
     const u64 t0 = prof.enabled ? sceKernelGetProcessTime() : 0;
+    const auto tf_raw = register_file.GetTextureFetch(xenos_slot);
     if (refl_resolved_addr && !active_is_refl) {
-        const auto tf = register_file.GetTextureFetch(xenos_slot);
-        if (tf.base_address && (tf.base_address << 12) == refl_resolved_addr) {
+        if (tf_raw.base_address && (tf_raw.base_address << 12) == refl_resolved_addr) {
             if (bind_now) {
                 glActiveTexture(GL_TEXTURE0 + gl_unit);
                 glBindTexture(GL_TEXTURE_2D, refl_color_tex);
             }
             if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
             return refl_color_tex;
+        }
+    }
+    const u32 tf_addr = tf_raw.base_address << 12;
+    const bool can_frame_cache = tf_raw.base_address != 0 &&
+                                 tf_addr != scene_resolved_addr &&
+                                 tf_addr != refl_resolved_addr;
+    const unsigned fset = ((tf_raw.base_address * 2654435761u) ^ (unsigned(tf_raw.format) << 3) ^ unsigned(allow_invalid)) & (kFrameTexSets - 1u);
+    if (can_frame_cache) {
+        FrameTexCacheEntry* base_e = &frame_tex_cache[fset * kFrameTexWays];
+        for (unsigned k = 0; k < kFrameTexWays; ++k) {
+            if (base_e[k].gen == frame_tex_gen && base_e[k].allow_invalid == u8(allow_invalid) &&
+                std::memcmp(&base_e[k].desc, &tf_raw, sizeof(tf_raw)) == 0) {
+                const GLuint tex = base_e[k].gl_tex;
+                if (bind_now) {
+                    glActiveTexture(GL_TEXTURE0 + gl_unit);
+                    glBindTexture(GL_TEXTURE_2D, tex);
+                }
+                if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
+                return tex;
+            }
         }
     }
     TextureSampler sampler;
@@ -2148,8 +2197,39 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         const unsigned step_y = sampler.height > 2048u ? ((sampler.height + 2047u) / 2048u) : 1u;
         const unsigned up_w = sampler.width / step_x;
         const unsigned up_h = sampler.height / step_y;
+        const unsigned sw0 = (sampler.fetch.swizzle >> 0) & 7u;
+        const unsigned sw1 = (sampler.fetch.swizzle >> 3) & 7u;
+        const unsigned sw2 = (sampler.fetch.swizzle >> 6) & 7u;
+        const unsigned sw3 = (sampler.fetch.swizzle >> 9) & 7u;
+        const bool identity_rgba = (sw0 == 0 && sw1 == 1 && sw2 == 2 && sw3 == 3);
+        const bool is_gpu_bc = (step_x == 1u && step_y == 1u &&
+                                (sampler.fetch.format == TextureFormat::k_DXT1 ||
+                                 sampler.fetch.format == TextureFormat::k_DXT4_5) &&
+                                up_w >= 16u && up_h >= 16u && (up_w & 3u) == 0 && (up_h & 3u) == 0 &&
+                                identity_rgba);
         const u64 decode_start = prof.enabled ? sceKernelGetProcessTime() : 0;
-        if (step_x == 1u && step_y == 1u) {
+        if (is_gpu_bc) {
+            const bool is_dxt1 = (sampler.fetch.format == TextureFormat::k_DXT1);
+            const unsigned bw = up_w >> 2, bh = up_h >> 2;
+            const unsigned words_per_blk = is_dxt1 ? 2u : 4u;
+            const bool tiled = sampler.fetch.tiled;
+            const Endian end = sampler.fetch.endianness;
+            for (unsigned by = 0; by < bh; ++by) {
+                u32* dst_row = rgba_upload_buf + size_t(by) * bw * words_per_blk;
+                for (unsigned bx = 0; bx < bw; ++bx) {
+                    const unsigned obx = sampler.origin_x + bx, oby = sampler.origin_y + by;
+                    const unsigned off = tiled ? scanout_tile_offset(obx, oby, sampler.pitch, sampler.log_bytes)
+                                               : ((oby * sampler.pitch + obx) << sampler.log_bytes);
+                    const u8* blk = sampler.bytes + off;
+                    u32* dst = dst_row + size_t(bx) * words_per_blk;
+                    for (unsigned w = 0; w < words_per_blk; ++w) {
+                        u32 raw;
+                        std::memcpy(&raw, blk + w * 4, 4);
+                        dst[w] = GPUSwap(raw, end);
+                    }
+                }
+            }
+        } else if (step_x == 1u && step_y == 1u) {
             // A compressed row contains a whole row of 4x4 blocks. Keeping each
             // block on one worker also handles partial blocks at the image edges.
             const unsigned rows = (sampler.height + sampler.block_size - 1u) / sampler.block_size;
@@ -2195,8 +2275,19 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_f);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, map_wrap(sampler.fetch.clamp_x));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_wrap(sampler.fetch.clamp_y));
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, up_w, up_h, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
+        if (is_gpu_bc) {
+            const bool is_dxt1 = (sampler.fetch.format == TextureFormat::k_DXT1);
+            const GLsizei bc_bytes = GLsizei(size_t(up_w >> 2) * (up_h >> 2) * (is_dxt1 ? 8u : 16u));
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, is_dxt1 ? 0x83f1u : 0x83f3u,
+                                   GLsizei(up_w), GLsizei(up_h), 0, bc_bytes, rgba_upload_buf);
+            static unsigned bc_logs = 0;
+            if (++bc_logs <= 8)
+                trace("OTOMEDIUS GPU BC #%u fmt=%s size=%ux%u bytes=%d tiled=%u",
+                      bc_logs, is_dxt1 ? "BC1" : "BC3", up_w, up_h, int(bc_bytes), unsigned(sampler.fetch.tiled));
+        } else {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, up_w, up_h, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, rgba_upload_buf);
+        }
         if (prof.enabled) {
             const u64 end = sceKernelGetProcessTime();
             auto& sample = prof.texture_misses;
@@ -2213,6 +2304,14 @@ static GLuint bind_xenos_texture(unsigned xenos_slot, unsigned gl_unit, bool all
     } else if (bind_now) {
         glActiveTexture(GL_TEXTURE0 + gl_unit);
         glBindTexture(GL_TEXTURE_2D, tex);
+    }
+    if (can_frame_cache && tex) {
+        const unsigned way = frame_tex_rr[fset]++ & (kFrameTexWays - 1u);
+        auto& fe = frame_tex_cache[fset * kFrameTexWays + way];
+        fe.desc = tf_raw;
+        fe.gl_tex = tex;
+        fe.gen = frame_tex_gen;
+        fe.allow_invalid = u8(allow_invalid);
     }
     if (prof.enabled) prof.tex_us += sceKernelGetProcessTime() - t0;
     return tex;
@@ -4965,6 +5064,11 @@ void end_frame() {
     set_reflection_active(false);
     presenting_on_gpu = false;
     scene_resolved_addr = 0;
+    ++frame_tex_gen;
+    if (!frame_tex_gen) {
+        std::memset(frame_tex_cache, 0, sizeof(frame_tex_cache));
+        frame_tex_gen = 1;
+    }
     invalidate_gl_state();
 }
 

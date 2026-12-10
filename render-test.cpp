@@ -2,6 +2,10 @@
 #include <cmath>
 #include <cassert>
 #include <cstdio>
+#if defined(__SSSE3__)
+#include <array>
+#include <tmmintrin.h>
+#endif
 using namespace rex::xenos;
 u32 xenos_registers[RegisterFile::kRegisterCount]{};
 u8 memory[200000]{};

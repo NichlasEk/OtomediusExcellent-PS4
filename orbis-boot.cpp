@@ -23,6 +23,10 @@
 #include <orbis/_types/errors.h>
 #include <errno.h>
 #include <emmintrin.h>
+#if defined(__SSSE3__)
+#include <array>
+#include <tmmintrin.h>
+#endif
 
 // OpenOrbis libc's stub access() always returns 0, which tricks ps4gl/gl_bridge into
 // enabling slow diagnostic policies (scalar packing, native_vertex_fetch, disabled
@@ -209,13 +213,78 @@ unsigned xam_references;
 u32 next_handle = first_handle;
 u32 event_handle_table[page / event_stride];
 pthread_mutex_t kernel_lock;
+pthread_mutex_t xenos_lock;
 pthread_cond_t kernel_changed;
 pthread_cond_t xenos_ring_cond;
 bool xenos_ring_waiting;
 #ifdef OTOMEDIUS_GNM
-// Read and written only while holding kernel_lock.
+// While active, the low bits hold accumulated duration minus entry time.
+// Adding the current timestamp then includes the ongoing outermost call.
+constexpr u64 branch_active = 1ull << 63;
+constexpr u64 branch_mask = branch_active - 1;
+static std::atomic<bool> branch_profile_enabled{};
+static std::atomic<u64> branch_clock{};
+// Only the guest main thread accesses the scope flag and sample countdowns.
+static bool inside_object_traversal;
+struct EffectProbe {
+    u32 countdown = 1, random;
+    // Upper word counts timed calls, lower word sums their microseconds per scene.
+    std::atomic<u64> measured{};
+};
+static EffectProbe effect_probes[] = {{1, 11}, {1, 23}, {1, 37}, {1, 53}, {1, 71}};
+struct BranchSample { u64 wall, active; };
+static BranchSample sample_branch() {
+    u64 state, wall;
+    do {
+        state = branch_clock.load(std::memory_order_acquire);
+        wall = sceKernelGetProcessTime();
+    } while (state != branch_clock.load(std::memory_order_acquire));
+    return {wall, ((state & branch_mask) + ((state & branch_active) ? wall : 0)) & branch_mask};
+}
+// Doorbell measurements are protected by kernel_lock.
+static u64 doorbell_branch;
 bool measuring_empty_ring;
 u64 ring_doorbell_us;
+// Main-thread edge-triggered wake state for the two verified effect queues (12B and 32B).
+struct PendingEffectWake { u32 lr, sp, handle; };
+static PendingEffectWake pending_effect_wake{};
+static u32 first_effect_handle = 0;
+static u32 secondary_effect_lock = 0;
+static u32 secondary_effect_handle = 0;
+static u32 redundant_effect_event = 0;
+static u32 deferred_effect_mask = 0;
+static u32 deferred_effect_count[2] = {0, 0};
+static void flush_deferred_effect_wakes();
+static std::atomic<bool> g_ring_empty{false};
+static std::atomic<const PPCContext*> g_main_ctx{nullptr};
+static std::atomic<u32> g_main_host_phase{0};
+constexpr unsigned kMaxSampledWorkers = 32;
+static std::atomic<const PPCContext*> g_worker_ctx[kMaxSampledWorkers]{};
+static std::atomic<bool> g_worker_waiting[kMaxSampledWorkers]{};
+static thread_local int g_tls_worker_slot = -1;
+
+struct MainPhaseScope {
+    u32 prev;
+    bool active;
+    MainPhaseScope(bool is_main, u32 phase) : prev(0), active(is_main) {
+        if (active) prev = g_main_host_phase.exchange(phase, std::memory_order_relaxed);
+    }
+    ~MainPhaseScope() {
+        if (active) g_main_host_phase.store(prev, std::memory_order_relaxed);
+    }
+};
+
+struct WorkerWaitScope {
+    int slot;
+    WorkerWaitScope() : slot(g_tls_worker_slot) {
+        if (slot >= 0 && slot < int(kMaxSampledWorkers))
+            g_worker_waiting[slot].store(true, std::memory_order_relaxed);
+    }
+    ~WorkerWaitScope() {
+        if (slot >= 0 && slot < int(kMaxSampledWorkers))
+            g_worker_waiting[slot].store(false, std::memory_order_relaxed);
+    }
+};
 #endif
 bool worker_checkpoint;
 
@@ -499,6 +568,13 @@ struct KernelLock {
     }
 };
 
+struct XenosLock {
+    XenosLock() { acquire(); }
+    ~XenosLock() { release(); }
+    void acquire() { if (pthread_mutex_lock(&xenos_lock)) stop("xenos lock failed"); }
+    void release() { pthread_mutex_unlock(&xenos_lock); }
+};
+
 u32 optional_word(const u8* header, u32 key) {
     const u32 count = read_word(header + 20);
     if (count > (0x5000 - 24) / 8) stop("invalid XEX optional header table");
@@ -535,6 +611,7 @@ void object_name(u32 attributes, char (&name)[128]) {
 // Each import site identifies itself on first use. Hot polling imports can
 // execute thousands of times per frame and console I/O serializes the workers.
 void record_import(const char* name, const PPCContext& ctx, std::atomic<bool>& seen, std::atomic<unsigned>& slot_ref) {
+    if (seen.load(std::memory_order_relaxed) && completed.load(std::memory_order_relaxed) > 57) return;
     const unsigned count = completed.fetch_add(1, std::memory_order_relaxed) + 1;
     if (ctx.r13.u32 == pcr_address) {
         main_imp_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1219,16 +1296,16 @@ namespace {
 struct LockWaiters {
     pthread_mutex_t mutex{};
     pthread_cond_t condition{};
-    unsigned count{};
+    std::atomic<u32> count{0};
     void lock() { if (pthread_mutex_lock(&mutex)) stop("guest lock acquire failed"); }
     void unlock() { pthread_mutex_unlock(&mutex); }
     void wait() {
-        ++count;
+        count.fetch_add(1, std::memory_order_seq_cst);
         if (pthread_cond_wait(&condition, &mutex)) stop("guest lock wait failed");
-        --count;
+        count.fetch_sub(1, std::memory_order_relaxed);
     }
     void notify() {
-        if (count && pthread_cond_broadcast(&condition)) stop("guest lock wake failed");
+        if (count.load(std::memory_order_seq_cst) && pthread_cond_broadcast(&condition)) stop("guest lock wake failed");
     }
 };
 LockWaiters lock_waiters[64];
@@ -1327,46 +1404,123 @@ void enter_critical_section(u8* cs, u32 owner) {
 
 REX_EXTERN(__imp__RtlEnterCriticalSection) {
     const bool is_main = ctx.r13.u32 == pcr_address;
+#ifdef OTOMEDIUS_GNM
+    MainPhaseScope phase_scope(is_main, 3);
+#endif
     if (is_main) main_cs_calls.fetch_add(1, std::memory_order_relaxed);
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
+    const u32 owner_be = __builtin_bswap32(owner);
+    u32 expected = 0;
+    if (__atomic_compare_exchange_n(reinterpret_cast<u32*>(cs + 24), &expected, owner_be,
+                                    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        const i32 zero = 0;
+        std::memcpy(cs + 16, &zero, 4);
+        write_word(cs + 20, 1);
+        reached("RtlEnterCriticalSection", ctx);
+        return;
+    }
+    if (expected == owner_be) {
+        const u32 depth = read_word(cs + 20);
+        const i32 cnt = static_cast<i32>(depth);
+        std::memcpy(cs + 16, &cnt, 4);
+        write_word(cs + 20, depth + 1);
+        reached("RtlEnterCriticalSection", ctx);
+        return;
+    }
     auto& bucket = waiters_for(cs);
     BucketLock guard(bucket);
-    if (read_word(cs + 24) && read_word(cs + 24) != owner) {
-        const u64 wt0 = is_main ? sceKernelGetProcessTime() : 0;
-        while (read_word(cs + 24) && read_word(cs + 24) != owner) bucket.wait();
-        if (wt0) main_cs_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
+    const u64 wt0 = is_main ? sceKernelGetProcessTime() : 0;
+    bucket.count.fetch_add(1, std::memory_order_seq_cst);
+    for (;;) {
+        expected = 0;
+        if (__atomic_compare_exchange_n(reinterpret_cast<u32*>(cs + 24), &expected, owner_be,
+                                        false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            break;
+        }
+        if (pthread_cond_wait(&bucket.condition, &bucket.mutex)) stop("guest lock wait failed");
     }
-    enter_critical_section(cs, owner);
+    bucket.count.fetch_sub(1, std::memory_order_relaxed);
+    if (wt0) main_cs_wait_us.fetch_add(sceKernelGetProcessTime() - wt0, std::memory_order_relaxed);
+    const i32 zero = 0;
+    std::memcpy(cs + 16, &zero, 4);
+    write_word(cs + 20, 1);
     reached("RtlEnterCriticalSection", ctx);
 }
 
 REX_EXTERN(__imp__RtlTryEnterCriticalSection) {
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
-    auto& bucket = waiters_for(cs);
-    BucketLock guard(bucket);
-    const u32 held_by = read_word(cs + 24);
-    const bool acquired = !held_by || held_by == owner;
-    if (acquired) enter_critical_section(cs, owner);
-    ctx.r3.u64 = acquired;
+    const u32 owner_be = __builtin_bswap32(owner);
+    u32 expected = 0;
+    if (__atomic_compare_exchange_n(reinterpret_cast<u32*>(cs + 24), &expected, owner_be,
+                                    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        const i32 zero = 0;
+        std::memcpy(cs + 16, &zero, 4);
+        write_word(cs + 20, 1);
+        ctx.r3.u64 = 1;
+        reached("RtlTryEnterCriticalSection", ctx);
+        return;
+    }
+    if (expected == owner_be) {
+        const u32 depth = read_word(cs + 20);
+        const i32 cnt = static_cast<i32>(depth);
+        std::memcpy(cs + 16, &cnt, 4);
+        write_word(cs + 20, depth + 1);
+        ctx.r3.u64 = 1;
+        reached("RtlTryEnterCriticalSection", ctx);
+        return;
+    }
+    _mm_pause();
+    ctx.r3.u64 = 0;
     reached("RtlTryEnterCriticalSection", ctx);
 }
 
 REX_EXTERN(__imp__RtlLeaveCriticalSection) {
+#ifdef OTOMEDIUS_GNM
+    MainPhaseScope phase_scope(ctx.r13.u32 == pcr_address, 3);
+#endif
     u8* cs = checked(ctx.r3.u32, 28);
     const u32 owner = thread_address(ctx);
-    auto& bucket = waiters_for(cs);
-    BucketLock guard(bucket);
+    const u32 owner_be = __builtin_bswap32(owner);
     const u32 depth = read_word(cs + 20);
-    if (!depth || read_word(cs + 24) != owner)
+    if (!depth || __atomic_load_n(reinterpret_cast<const u32*>(cs + 24), __ATOMIC_RELAXED) != owner_be)
         stop("unexpected critical section owner");
+#ifdef OTOMEDIUS_GNM
+    if (ctx.r13.u32 == pcr_address) {
+        pending_effect_wake = {};
+        const u32 lr = u32(ctx.lr);
+        const u32 cs_addr = ctx.r3.u32;
+        if (lr == 0x822a0478u && cs_addr == 0x8270a088u && ctx.r31.u32 == 0x84682540u) {
+            const u32 handle = read_word(base + 0x8270a0a8u);
+            const u32 queued = ctx.r11.u32;
+            if (!first_effect_handle && queued == 1) {
+                first_effect_handle = handle;
+            } else if (queued >= 2 && handle && handle == first_effect_handle) {
+                pending_effect_wake = {0x822a0484u, ctx.r1.u32, handle};
+            }
+        } else if (lr == 0x8228fea4u && cs_addr == ctx.r30.u32 + 0x1770c0u && ctx.r31.u32 == ctx.r30.u32 + 0x60u) {
+            const u32 handle = read_word(base + cs_addr - 8u);
+            const u32 queued = ctx.r11.u32;
+            if (!secondary_effect_lock && queued == 1 && handle) {
+                secondary_effect_lock = cs_addr;
+                secondary_effect_handle = handle;
+            } else if (queued >= 2 && cs_addr == secondary_effect_lock && handle == secondary_effect_handle) {
+                pending_effect_wake = {0x8228feb4u, ctx.r1.u32, handle};
+            }
+        }
+    }
+#endif
     const i32 count = static_cast<i32>(depth) - 2;
     std::memcpy(cs + 16, &count, 4);
     write_word(cs + 20, depth - 1);
     if (depth == 1) {
-        write_word(cs + 24, 0);
-        bucket.notify();
+        __atomic_store_n(reinterpret_cast<u32*>(cs + 24), 0u, __ATOMIC_SEQ_CST);
+        auto& bucket = waiters_for(cs);
+        if (bucket.count.load(std::memory_order_seq_cst)) {
+            BucketLock guard(bucket);
+            bucket.notify();
+        }
     }
     reached("RtlLeaveCriticalSection", ctx);
 }
@@ -1770,15 +1924,32 @@ struct GuestTimer {
 };
 GuestTimer timers[page / event_stride];
 
-unsigned event_waiters[page / event_stride]{};
+std::atomic<u32> event_waiters[page / event_stride]{};
+std::atomic<u64> event_last_signal_tsc[page / event_stride]{};
+static inline u64 fast_tsc() {
+#if defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#else
+    return sceKernelGetProcessTime() * 1600ull;
+#endif
+}
+constexpr u64 kSpinWindowCycles = 500ull * 1600ull;   // ~500 us on 1.6 GHz Jaguar
+constexpr u64 kSpinDurationCycles = 60ull * 1600ull;  // ~60 us selective spin
 constexpr unsigned kEventCondPool = 64;
 pthread_cond_t event_cond_pool[kEventCondPool];
 u64 event_cond_in_use = 0;
+constexpr unsigned kEventEvfPool = 8;
+OrbisKernelEventFlag event_evf_pool[kEventEvfPool]{};
+u32 event_evf_in_use = 0;
 struct WaitingEvents {
     u8* const* events;
     u32 count;
+    bool wait_all;
     unsigned cond_slot;
     pthread_cond_t* cond;
+    int evf_slot = -1;
+    OrbisKernelEventFlag evf{};
+    bool using_evf = false;
     WaitingEvents* prev{};
     WaitingEvents* next{};
     static inline WaitingEvents* head = nullptr;
@@ -1787,12 +1958,12 @@ struct WaitingEvents {
             const auto offset = events[i] - (guest_base + event_objects);
             if (offset >= 0 && offset < page && offset % event_stride == 0) {
                 auto& refs = event_waiters[offset / event_stride];
-                if (waiting) ++refs;
-                else --refs;
+                if (waiting) refs.fetch_add(1, std::memory_order_seq_cst);
+                else refs.fetch_sub(1, std::memory_order_seq_cst);
             }
         }
     }
-    WaitingEvents(u8* const* objects, u32 n) : events(objects), count(n) {
+    WaitingEvents(u8* const* objects, u32 n, bool all = false) : events(objects), count(n), wait_all(all) {
         const u64 free_mask = ~event_cond_in_use;
         if (!free_mask) stop("event cond pool exhausted");
         cond_slot = static_cast<unsigned>(__builtin_ctzll(free_mask));
@@ -1807,6 +1978,7 @@ struct WaitingEvents {
         if (prev) prev->next = next;
         else head = next;
         if (next) next->prev = prev;
+        if (evf_slot >= 0) event_evf_in_use &= ~(1u << unsigned(evf_slot));
         event_cond_in_use &= ~(1ull << cond_slot);
         update(false);
     }
@@ -1815,31 +1987,88 @@ struct WaitingEvents {
             if (events[i] == event) return true;
         return false;
     }
+    bool all_ready() const {
+        for (u32 i = 0; i < count; ++i)
+            if (!read_word(events[i] + 4)) return false;
+        return true;
+    }
     void wait() {
+#ifdef OTOMEDIUS_GNM
+        WorkerWaitScope wscope;
+#endif
+        if (evf_slot < 0) {
+            const u32 evf_free = (~event_evf_in_use) & ((1u << kEventEvfPool) - 1u);
+            if (evf_free) {
+                const unsigned es = static_cast<unsigned>(__builtin_ctz(evf_free));
+                if (event_evf_pool[es]) {
+                    event_evf_in_use |= (1u << es);
+                    evf_slot = int(es);
+                    evf = event_evf_pool[es];
+                }
+            }
+        }
+        if (evf) {
+            sceKernelClearEventFlag(evf, ~1ull);
+            using_evf = true;
+            if (pthread_mutex_unlock(&kernel_lock)) stop("event evf unlock failed");
+            sceKernelWaitEventFlag(evf, 1,
+                ORBIS_KERNEL_EVF_WAITMODE_OR | ORBIS_KERNEL_EVF_WAITMODE_CLEAR_PAT,
+                nullptr, nullptr);
+            if (pthread_mutex_lock(&kernel_lock)) stop("event evf relock failed");
+            using_evf = false;
+            return;
+        }
         if (pthread_cond_wait(cond, &kernel_lock)) stop("event wait failed");
     }
     bool wait_until(const timespec& deadline) {
+#ifdef OTOMEDIUS_GNM
+        WorkerWaitScope wscope;
+#endif
         const int result = pthread_cond_timedwait(cond, &kernel_lock, &deadline);
         if (result && result != ETIMEDOUT) stop("event timed wait failed");
         return result == 0;
     }
 };
+struct PendingEvfWakes {
+    OrbisKernelEventFlag flags[kEventEvfPool]{};
+    unsigned count = 0;
+    void add(OrbisKernelEventFlag f) {
+        if (f && count < kEventEvfPool) flags[count++] = f;
+    }
+    void flush() const {
+        for (unsigned i = 0; i < count; ++i) sceKernelSetEventFlag(flags[i], 1);
+    }
+};
+void notify_event_collect(const u8* event, PendingEvfWakes& wakes) {
+    for (WaitingEvents* w = WaitingEvents::head; w; w = w->next) {
+        if (w->watches(event)) {
+            if (w->wait_all && !w->all_ready()) continue;
+            if (w->using_evf) wakes.add(w->evf);
+            else if (pthread_cond_signal(w->cond)) stop("event wake failed");
+        }
+    }
+}
 void notify_event(const u8* event) {
     for (WaitingEvents* w = WaitingEvents::head; w; w = w->next) {
         if (w->watches(event)) {
-            if (pthread_cond_signal(w->cond)) stop("event wake failed");
+            if (w->wait_all && !w->all_ready()) continue;
+            if (w->using_evf) sceKernelSetEventFlag(w->evf, 1);
+            else if (pthread_cond_signal(w->cond)) stop("event wake failed");
         }
     }
 }
 void notify_all_events() {
     for (WaitingEvents* w = WaitingEvents::head; w; w = w->next) {
-        if (pthread_cond_signal(w->cond)) stop("event wake all failed");
+        if (w->using_evf) sceKernelSetEventFlag(w->evf, 1);
+        else if (pthread_cond_signal(w->cond)) stop("event wake all failed");
     }
 }
 
+static u16 event_slot_hint[256]{};
+
 u32 allocate_event(u8 type, u32 initial) {
     unsigned slot = 0;
-    while (slot < event_count && (event_handle_table[slot] || event_waiters[slot])) ++slot;
+    while (slot < event_count && (event_handle_table[slot] || event_waiters[slot].load(std::memory_order_relaxed))) ++slot;
     if (slot == std::size(event_handle_table)) stop("event table full");
     if (!event_count) {
         commit(event_objects, page);
@@ -1857,6 +2086,7 @@ u32 allocate_event(u8 type, u32 initial) {
     write_word(event + 12, address + 8);
     const u32 handle = next_handle;
     event_handle_table[slot] = handle;
+    event_slot_hint[(handle >> 2) & 255u] = u16(slot);
     next_handle += 4;
     return handle;
 }
@@ -1878,11 +2108,23 @@ Worker* find_worker(u32 id, bool by_address = false) {
     return nullptr;
 }
 
+int find_event_slot(u32 handle) {
+    if (!handle) return -1;
+    const u32 h = (handle >> 2) & 255u;
+    const unsigned hint = event_slot_hint[h];
+    if (hint < event_count && event_handle_table[hint] == handle) return int(hint);
+    for (unsigned i = 0; i < event_count; ++i) {
+        if (event_handle_table[i] == handle) {
+            event_slot_hint[h] = u16(i);
+            return int(i);
+        }
+    }
+    return -1;
+}
+
 u8* find_event(u32 handle) {
-    if (!handle) return nullptr;
-    for (unsigned i = 0; i < event_count; ++i)
-        if (event_handle_table[i] == handle) return guest_base + event_objects + i * event_stride;
-    return nullptr;
+    const int slot = find_event_slot(handle);
+    return slot >= 0 ? (guest_base + event_objects + unsigned(slot) * event_stride) : nullptr;
 }
 
 struct NotifyListener { u32 handle; u32 pending; };
@@ -1942,6 +2184,14 @@ void* worker_entry(void* argument) {
     ctx.r4.u64 = worker.argument;
     ctx.lr = 0xbcbcbcbc;
     ctx.vscr.nj = 1;
+#ifdef OTOMEDIUS_GNM
+    const int worker_slot = int(&worker - workers);
+    if (worker_slot >= 0 && worker_slot < int(kMaxSampledWorkers)) {
+        g_tls_worker_slot = worker_slot;
+        g_worker_waiting[worker_slot].store(false, std::memory_order_relaxed);
+        g_worker_ctx[worker_slot].store(&ctx, std::memory_order_release);
+    }
+#endif
     {
         KernelLock guard;
         while (worker.suspended) guard.wait();
@@ -1950,6 +2200,12 @@ void* worker_entry(void* argument) {
                     worker.handle, worker.entry, worker.pcr());
     }
     title_function(worker.startup ? worker.startup : worker.entry)(ctx, guest_base);
+#ifdef OTOMEDIUS_GNM
+    if (worker_slot >= 0 && worker_slot < int(kMaxSampledWorkers)) {
+        g_worker_ctx[worker_slot].store(nullptr, std::memory_order_release);
+        g_worker_waiting[worker_slot].store(false, std::memory_order_relaxed);
+    }
+#endif
     {
         KernelLock guard;
         finish_worker(worker, ctx.r3.u32, guard);
@@ -2267,6 +2523,9 @@ REX_EXTERN(__imp__NtCancelTimer) {
 }
 
 REX_EXTERN(__imp__NtWaitForSingleObjectEx) {
+#ifdef OTOMEDIUS_GNM
+    if (ctx.r13.u32 == pcr_address && deferred_effect_mask) flush_deferred_effect_wakes();
+#endif
     KernelLock guard;
     const u32 handle = ctx.r3.u32;
     Worker* thread = find_worker(thread_address(ctx), true);
@@ -2314,12 +2573,63 @@ timespec dispatcher_deadline(u32 timeout_addr, PPCContext& ctx) {
 u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
                 PPCContext& ctx, KernelLock& guard) {
     using namespace rex::kernel;
+#ifdef OTOMEDIUS_GNM
+    MainPhaseScope phase_scope(ctx.r13.u32 == pcr_address, 2);
+#endif
     if (all) {
         for (u32 i = 1; i < count; ++i)
             for (u32 j = 0; j < i; ++j)
                 if (events[i] == events[j]) return X_STATUS_INVALID_PARAMETER;
     }
-    WaitingEvents pins(events,count);
+    // Fast-path: return immediately if already signaled without constructing WaitingEvents.
+    {
+        u32 ready = 0;
+        for (u32 i = 0; i < count; ++i) {
+            if (read_word(events[i] + 4)) {
+                ++ready;
+                if (!all) {
+                    if (events[i][0] == kDispatcherAutoResetEvent || events[i][0] == kDispatcherAutoResetTimer || events[i][0] == kDispatcherSemaphore)
+                        write_word(events[i] + 4, read_word(events[i] + 4) - 1);
+                    return i;
+                }
+            }
+        }
+        if (all && ready == count) {
+            for (u32 i = 0; i < count; ++i)
+                if (events[i][0] == kDispatcherAutoResetEvent || events[i][0] == kDispatcherAutoResetTimer || events[i][0] == kDispatcherSemaphore)
+                    write_word(events[i] + 4, read_word(events[i] + 4) - 1);
+            return X_STATUS_SUCCESS;
+        }
+    }
+#ifdef OTOMEDIUS_GNM
+    // Zero-syscall rdtsc selective brief spin (~60us) ONLY for worker threads on
+    // recently-active auto-reset events (<500us since last signal).
+    if (count == 1 && !timeout_addr && ctx.r13.u32 != pcr_address &&
+        events[0][0] == kDispatcherAutoResetEvent) {
+        const auto offset = events[0] - (guest_base + event_objects);
+        if (offset >= 0 && offset < page && offset % event_stride == 0) {
+            const u64 now = fast_tsc();
+            const u64 last = event_last_signal_tsc[offset / event_stride].load(std::memory_order_relaxed);
+            if (last && now - last < kSpinWindowCycles) {
+                guard.release();
+                const u64 spin_until = now + kSpinDurationCycles;
+                const auto* sig = reinterpret_cast<const u32*>(events[0] + 4);
+                for (;;) {
+                    if (__atomic_load_n(sig, __ATOMIC_ACQUIRE)) break;
+                    for (int k = 0; k < 32; ++k) _mm_pause();
+                    if (__atomic_load_n(sig, __ATOMIC_ACQUIRE)) break;
+                    if (fast_tsc() >= spin_until) break;
+                }
+                guard.acquire();
+                if (read_word(events[0] + 4)) {
+                    write_word(events[0] + 4, 0);
+                    return 0;
+                }
+            }
+        }
+    }
+#endif
+    WaitingEvents pins(events, count, all);
     const timespec deadline = dispatcher_deadline(timeout_addr, ctx);
     const u64 timeout = timeout_addr ? u64(deadline.tv_sec) * 10000000 + deadline.tv_nsec / 100 : 0;
     for (;;) {
@@ -2365,6 +2675,9 @@ u32 wait_events(u8* const* events, u32 count, bool all, u32 timeout_addr,
 } // namespace
 
 REX_EXTERN(__imp__KeWaitForSingleObject) {
+#ifdef OTOMEDIUS_GNM
+    if (ctx.r13.u32 == pcr_address && deferred_effect_mask) flush_deferred_effect_wakes();
+#endif
     using namespace rex::kernel;
     KernelLock guard;
     u8* event = checked(ctx.r3.u32, sizeof(X_DISPATCH_HEADER));
@@ -2393,6 +2706,9 @@ REX_EXTERN(__imp__KeWaitForSingleObject) {
 }
 
 REX_EXTERN(__imp__KeDelayExecutionThread) {
+#ifdef OTOMEDIUS_GNM
+    MainPhaseScope phase_scope(ctx.r13.u32 == pcr_address, 6);
+#endif
     if (ctx.r3.u32 > 1 || ctx.r4.u32 > 1) unbound("unsupported guest delay mode", ctx);
     const u8* interval = checked(ctx.r5.u32, 8);
     const u64 guest_ticks = (u64(read_word(interval)) << 32) | read_word(interval + 4);
@@ -2425,6 +2741,9 @@ REX_EXTERN(__imp__KeDelayExecutionThread) {
 }
 
 REX_EXTERN(__imp__KeWaitForMultipleObjects) {
+#ifdef OTOMEDIUS_GNM
+    if (ctx.r13.u32 == pcr_address && deferred_effect_mask) flush_deferred_effect_wakes();
+#endif
     using namespace rex::kernel;
     KernelLock guard;
     const u32 count = ctx.r3.u32;
@@ -2444,6 +2763,9 @@ REX_EXTERN(__imp__KeWaitForMultipleObjects) {
 }
 
 REX_EXTERN(__imp__NtWaitForMultipleObjectsEx) {
+#ifdef OTOMEDIUS_GNM
+    if (ctx.r13.u32 == pcr_address && deferred_effect_mask) flush_deferred_effect_wakes();
+#endif
     KernelLock guard;
     const u32 count = ctx.r3.u32;
     const u32 timeout_addr = ctx.r8.u32;
@@ -2512,27 +2834,104 @@ REX_EXTERN(__imp__XAudioGetSpeakerConfig) {
 #include "orbis-files.inc"
 #include "orbis-pad.inc"
 
-REX_EXTERN(__imp__NtSetEvent) {
-    KernelLock guard;
-    if (u8* event = find_event(ctx.r3.u32)) {
-        if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), read_word(event + 4));
-        write_word(event + 4, 1);
-        notify_event(event);
-        ctx.r3.u64 = 0;
-    } else {
-        ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
+#ifdef OTOMEDIUS_GNM
+namespace {
+void signal_event_handle(u32 handle) {
+    if (!handle) return;
+    PendingEvfWakes wakes;
+    {
+        KernelLock guard;
+        const int slot = find_event_slot(handle);
+        if (slot >= 0) {
+            u8* event = guest_base + event_objects + unsigned(slot) * event_stride;
+            const u32 prev = read_word(event + 4);
+            event_last_signal_tsc[slot].store(fast_tsc(), std::memory_order_relaxed);
+            if (!prev) {
+                write_word(event + 4, 1);
+                if (event_waiters[slot].load(std::memory_order_relaxed)) notify_event_collect(event, wakes);
+            }
+        }
     }
+    wakes.flush();
+}
+void flush_deferred_effect_wakes() {
+    const u32 mask = deferred_effect_mask;
+    if (!mask) return;
+    deferred_effect_mask = 0;
+    deferred_effect_count[0] = 0;
+    deferred_effect_count[1] = 0;
+    if (mask & 1u) signal_event_handle(first_effect_handle);
+    if (mask & 2u) signal_event_handle(secondary_effect_handle);
+}
+}
+#endif
+
+REX_EXTERN(__imp__NtSetEvent) {
+#ifdef OTOMEDIUS_GNM
+    if (ctx.r13.u32 == pcr_address && !ctx.r4.u32 && u32(ctx.lr) == 0x822b74ccu) {
+        if (redundant_effect_event && ctx.r3.u32 == redundant_effect_event) {
+            ctx.r3.u64 = 0;
+            reached("NtSetEvent", ctx);
+            return;
+        }
+        if (inside_object_traversal) {
+            const u32 h = ctx.r3.u32;
+            int idx = -1;
+            if (first_effect_handle && h == first_effect_handle) idx = 0;
+            else if (secondary_effect_handle && h == secondary_effect_handle) idx = 1;
+            if (idx >= 0) {
+                const u32 c = deferred_effect_count[idx]++;
+                if ((c & 15u) != 0u) {
+                    deferred_effect_mask |= (1u << unsigned(idx));
+                    ctx.r3.u64 = 0;
+                    reached("NtSetEvent", ctx);
+                    return;
+                }
+                deferred_effect_mask &= ~(1u << unsigned(idx));
+            }
+        }
+    }
+    MainPhaseScope phase_scope(ctx.r13.u32 == pcr_address, 1);
+#endif
+    PendingEvfWakes wakes;
+    {
+        KernelLock guard;
+        const int slot = find_event_slot(ctx.r3.u32);
+        if (slot >= 0) {
+            u8* event = guest_base + event_objects + unsigned(slot) * event_stride;
+            const u32 prev = read_word(event + 4);
+            if (ctx.r4.u32) write_word(checked(ctx.r4.u32, 4), prev);
+#ifdef OTOMEDIUS_GNM
+            event_last_signal_tsc[slot].store(fast_tsc(), std::memory_order_relaxed);
+#endif
+            if (!prev) {
+                write_word(event + 4, 1);
+                if (event_waiters[slot].load(std::memory_order_relaxed)) notify_event_collect(event, wakes);
+            }
+            ctx.r3.u64 = 0;
+        } else {
+            ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
+        }
+    }
+    wakes.flush();
     reached("NtSetEvent", ctx);
 }
 
 REX_EXTERN(__imp__KeSetEvent) {
-    KernelLock guard;
-    u8* event = checked(ctx.r3.u32, sizeof(rex::kernel::X_DISPATCH_HEADER));
-    if (event[0] > rex::kernel::kDispatcherAutoResetEvent || ctx.r5.u32)
-        unbound("unsupported dispatcher signal", ctx);
-    ctx.r3.u64 = read_word(event + 4);
-    write_word(event + 4, 1);
-    notify_event(event);
+#ifdef OTOMEDIUS_GNM
+    MainPhaseScope phase_scope(ctx.r13.u32 == pcr_address, 1);
+#endif
+    PendingEvfWakes wakes;
+    {
+        KernelLock guard;
+        u8* event = checked(ctx.r3.u32, sizeof(rex::kernel::X_DISPATCH_HEADER));
+        if (event[0] > rex::kernel::kDispatcherAutoResetEvent || ctx.r5.u32)
+            unbound("unsupported dispatcher signal", ctx);
+        ctx.r3.u64 = read_word(event + 4);
+        write_word(event + 4, 1);
+        notify_event_collect(event, wakes);
+    }
+    wakes.flush();
     reached("KeSetEvent", ctx);
 }
 
@@ -3294,22 +3693,33 @@ void execute_xenos_stream(PacketStream stream, unsigned depth, u32& budget) {
 
 void* run_xenos_ring(void*) {
     constexpr u32 reg = static_cast<u32>(rex::xenos::Register::CP_RB_WPTR);
-    KernelLock guard;
+    XenosLock guard;
     for (;;) {
 #ifdef OTOMEDIUS_GNM
         const u64 it0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
 #endif
         while (!xenos_ring.data || xenos_ring.read == xenos_registers[reg]) {
 #ifdef OTOMEDIUS_GNM
-            const u64 empty_start = it0 ? sceKernelGetProcessTime() : 0;
+            const BranchSample empty = it0 ? sample_branch() : BranchSample{};
+            const u64 empty_start = empty.wall;
             measuring_empty_ring = empty_start != 0;
             ring_doorbell_us = 0;
 #endif
             xenos_ring_waiting = true;
-            if (pthread_cond_wait(&xenos_ring_cond, &kernel_lock)) stop("xenos ring wait failed");
+#ifdef OTOMEDIUS_GNM
+            g_ring_empty.store(true, std::memory_order_relaxed);
+#endif
+            if (pthread_cond_wait(&xenos_ring_cond, &xenos_lock)) stop("xenos ring wait failed");
+#ifdef OTOMEDIUS_GNM
+            g_ring_empty.store(false, std::memory_order_relaxed);
+#endif
             xenos_ring_waiting = false;
 #ifdef OTOMEDIUS_GNM
             if (ring_doorbell_us) {
+                const u64 duration = ring_doorbell_us - empty_start;
+                const u64 inside = doorbell_branch - empty.active;
+                if (inside <= duration) gnm_scene::prof.branch_overlap_us += inside;
+                else ++gnm_scene::prof.branch_invalid;
                 gnm_scene::prof.queue_empty_us += ring_doorbell_us - empty_start;
                 gnm_scene::prof.queue_wake_us += sceKernelGetProcessTime() - ring_doorbell_us;
             }
@@ -3344,18 +3754,23 @@ void* run_xenos_ring(void*) {
                 trace("OTOMEDIUS XENOS SUBMISSION PASS start=%u end=%u words=%u me_words=%u me_flags=%08x masked_points=%u",
                       start, end, pending, xenos_micro_engine_size, xenos_micro_engine[0], xenos_masked_points);
         }
-        finish_xenos_submission();
-        if (xenos_pending_interrupts) {
-            const u32 pending = xenos_pending_interrupts;
-            xenos_pending_interrupts = 0;
+        guard.release();
+        {
+            KernelLock kguard;
+            finish_xenos_submission();
+            if (xenos_pending_interrupts) {
+                const u32 pending = xenos_pending_interrupts;
+                xenos_pending_interrupts = 0;
 #ifdef OTOMEDIUS_GNM
-            const u64 qt0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
+                const u64 qt0 = gnm_scene::prof_is_enabled() ? sceKernelGetProcessTime() : 0;
 #endif
-            dispatch_xenos_interrupt(pending, 1, guard);
+                dispatch_xenos_interrupt(pending, 1, kguard);
 #ifdef OTOMEDIUS_GNM
-            if (qt0) gnm_scene::prof_add_irq_us(sceKernelGetProcessTime() - qt0);
+                if (qt0) gnm_scene::prof_add_irq_us(sceKernelGetProcessTime() - qt0);
 #endif
+            }
         }
+        guard.acquire();
     }
 }
 } // namespace
@@ -3454,7 +3869,7 @@ u32 MMIOLoad32(u32 address) {
         trace("OTOMEDIUS MMIO read address=%08x\n", address);
         stop("MMIO unsupported");
     }
-    KernelLock guard;
+    XenosLock guard;
     const u32 reg = (address - MMIOBlockBase(MMIOBlock::kGPU)) / 4;
     const auto fixed = xenos::ReadFixedRegister(reg, rex::VideoMode{});
     const u32 res = fixed ? *fixed : xenos_registers[reg];
@@ -3481,14 +3896,17 @@ void MMIOStore32(u32 address, u32 value) {
         trace("OTOMEDIUS MMIO write address=%08x value=%08x\n", address, value);
         stop("MMIO unsupported");
     }
-    KernelLock guard;
+    XenosLock guard;
     const u32 reg = (address - MMIOBlockBase(MMIOBlock::kGPU)) / 4;
     write_xenos_register(reg, value);
     if (reg == static_cast<u32>(xenos::Register::CP_RB_WPTR)) {
         if (!xenos_ring.data || value >= xenos_ring.words) stop("invalid Xenos write pointer");
 #ifdef OTOMEDIUS_GNM
-        if (measuring_empty_ring && !ring_doorbell_us && value != xenos_ring.read)
-            ring_doorbell_us = sceKernelGetProcessTime();
+        if (measuring_empty_ring && !ring_doorbell_us && value != xenos_ring.read) {
+            const auto sample = sample_branch();
+            doorbell_branch = sample.active;
+            ring_doorbell_us = sample.wall;
+        }
 #endif
         if (xenos_ring_waiting && pthread_cond_signal(&xenos_ring_cond)) stop("xenos ring wake failed");
     }
@@ -3589,6 +4007,148 @@ extern "C" void sub_8217ACA0(PPCContext& ctx, uint8_t* base) {
     wr_f32(out + 8, float(rz));
 }
 
+#ifdef OTOMEDIUS_GNM
+namespace {
+struct PcHist {
+    static constexpr u32 kCap = 4096;
+    static constexpr u32 kMask = kCap - 1;
+    u32 keys[kCap]{};
+    u32 counts[kCap]{};
+    u64 total = 0;
+    void clear() {
+        std::memset(keys, 0, sizeof(keys));
+        std::memset(counts, 0, sizeof(counts));
+        total = 0;
+    }
+    void add(u32 addr) {
+        ++total;
+        if (!addr) return;
+        u32 slot = (addr * 2654435761u) & kMask;
+        for (u32 probe = 0; probe < 64; ++probe) {
+            const u32 k = keys[slot];
+            if (k == addr) { ++counts[slot]; return; }
+            if (k == 0) { keys[slot] = addr; counts[slot] = 1; return; }
+            slot = (slot + 1) & kMask;
+        }
+    }
+    void write_top(FILE* f, const char* title, u32 top_n) const {
+        struct Entry { u32 addr, cnt; };
+        Entry best[64];
+        if (top_n > 64) top_n = 64;
+        u32 n = 0;
+        for (u32 i = 0; i < kCap; ++i) {
+            if (!keys[i]) continue;
+            const Entry e{keys[i], counts[i]};
+            if (n < top_n || e.cnt > best[n - 1].cnt) {
+                u32 pos = n < top_n ? n++ : top_n - 1;
+                while (pos > 0 && e.cnt > best[pos - 1].cnt) {
+                    best[pos] = best[pos - 1];
+                    --pos;
+                }
+                best[pos] = e;
+            }
+        }
+        std::fprintf(f, "[%s] total=%llu\n", title, static_cast<unsigned long long>(total));
+        for (u32 i = 0; i < n; ++i) {
+            const double pct = total ? (100.0 * best[i].cnt / double(total)) : 0.0;
+            std::fprintf(f, "  0x%08x  %6u  (%5.2f%%)\n", best[i].addr, best[i].cnt, pct);
+        }
+    }
+};
+
+static PcHist g_hist_main_all;
+static PcHist g_hist_main_empty;
+static PcHist g_hist_main_empty_outside;
+static PcHist g_hist_workers_active;
+static PcHist g_hist_win_empty_outside;
+static PcHist g_hist_win_empty;
+static PcHist g_hist_win_workers;
+
+void* run_jaguar_sampler(void*) {
+    u64 phase_all[8]{};
+    u64 phase_empty[8]{};
+    u64 phase_empty_out[8]{};
+    u64 win_phase_empty[8]{};
+    u64 ticks = 0;
+    for (;;) {
+        if (!gnm_scene::prof_is_enabled()) {
+            sceKernelUsleep(250000);
+            continue;
+        }
+        sceKernelUsleep(1000);
+        const PPCContext* mc = g_main_ctx.load(std::memory_order_acquire);
+        if (!mc) continue;
+        const u32 lr = static_cast<u32>(mc->lr);
+        const u32 phase = g_main_host_phase.load(std::memory_order_relaxed) & 7u;
+        const bool ring_empty = g_ring_empty.load(std::memory_order_relaxed);
+        const bool in_obj = (branch_clock.load(std::memory_order_relaxed) & branch_active) != 0;
+
+        ++phase_all[phase];
+        g_hist_main_all.add(lr);
+        if (ring_empty) {
+            ++phase_empty[phase];
+            ++win_phase_empty[phase];
+            g_hist_main_empty.add(lr);
+            g_hist_win_empty.add(lr);
+            if (!in_obj) {
+                ++phase_empty_out[phase];
+                g_hist_main_empty_outside.add(lr);
+                g_hist_win_empty_outside.add(lr);
+            }
+        }
+        for (unsigned i = 0; i < kMaxSampledWorkers; ++i) {
+            const PPCContext* wc = g_worker_ctx[i].load(std::memory_order_acquire);
+            if (!wc || g_worker_waiting[i].load(std::memory_order_relaxed)) continue;
+            const u32 wlr = static_cast<u32>(wc->lr);
+            if (wlr >= 0x82000000u && wlr < 0x83000000u) {
+                g_hist_workers_active.add(wlr);
+                g_hist_win_workers.add(wlr);
+            }
+        }
+        if (++ticks % 5000 == 0) {
+            char tmp_path[256], dst_path[256];
+            const char* root = resolve_storage_root();
+            std::snprintf(tmp_path, sizeof(tmp_path), "%s/.jaguar-profile.tmp", root);
+            std::snprintf(dst_path, sizeof(dst_path), "%s/.jaguar-profile.txt", root);
+            if (FILE* f = std::fopen(tmp_path, "wb")) {
+                std::fprintf(f, "# Jaguar 1kHz PPCContext sampler (ticks=%llu)\n",
+                             static_cast<unsigned long long>(ticks));
+                std::fprintf(f, "# phases: 0=PPC 1=SetEvent 2=WaitEvents 3=CS 4=MMIO 5=FenceSleep 6=Delay\n");
+                auto dump_phases = [&](const char* label, const u64 p[8]) {
+                    u64 sum = 0;
+                    for (int i = 0; i < 7; ++i) sum += p[i];
+                    std::fprintf(f, "PHASES %-18s total=%llu :", label, static_cast<unsigned long long>(sum));
+                    for (int i = 0; i < 7; ++i)
+                        std::fprintf(f, " p%d=%llu(%.1f%%)", i, static_cast<unsigned long long>(p[i]),
+                                     sum ? 100.0 * p[i] / double(sum) : 0.0);
+                    std::fprintf(f, "\n");
+                };
+                dump_phases("all", phase_all);
+                dump_phases("ring_empty", phase_empty);
+                dump_phases("empty_outside_obj", phase_empty_out);
+                dump_phases("last5s_empty", win_phase_empty);
+                std::fprintf(f, "\n");
+                g_hist_win_empty_outside.write_top(f, "LAST5S_EMPTY_OUTSIDE_82286390", 30);
+                g_hist_win_empty.write_top(f, "LAST5S_EMPTY_ALL", 30);
+                g_hist_win_workers.write_top(f, "LAST5S_WORKERS_ACTIVE", 25);
+                g_hist_main_empty_outside.write_top(f, "CUMUL_EMPTY_OUTSIDE_82286390", 40);
+                g_hist_main_empty.write_top(f, "CUMUL_EMPTY_ALL", 40);
+                g_hist_workers_active.write_top(f, "CUMUL_WORKERS_ACTIVE", 30);
+                g_hist_main_all.write_top(f, "CUMUL_MAIN_ALL", 30);
+                std::fclose(f);
+                std::rename(tmp_path, dst_path);
+            }
+            g_hist_win_empty_outside.clear();
+            g_hist_win_empty.clear();
+            g_hist_win_workers.clear();
+            std::memset(win_phase_empty, 0, sizeof(win_phase_empty));
+        }
+    }
+    return nullptr;
+}
+} // namespace
+#endif
+
 int main() {
     trace("OTOMEDIUS Orbis entry diagnostic");
     for (auto& bucket : lock_waiters)
@@ -3597,8 +4157,14 @@ int main() {
     for (auto& cond : event_cond_pool)
         if (pthread_cond_init(&cond, nullptr))
             stop("event condition initialization failed");
-    if (pthread_mutex_init(&kernel_lock, nullptr) || pthread_cond_init(&kernel_changed, nullptr) ||
-        pthread_cond_init(&xenos_ring_cond, nullptr))
+    for (unsigned i = 0; i < kEventEvfPool; ++i) {
+        char name[24];
+        std::snprintf(name, sizeof(name), "oto_evf_%u", i);
+        if (sceKernelCreateEventFlag(&event_evf_pool[i], name, ORBIS_KERNEL_EVF_ATTR_SINGLE, 0, nullptr) != 0)
+            event_evf_pool[i] = nullptr;
+    }
+    if (pthread_mutex_init(&kernel_lock, nullptr) || pthread_mutex_init(&xenos_lock, nullptr) ||
+        pthread_cond_init(&kernel_changed, nullptr) || pthread_cond_init(&xenos_ring_cond, nullptr))
         stop("kernel synchronization initialization failed");
     void* address = nullptr;
     const int result = sceKernelReserveVirtualRange(&address, address_space_size, 0, page);
@@ -3668,6 +4234,18 @@ int main() {
         if (rc || pthread_detach(display_thread)) stop("Xenos VBlank worker failed");
     }
     trace("OTOMEDIUS entering Xbox 360 xstart");
+#ifdef OTOMEDIUS_GNM
+    g_main_ctx.store(&ctx, std::memory_order_release);
+    {
+        pthread_t sampler_thread;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256u << 10);
+        if (pthread_create(&sampler_thread, &attr, run_jaguar_sampler, nullptr) == 0)
+            pthread_detach(sampler_thread);
+        pthread_attr_destroy(&attr);
+    }
+#endif
     xstart(ctx, guest_base);
     stop("guest returned before checkpoint");
 }
@@ -3691,3 +4269,457 @@ extern "C" int __wrap_memcmp(const void* left, const void* right, size_t size) {
         if (a[i] != b[i]) return int(a[i]) - int(b[i]);
     return 0;
 }
+
+#ifdef OTOMEDIUS_GNM
+extern "C" void __imp__sub_82286390(PPCContext&, uint8_t*);
+extern "C" void sub_82286390(PPCContext& ctx, uint8_t* base) {
+    if (ctx.r13.u32 != pcr_address) {
+        __imp__sub_82286390(ctx, base);
+        return;
+    }
+    const bool prev_inside = inside_object_traversal;
+    inside_object_traversal = true;
+    const bool prof = !prev_inside && branch_profile_enabled.load(std::memory_order_relaxed);
+    u64 offset = 0;
+    if (prof) {
+        const u64 before = branch_clock.load(std::memory_order_relaxed);
+        if (!(before & branch_active)) {
+            offset = (before - sceKernelGetProcessTime()) & branch_mask;
+            branch_clock.store(offset | branch_active, std::memory_order_release);
+        }
+    }
+    __imp__sub_82286390(ctx, base);
+    inside_object_traversal = prev_inside;
+    if (!prev_inside) {
+        flush_deferred_effect_wakes();
+        if (prof) branch_clock.store((offset + sceKernelGetProcessTime()) & branch_mask, std::memory_order_release);
+    }
+}
+// Each timed call is followed by an interval of 1..64 calls (mean 32.5).
+// Different intervals avoid always selecting the same particle in a repeating list.
+template<unsigned Index, void (*Original)(PPCContext&, uint8_t*)>
+static void profile_effect_call(PPCContext& ctx, uint8_t* base) {
+    auto& probe = effect_probes[Index];
+    if (ctx.r13.u32 != pcr_address || !inside_object_traversal || --probe.countdown) {
+        Original(ctx, base);
+        return;
+    }
+    probe.random = probe.random * 1664525u + 1013904223u;
+    probe.countdown = 1 + (probe.random >> 26);
+    const u64 begin = sceKernelGetProcessTime();
+    Original(ctx, base);
+    probe.measured.fetch_add((1ull << 32) + (sceKernelGetProcessTime() - begin),
+                             std::memory_order_relaxed);
+}
+
+extern "C" void __imp__sub_822A0970(PPCContext&, uint8_t*);
+extern "C" void sub_822A0970(PPCContext& ctx, uint8_t* base) {
+    profile_effect_call<0, __imp__sub_822A0970>(ctx, base);
+}
+
+extern "C" void __imp__sub_822A03B8(PPCContext&, uint8_t*);
+extern "C" void sub_822A03B8(PPCContext& ctx, uint8_t* base) {
+    profile_effect_call<1, __imp__sub_822A03B8>(ctx, base);
+}
+
+extern "C" void __imp__sub_822A0778(PPCContext&, uint8_t*);
+extern "C" void sub_822A0778(PPCContext& ctx, uint8_t* base) {
+    profile_effect_call<2, __imp__sub_822A0778>(ctx, base);
+}
+
+extern "C" void __imp__sub_822AA948(PPCContext&, uint8_t*);
+extern "C" void sub_822AA948(PPCContext& ctx, uint8_t* base) {
+    profile_effect_call<3, __imp__sub_822AA948>(ctx, base);
+}
+
+extern "C" void __imp__sub_822B74B8(PPCContext&, uint8_t*);
+extern "C" void sub_822B74B8(PPCContext& ctx, uint8_t* base) {
+    if (ctx.r13.u32 == pcr_address) {
+        const u32 match = (u32(ctx.lr) == pending_effect_wake.lr &&
+                           ctx.r1.u32 == pending_effect_wake.sp &&
+                           ctx.r3.u32 == pending_effect_wake.handle) ? ctx.r3.u32 : 0;
+        pending_effect_wake = {};
+        const u32 prev = redundant_effect_event;
+        redundant_effect_event = match;
+        profile_effect_call<4, __imp__sub_822B74B8>(ctx, base);
+        redundant_effect_event = prev;
+        return;
+    }
+    profile_effect_call<4, __imp__sub_822B74B8>(ctx, base);
+}
+
+// Replace busy-spin RtlTryEnterCriticalSection in sub_82292670 with blocking RtlEnterCriticalSection.
+extern "C" void __imp__sub_82292670(PPCContext&, uint8_t*);
+extern "C" void sub_82292670(PPCContext& ctx, uint8_t* base) {
+    if (ctx.r3.u32 == 0) ctx.r3.u64 = 1;
+    __imp__sub_82292670(ctx, base);
+}
+
+// Native SSSE3 big-endian 4x4 float matrix multiply (out = A * B) for any alignment.
+extern "C" void __imp__sub_822DDC58(PPCContext&, uint8_t*);
+extern "C" void sub_822DDC58(PPCContext& ctx, uint8_t* base) {
+#if defined(__SSSE3__)
+    ctx.fpscr.SetFlushMode(ctx.vscr.nj);
+    const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const u8* a_ptr = base + ctx.r4.u32;
+    const u8* b_ptr = base + ctx.r5.u32;
+    u8* o_ptr = base + ctx.r3.u32;
+
+    const __m128 b0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b_ptr +  0)), bswap));
+    const __m128 b1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b_ptr + 16)), bswap));
+    const __m128 b2 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b_ptr + 32)), bswap));
+    const __m128 b3 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b_ptr + 48)), bswap));
+
+    __m128 out[4];
+    for (int i = 0; i < 4; ++i) {
+        const __m128 a = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a_ptr + i * 16)), bswap));
+        __m128 r = _mm_mul_ps(_mm_shuffle_ps(a, a, _MM_SHUFFLE(0, 0, 0, 0)), b0);
+        r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a, a, _MM_SHUFFLE(1, 1, 1, 1)), b1), r);
+        r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 2, 2, 2)), b2), r);
+        r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 3, 3, 3)), b3), r);
+        out[i] = r;
+    }
+    for (int i = 0; i < 4; ++i) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(o_ptr + i * 16), _mm_shuffle_epi8(_mm_castps_si128(out[i]), bswap));
+    }
+#else
+    __imp__sub_822DDC58(ctx, base);
+#endif
+}
+
+// Native memcpy for sub_822B6800 (returns dst in r3).
+extern "C" void sub_822B6800(PPCContext& ctx, uint8_t* base) {
+    const u32 n = ctx.r5.u32;
+    if (n) std::memmove(base + ctx.r3.u32, base + ctx.r4.u32, n);
+}
+
+// Native SSSE3 D3DXVec4Transform (out=r3, vec4=r4, mat4x4=r5, returns r3).
+extern "C" void __imp__sub_822DDB78(PPCContext&, uint8_t*);
+extern "C" void sub_822DDB78(PPCContext& ctx, uint8_t* base) {
+#if defined(__SSSE3__)
+    ctx.fpscr.SetFlushMode(ctx.vscr.nj);
+    const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const u8* v_ptr = base + ctx.r4.u32;
+    const u8* m_ptr = base + ctx.r5.u32;
+    u8* o_ptr = base + ctx.r3.u32;
+    const __m128 v  = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v_ptr)), bswap));
+    const __m128 m0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr +  0)), bswap));
+    const __m128 m1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr + 16)), bswap));
+    const __m128 m2 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr + 32)), bswap));
+    const __m128 m3 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr + 48)), bswap));
+    __m128 r = _mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 0, 0, 0)), m0);
+    r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1)), m1), r);
+    r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2)), m2), r);
+    r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3)), m3), r);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(o_ptr), _mm_shuffle_epi8(_mm_castps_si128(r), bswap));
+#else
+    __imp__sub_822DDB78(ctx, base);
+#endif
+}
+
+static inline void store_be_f32(u8* p, float v) {
+    u32 bits;
+    std::memcpy(&bits, &v, 4);
+    bits = __builtin_bswap32(bits);
+    std::memcpy(p, &bits, 4);
+}
+
+// Native D3DXMatrixScaling (out=r3, sx=f1, sy=f2, sz=f3, returns r3).
+extern "C" void sub_822DE068(PPCContext& ctx, uint8_t* base) {
+    u8* o = base + ctx.r3.u32;
+    std::memset(o, 0, 64);
+    store_be_f32(o +  0, float(ctx.f1.f64));
+    store_be_f32(o + 20, float(ctx.f2.f64));
+    store_be_f32(o + 40, float(ctx.f3.f64));
+    store_be_f32(o + 60, 1.0f);
+}
+
+// Native D3DXMatrixRotationX (out=r3, angle=f1, returns r3).
+extern "C" void sub_822DE248(PPCContext& ctx, uint8_t* base) {
+    const float a = float(ctx.f1.f64);
+    const float s = std::sin(a), c = std::cos(a);
+    u8* o = base + ctx.r3.u32;
+    std::memset(o, 0, 64);
+    store_be_f32(o +  0, 1.0f);
+    store_be_f32(o + 20, c);
+    store_be_f32(o + 24, s);
+    store_be_f32(o + 36, -s);
+    store_be_f32(o + 40, c);
+    store_be_f32(o + 60, 1.0f);
+}
+
+// Native D3DXMatrixRotationY (out=r3, angle=f1, returns r3).
+extern "C" void sub_822DE470(PPCContext& ctx, uint8_t* base) {
+    const float a = float(ctx.f1.f64);
+    const float s = std::sin(a), c = std::cos(a);
+    u8* o = base + ctx.r3.u32;
+    std::memset(o, 0, 64);
+    store_be_f32(o +  0, c);
+    store_be_f32(o +  8, -s);
+    store_be_f32(o + 20, 1.0f);
+    store_be_f32(o + 32, s);
+    store_be_f32(o + 40, c);
+    store_be_f32(o + 60, 1.0f);
+}
+
+// Native D3DXMatrixRotationZ (out=r3, angle=f1, returns r3).
+extern "C" void sub_822DE698(PPCContext& ctx, uint8_t* base) {
+    const float a = float(ctx.f1.f64);
+    const float s = std::sin(a), c = std::cos(a);
+    u8* o = base + ctx.r3.u32;
+    std::memset(o, 0, 64);
+    store_be_f32(o +  0, c);
+    store_be_f32(o +  4, s);
+    store_be_f32(o + 16, -s);
+    store_be_f32(o + 20, c);
+    store_be_f32(o + 40, 1.0f);
+    store_be_f32(o + 60, 1.0f);
+}
+
+// Native wrapper for sub_82292B78(out=r3, mat=r4, vec=r5) -> D3DXVec4Transform(out, vec, mat)
+// without stack frame or MXCSR DisableFlushMode() pipeline stall.
+extern "C" void __imp__sub_82292B78(PPCContext&, uint8_t*);
+extern "C" void sub_82292B78(PPCContext& ctx, uint8_t* base) {
+#if defined(__SSSE3__)
+    const u8* m_ptr = base + ctx.r4.u32;
+    const u8* v_ptr = base + ctx.r5.u32;
+    u8* o_ptr = base + ctx.r3.u32;
+    const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    const __m128 v  = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v_ptr)), bswap));
+    const __m128 m0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr +  0)), bswap));
+    const __m128 m1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr + 16)), bswap));
+    const __m128 m2 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr + 32)), bswap));
+    const __m128 m3 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_ptr + 48)), bswap));
+    __m128 r = _mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 0, 0, 0)), m0);
+    r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1)), m1), r);
+    r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2)), m2), r);
+    r = _mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3)), m3), r);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(o_ptr), _mm_shuffle_epi8(_mm_castps_si128(r), bswap));
+#else
+    __imp__sub_82292B78(ctx, base);
+#endif
+}
+
+// Native D3D9 64-byte shader constant flusher (sub_822CD200): direct memcpy instead of
+// double-byteswapping lvx128/stvx128 into the PM4 command buffer.
+extern "C" void __imp__sub_822CD200(PPCContext&, uint8_t*);
+extern "C" void sub_822CD200(PPCContext& ctx, uint8_t* base) {
+    u64 mask = ctx.r4.u64;
+    if (!mask) {
+        __imp__sub_822CD200(ctx, base);
+        return;
+    }
+    const u32 dev = ctx.r3.u32;
+    u32 reg = ctx.r5.u32;
+    u32 src = ctx.r6.u32 - 4u;
+    u32 ring = read_word(base + dev + 48u);
+    while (mask) {
+        const u32 skip = static_cast<u32>(__builtin_clzll(mask));
+        const u32 ring_end = read_word(base + dev + 52u);
+        mask <<= skip;
+        src += skip << 6;
+        const u32 run = (~mask == 0ull) ? 64u : static_cast<u32>(__builtin_clzll(~mask));
+        const u32 cur_reg = reg + (skip << 4);
+        const u32 words = run << 4;
+        if (ring + ((words + 3u) << 2) >= ring_end) {
+            write_word(base + dev + 48u, ring);
+            ctx.r3.u64 = dev;
+            ctx.r4.u64 = mask;
+            ctx.r5.u64 = cur_reg;
+            ctx.r6.u64 = src + 4u;
+            __imp__sub_822CD200(ctx, base);
+            return;
+        }
+        const u32 rem = ring & 0xFu;
+        if (rem == 4u) {
+            ring += 4u; write_word(base + ring, 0x80000000u);
+        } else if (rem == 0u) {
+            ring += 4u; write_word(base + ring, 0x80000000u);
+            ring += 4u; write_word(base + ring, 0x80000000u);
+        } else if (rem == 12u) {
+            ring += 4u; write_word(base + ring, 0x80000000u);
+            ring += 4u; write_word(base + ring, 0x80000000u);
+            ring += 4u; write_word(base + ring, 0x80000000u);
+        }
+        ring += 4u;
+        write_word(base + ring, ((words - 1u) << 16) | cur_reg);
+        const u32 bytes = run << 6;
+        std::memcpy(base + ring + 4u, base + ((src + 4u) & ~0xFu), bytes);
+        src += bytes;
+        ring += bytes;
+        reg = cur_reg + words;
+        mask = (run >= 64u) ? 0ull : (mask << run);
+    }
+    write_word(base + dev + 48u, ring);
+}
+
+// Native D3D9 4-byte constant flusher (sub_822CCE68): direct memcpy into PM4 command buffer.
+extern "C" void __imp__sub_822CCE68(PPCContext&, uint8_t*);
+extern "C" void sub_822CCE68(PPCContext& ctx, uint8_t* base) {
+    u64 mask = ctx.r4.u64;
+    if (!mask) {
+        __imp__sub_822CCE68(ctx, base);
+        return;
+    }
+    const u32 dev = ctx.r3.u32;
+    u32 reg = ctx.r5.u32;
+    u32 src = ctx.r6.u32 - 4u;
+    u32 ring = read_word(base + dev + 48u);
+    while (mask) {
+        const u32 skip = static_cast<u32>(__builtin_clzll(mask));
+        const u32 ring_end = read_word(base + dev + 52u);
+        mask <<= skip;
+        src += skip << 2;
+        const u32 run = (~mask == 0ull) ? 64u : static_cast<u32>(__builtin_clzll(~mask));
+        const u32 cur_reg = reg + skip;
+        const u32 bytes = run << 2;
+        if (ring + bytes >= ring_end) {
+            write_word(base + dev + 48u, ring);
+            ctx.r3.u64 = dev;
+            ctx.r4.u64 = mask;
+            ctx.r5.u64 = cur_reg;
+            ctx.r6.u64 = src + 4u;
+            __imp__sub_822CCE68(ctx, base);
+            return;
+        }
+        ring += 4u;
+        write_word(base + ring, ((run - 1u) << 16) | cur_reg);
+        std::memcpy(base + ring + 4u, base + src + 4u, bytes);
+        src += bytes;
+        ring += bytes;
+        reg = cur_reg + run;
+        mask = (run >= 64u) ? 0ull : (mask << run);
+    }
+    write_word(base + dev + 48u, ring);
+}
+
+// Native D3D9 24-byte texture fetch constant flusher (sub_822CD0A8): direct memcpy into PM4 ring.
+extern "C" void __imp__sub_822CD0A8(PPCContext&, uint8_t*);
+extern "C" void sub_822CD0A8(PPCContext& ctx, uint8_t* base) {
+    u64 mask = ctx.r4.u64;
+    if (!mask) {
+        __imp__sub_822CD0A8(ctx, base);
+        return;
+    }
+    const u32 dev = ctx.r3.u32;
+    u32 ring = read_word(base + dev + 48u);
+    const u32 ring_end = read_word(base + dev + 52u);
+    if (ring + 2064u >= ring_end) {
+        __imp__sub_822CD0A8(ctx, base);
+        return;
+    }
+    u32 reg = 18432u;
+    u32 src = dev + 1152u - 4u;
+    while (mask) {
+        const u32 skip = static_cast<u32>(__builtin_clzll(mask));
+        mask <<= skip;
+        const u32 run = (~mask == 0ull) ? 64u : static_cast<u32>(__builtin_clzll(~mask));
+        const u32 cur_reg = reg + skip * 6u;
+        src += skip * 24u;
+        const u32 words = run * 6u;
+        write_word(base + ring + 4u, 0x80000000u);
+        ring += (ring & 7u);
+        ring += 4u;
+        write_word(base + ring, ((words - 1u) << 16) | cur_reg);
+        const u32 bytes = run * 24u;
+        std::memcpy(base + ring + 4u, base + src + 4u, bytes);
+        src += bytes;
+        ring += bytes;
+        reg = cur_reg + words;
+        mask = (run >= 64u) ? 0ull : (mask << run);
+    }
+    write_word(base + ring +  4u, 0x00025000u);
+    write_word(base + ring +  8u, 0u);
+    write_word(base + ring + 12u, 0x00025000u);
+    write_word(base + ring + 16u, 0u);
+    write_word(base + dev + 48u, ring + 16u);
+}
+
+// Optimize 5-worker fork-join collision barrier (sub_8228C278):
+// - n == 0: skip all worker wakeups and waits.
+// - n <= 4: run inline on main thread (0 syscalls, 0 thread wakeups).
+// - n > 4: split across all 6 slices (main + 5 workers) and wake all 5 workers
+//   under a single KernelLock (flushing EVFs outside the lock).
+extern "C" void __imp__sub_8228C278(PPCContext&, uint8_t*);
+extern "C" void sub_8228BDE0(PPCContext&, uint8_t*);
+extern "C" void sub_8228C638(PPCContext&, uint8_t*);
+extern "C" void sub_8228C278(PPCContext& ctx, uint8_t* base) {
+    if (ctx.r13.u32 != pcr_address) {
+        __imp__sub_8228C278(ctx, base);
+        return;
+    }
+    const u64 saved_lr = ctx.lr;
+    const u32 obj = ctx.r3.u32;
+    sub_8228BDE0(ctx, base);
+    const u32 list = read_word(base + obj + 16u);
+    u32 n = 0;
+    while (read_word(base + list + n * 12u) != 32u) ++n;
+    std::memset(base + 0x82711CE8u, 0, 24);
+    if (n == 0) {
+        std::memset(base + 0x82711CB8u, 0, 48);
+        ctx.lr = saved_lr;
+        return;
+    }
+    if (n <= 4u) {
+        write_word(base + 0x82711CB8u + 0u, 0u);
+        write_word(base + 0x82711CB8u + 4u, n);
+        for (u32 i = 1; i < 6; ++i) {
+            write_word(base + 0x82711CB8u + i * 8u + 0u, n);
+            write_word(base + 0x82711CB8u + i * 8u + 4u, n);
+        }
+        ctx.r3.u64 = obj;
+        ctx.r4.u64 = 0;
+        sub_8228C638(ctx, base);
+        ctx.lr = saved_lr;
+        return;
+    }
+    const u32 step = (n + 5u) / 6u;
+    for (u32 i = 0; i < 6; ++i) {
+        u32 s = i * step;
+        if (s > n) s = n;
+        u32 e = (i == 5u) ? n : (s + step);
+        if (e > n) e = n;
+        write_word(base + 0x82711CB8u + i * 8u + 0u, s);
+        write_word(base + 0x82711CB8u + i * 8u + 4u, e);
+    }
+    // Wake all 5 workers under a single KernelLock, flushing EVFs outside the lock.
+    {
+        PendingEvfWakes wakes;
+        {
+            KernelLock guard;
+            const u64 now = fast_tsc();
+            for (u32 k = 0; k < 5; ++k) {
+                const u32 h = read_word(base + 0x82711C90u + k * 4u);
+                const int slot = find_event_slot(h);
+                if (slot >= 0) {
+                    u8* ev = guest_base + event_objects + unsigned(slot) * event_stride;
+                    event_last_signal_tsc[slot].store(now, std::memory_order_relaxed);
+                    if (!read_word(ev + 4)) {
+                        write_word(ev + 4, 1);
+                        if (event_waiters[slot].load(std::memory_order_relaxed)) notify_event_collect(ev, wakes);
+                    }
+                }
+            }
+        }
+        wakes.flush();
+    }
+    // Main thread executes slice 0 in parallel with workers 0..4.
+    ctx.r3.u64 = obj;
+    ctx.r4.u64 = 0;
+    sub_8228C638(ctx, base);
+    // Wait for workers 0..4 to signal done_events[0..4].
+    if (deferred_effect_mask) flush_deferred_effect_wakes();
+    {
+        KernelLock guard;
+        u8* done_evs[5];
+        for (u32 k = 0; k < 5; ++k) {
+            const u32 h = read_word(base + 0x82711CA4u + k * 4u);
+            done_evs[k] = find_wait_object(h);
+            if (!done_evs[k]) unbound("invalid fork-join done handle", ctx);
+        }
+        wait_events(done_evs, 5, true, 0, ctx, guard);
+    }
+    ctx.lr = saved_lr;
+}
+
+#endif
