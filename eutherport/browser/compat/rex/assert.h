@@ -1,0 +1,13 @@
+#pragma once
+#define REX_ASSERT(cond) ((void)0)
+#define REX_ASSERT_MSG(cond, ...) ((void)0)
+#define REX_ASSERT_ALWAYS(...) ((void)0)
+#define REX_FATAL(...) ((void)0)
+#define REX_UNREACHABLE() __builtin_unreachable()
+#define assert_always(...) ((void)0)
+#define assert_true(cond) ((void)0)
+#define assert_false(cond) ((void)0)
+#define assert_zero(cond) ((void)0)
+#define assert_not_zero(cond) ((void)0)
+#define assert_null(cond) ((void)0)
+#define assert_not_null(cond) ((void)0)

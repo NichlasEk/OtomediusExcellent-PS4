@@ -17,6 +17,7 @@
 #include "ntstatus.inc"
 #include <orbis/AudioOut.h>
 #include <orbis/Pad.h>
+#include <orbis/SystemService.h>
 #include <orbis/UserService.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>

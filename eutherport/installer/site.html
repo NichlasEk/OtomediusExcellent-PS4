@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Otomedius-EutherPort · PS4 Installer</title>
+<style>
+  :root {
+    --cyan: #00eaff;
+    --pink: #ff3db8;
+    --gold: #ffbe4d;
+    --bg: #08091a;
+    --panel: rgba(10, 12, 34, 0.84);
+    --border: rgba(0, 234, 255, 0.38);
+    --text: #eef6ff;
+    --muted: #9bb4d4;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    color: var(--text);
+    background: var(--bg) url('/build/bg.jpg') center/cover fixed no-repeat;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 24px 16px 48px;
+  }
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(circle at 50% 25%, rgba(255,61,184,0.14), rgba(6,8,24,0.82) 72%);
+    pointer-events: none;
+    z-index: 0;
+  }
+  .wrap {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    max-width: 920px;
+  }
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .brand img {
+    width: 72px;
+    height: 72px;
+    border-radius: 14px;
+    border: 2px solid var(--cyan);
+    box-shadow: 0 0 22px rgba(0, 234, 255, 0.35);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.55rem;
+    letter-spacing: 0.04em;
+    background: linear-gradient(90deg, #fff, var(--cyan), var(--pink));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .brand .sub {
+    font-size: 0.86rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .btn {
+    background: rgba(15, 22, 54, 0.9);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 15px;
+    font-weight: 600;
+    font-size: 0.9rem;
+    cursor: pointer;
+    transition: transform .12s ease, border-color .15s, box-shadow .15s;
+  }
+  .btn:hover:not(:disabled) {
+    border-color: var(--cyan);
+    box-shadow: 0 0 14px rgba(0, 234, 255, 0.32);
+    transform: translateY(-1px);
+  }
+  .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, #00b8d9, #ff2ea6);
+    border: none;
+    color: #fff;
+    padding: 12px 22px;
+    font-size: 1rem;
+  }
+  .lang-btn.active { border-color: var(--gold); color: var(--gold); }
+  .card {
+    background: var(--panel);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 20px 22px;
+    margin-bottom: 16px;
+    box-shadow: 0 12px 36px rgba(0,0,0,0.45);
+  }
+  .eq-bar {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  #eqCanvas {
+    flex: 1;
+    height: 46px;
+    border-radius: 10px;
+    background: rgba(4, 6, 20, 0.7);
+    border: 1px solid rgba(255, 61, 184, 0.35);
+  }
+  .dropzone {
+    border: 2px dashed rgba(0, 234, 255, 0.55);
+    border-radius: 14px;
+    padding: 28px 18px;
+    text-align: center;
+    background: rgba(0, 234, 255, 0.04);
+    transition: background .15s, border-color .15s;
+  }
+  .dropzone.drag {
+    background: rgba(255, 61, 184, 0.14);
+    border-color: var(--pink);
+  }
+  .dropzone h2 { margin: 0 0 8px; font-size: 1.15rem; }
+  .dropzone p { margin: 0 0 16px; color: var(--muted); font-size: 0.92rem; }
+  .picker-row {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .progress-wrap { margin-top: 14px; }
+  .bar-bg {
+    height: 14px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.1);
+    overflow: hidden;
+    margin: 8px 0;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--cyan), var(--pink), var(--gold));
+    transition: width .2s ease;
+  }
+  .stage-line {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.9rem;
+    color: var(--cyan);
+    font-weight: 600;
+  }
+  .log {
+    margin-top: 12px;
+    background: rgba(4, 6, 18, 0.82);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 10px;
+    padding: 12px;
+    height: 210px;
+    overflow-y: auto;
+    font-family: ui-monospace, 'Cascadia Code', monospace;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    color: #cfe6ff;
+  }
+  .ok { color: #5dffb0; font-weight: 700; }
+  .err { color: #ff6b8b; font-weight: 700; }
+  .badge {
+    display: inline-block;
+    font-size: 0.75rem;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255, 190, 77, 0.16);
+    border: 1px solid rgba(255, 190, 77, 0.45);
+    color: var(--gold);
+    margin-left: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <img src="/build/art.png" alt="Otomedius-EutherPort">
+      <div>
+        <h1>OTOMEDIUS-EUTHERPORT <span class="badge">EPRT00061</span></h1>
+        <div class="sub" data-i18n="subtitle">Zero-Copyright PS4 Installer · Bygger OTMD00001 lokalt i webbläsaren</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="musicBtn" class="btn">♪ <span data-i18n="musicPlay">Spela musik</span></button>
+      <button id="langSv" class="btn lang-btn">SV</button>
+      <button id="langEn" class="btn lang-btn">EN</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="eq-bar">
+      <span style="font-size:0.85rem;color:var(--gold);font-weight:700;">★ Starlight Valkyrie</span>
+      <canvas id="eqCanvas" width="600" height="46"></canvas>
+    </div>
+    <div id="dropzone" class="dropzone">
+      <h2 data-i18n="dropTitle">Välj din Xbox 360 ISO-fil eller uppackad spelmapp</h2>
+      <p data-i18n="dropDesc">Stöder Otomedius Excellent (USA, default.xex SHA-256 8c219e3f...). All översättning, kompilering och länkning sker 100 % lokalt på din dator i WebAssembly.</p>
+      <div class="picker-row">
+        <button id="pickIsoBtn" class="btn btn-primary" data-i18n="pickIso">Välj Xbox 360 .ISO</button>
+        <button id="pickDirBtn" class="btn" data-i18n="pickDir">Välj uppackad mapp</button>
+      </div>
+      <input id="isoInput" type="file" accept=".iso" style="display:none">
+      <input id="dirInput" type="file" webkitdirectory multiple style="display:none">
+    </div>
+    <div class="progress-wrap">
+      <div class="stage-line">
+        <span id="stageText" data-i18n="ready">Redo — välj ISO eller spelmapp för att starta.</span>
+        <span id="pctText">0%</span>
+      </div>
+      <div class="bar-bg"><div id="barFill" class="bar-fill"></div></div>
+      <div id="logBox" class="log"></div>
+    </div>
+  </div>
+</div>
+
+<audio id="bgm" src="/build/music.ogg" loop preload="auto" crossorigin="anonymous"></audio>
+<script src="/build/xdvdfs.js"></script>
+<script>
+const EXPECTED_XEX_SHA = '8c219e3f5ce77a0efdee8c51f53f40fc33946f48367628ccd77e3c28e7dc3fda';
+const I18N = {
+  sv: {
+    subtitle: 'Apothic TECH presents · Zero-Copyright PS4 Installer · Bygger OTMD00001 lokalt i webbläsaren',
+    musicPlay: 'Spela musik',
+    musicPause: 'Pausa musik',
+    dropTitle: 'Välj din Xbox 360 ISO-fil eller uppackad spelmapp',
+    dropDesc: 'Stöder Otomedius Excellent (USA). All översättning, kompilering och länkning sker 100 % lokalt på din dator i WebAssembly.',
+    pickIso: 'Välj Xbox 360 .ISO',
+    pickDir: 'Välj uppackad mapp',
+    ready: 'Redo — välj ISO eller spelmapp för att starta.',
+    parsingIso: 'Läser Xbox 360 XDVDFS ISO...',
+    verifyingXex: 'Verifierar default.xex SHA-256...',
+    lifting: 'Lyfter PowerPC → C++ i WebAssembly (~25 s)...',
+    compiling: 'Kompilerar 77 enheter i WebAssembly',
+    linking: 'Länkar app.elf och skapar PS4 FSELF eboot.bin...',
+    uploadingData: 'Skickar speldata till PS4 (/data/otomedius/)...',
+    uploadingEboot: 'Skickar eboot.bin och monterar EutherPort-Otomedius.pkg på PS4...',
+    done: 'KLART! Öppna Package Installer på PS4 och installera /data/pkg/EutherPort-Otomedius.pkg',
+    badXex: 'Fel default.xex (SHA-256 matchar inte Otomedius Excellent USA).',
+    noXex: 'Kunde inte hitta default.xex i vald ISO/mapp.',
+  },
+  en: {
+    subtitle: 'Apothic TECH presents · Zero-Copyright PS4 Installer · Builds OTMD00001 locally in your browser',
+    musicPlay: 'Play music',
+    musicPause: 'Pause music',
+    dropTitle: 'Select your Xbox 360 ISO image or extracted game folder',
+    dropDesc: 'Supports Otomedius Excellent (USA). All lifting, compilation, and linking runs 100% locally on your PC in WebAssembly.',
+    pickIso: 'Select Xbox 360 .ISO',
+    pickDir: 'Select extracted folder',
+    ready: 'Ready — choose an ISO or game folder to begin.',
+    parsingIso: 'Reading Xbox 360 XDVDFS ISO...',
+    verifyingXex: 'Verifying default.xex SHA-256...',
+    lifting: 'Lifting PowerPC → C++ in WebAssembly (~25s)...',
+    compiling: 'Compiling 77 units in WebAssembly',
+    linking: 'Linking app.elf and building PS4 FSELF eboot.bin...',
+    uploadingData: 'Streaming game data to PS4 (/data/otomedius/)...',
+    uploadingEboot: 'Uploading eboot.bin and assembling EutherPort-Otomedius.pkg on PS4...',
+    done: 'DONE! Open Package Installer on PS4 and install /data/pkg/EutherPort-Otomedius.pkg',
+    badXex: 'Unsupported default.xex (SHA-256 does not match Otomedius Excellent USA).',
+    noXex: 'Could not find default.xex in the selected ISO/folder.',
+  }
+};
+
+let lang = localStorage.getItem('eutherport_lang') || 'sv';
+if (!I18N[lang]) lang = 'sv';
+const t = (k) => (I18N[lang] && I18N[lang][k]) || k;
+
+function applyLang() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    if (key === 'musicPlay' && !bgm.paused) el.textContent = t('musicPause');
+    else el.textContent = t(key);
+  });
+  document.getElementById('langSv').classList.toggle('active', lang === 'sv');
+  document.getElementById('langEn').classList.toggle('active', lang === 'en');
+}
+
+document.getElementById('langSv').onclick = () => { lang = 'sv'; localStorage.setItem('eutherport_lang', lang); applyLang(); };
+document.getElementById('langEn').onclick = () => { lang = 'en'; localStorage.setItem('eutherport_lang', lang); applyLang(); };
+
+// ---- Music + Web Audio FFT Equalizer with autoplay + first-interaction fallback ----
+const bgm = document.getElementById('bgm');
+const musicBtn = document.getElementById('musicBtn');
+const eqCanvas = document.getElementById('eqCanvas');
+const eqCtx = eqCanvas.getContext('2d');
+let audioCtx = null, analyser = null, freqData = null, eqStarted = false;
+
+function initAudioGraph() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  const src = audioCtx.createMediaElementSource(bgm);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 128;
+  freqData = new Uint8Array(analyser.frequencyBinCount);
+  src.connect(analyser);
+  analyser.connect(audioCtx.destination);
+  if (!eqStarted) {
+    eqStarted = true;
+    drawEq();
+  }
+}
+
+function drawEq() {
+  requestAnimationFrame(drawEq);
+  const w = eqCanvas.width, h = eqCanvas.height;
+  eqCtx.clearRect(0, 0, w, h);
+  const bars = 32;
+  const bw = w / bars;
+  if (analyser && !bgm.paused) {
+    analyser.getByteFrequencyData(freqData);
+  }
+  for (let i = 0; i < bars; i++) {
+    const v = (analyser && !bgm.paused) ? (freqData[i] / 255) : (0.08 + 0.04 * Math.sin(Date.now() * 0.004 + i * 0.5));
+    const bh = Math.max(3, v * (h - 6));
+    const grad = eqCtx.createLinearGradient(0, h - bh, 0, h);
+    grad.addColorStop(0, '#ff3db8');
+    grad.addColorStop(0.55, '#00eaff');
+    grad.addColorStop(1, '#3b2aff');
+    eqCtx.fillStyle = grad;
+    eqCtx.fillRect(i * bw + 2, h - bh, bw - 4, bh);
+  }
+}
+
+async function tryStartMusic() {
+  try {
+    initAudioGraph();
+    if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
+    await bgm.play();
+    applyLang();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+musicBtn.onclick = async () => {
+  if (bgm.paused) await tryStartMusic();
+  else { bgm.pause(); applyLang(); }
+};
+
+window.addEventListener('load', async () => {
+  applyLang();
+  drawEq();
+  const ok = await tryStartMusic();
+  if (!ok) {
+    const unlock = async () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+      if (bgm.paused) await tryStartMusic();
+    };
+    window.addEventListener('pointerdown', unlock, { once: true });
+    window.addEventListener('keydown', unlock, { once: true });
+  }
+});
+
+// ---- Logging & Progress ----
+const logBox = document.getElementById('logBox');
+const stageText = document.getElementById('stageText');
+const pctText = document.getElementById('pctText');
+const barFill = document.getElementById('barFill');
+
+function log(msg, cls) {
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  logBox.appendChild(line);
+  logBox.scrollTop = logBox.scrollHeight;
+}
+function setProgress(text, pct) {
+  stageText.textContent = text;
+  const p = Math.max(0, Math.min(100, pct));
+  pctText.textContent = p.toFixed(1) + '%';
+  barFill.style.width = p + '%';
+}
+
+// ---- IndexedDB cache for verified .o objects ----
+function openCacheDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('otomedius-eutherport-cache-v1', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('objects');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  });
+}
+async function idbGet(db, key) {
+  if (!db) return null;
+  return new Promise(res => {
+    const tx = db.transaction('objects', 'readonly');
+    const r = tx.objectStore('objects').get(key);
+    r.onsuccess = () => res(r.result || null);
+    r.onerror = () => res(null);
+  });
+}
+async function idbPut(db, key, val) {
+  if (!db) return;
+  return new Promise(res => {
+    const tx = db.transaction('objects', 'readwrite');
+    tx.objectStore('objects').put(val, key);
+    tx.oncomplete = () => res();
+    tx.onerror = () => res();
+  });
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]);
+function sha256Pure(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const len = bytes.length;
+  const total = ((len + 9 + 63) & ~63);
+  const buf = new Uint8Array(total);
+  buf.set(bytes);
+  buf[len] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(total - 8, Math.floor(len / 0x20000000), false);
+  dv.setUint32(total - 4, (len << 3) >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i-15] >>> 7) | (w[i-15] << 25)) ^ ((w[i-15] >>> 18) | (w[i-15] << 14)) ^ (w[i-15] >>> 3);
+      const s1 = ((w[i-2] >>> 17) | (w[i-2] << 15)) ^ ((w[i-2] >>> 19) | (w[i-2] << 13)) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0,h1,h2,h3,h4,h5,h6,h7].map(v => v.toString(16).padStart(8, '0')).join('');
+}
+
+async function sha256Hex(buf) {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const d = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return sha256Pure(buf);
+}
+
+async function fetchTsv(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`);
+  const txt = await res.text();
+  return txt.trim().split('\n').filter(Boolean).map(line => {
+    const [name, size, sha] = line.split('\t');
+    return { name, size: Number(size), sha };
+  });
+}
+
+function workerCall(worker, payload, transfer = []) {
+  return new Promise((resolve, reject) => {
+    const id = Math.random().toString(36).slice(2);
+    const onMsg = (ev) => {
+      if (ev.data.log) { log(ev.data.log.trim()); return; }
+      if (ev.data.id !== id) return;
+      worker.removeEventListener('message', onMsg);
+      if (ev.data.ok) resolve(ev.data);
+      else reject(new Error(ev.data.error || 'Worker error'));
+    };
+    worker.addEventListener('message', onMsg);
+    worker.postMessage({ ...payload, id }, transfer);
+  });
+}
+
+let busy = false;
+async function runPipeline(source) {
+  if (busy) return;
+  busy = true;
+  document.getElementById('pickIsoBtn').disabled = true;
+  document.getElementById('pickDirBtn').disabled = true;
+  try {
+    let entries = []; // { path, size, getBlob() }
+    if (source.type === 'iso') {
+      setProgress(t('parsingIso'), 2);
+      log(`ISO: ${source.file.name} (${(source.file.size / 1e9).toFixed(2)} GB)`);
+      const parsed = await XdvdfsReader.parseXdvdfs(source.file);
+      entries = parsed.files.map(f => ({
+        path: f.path,
+        size: f.size,
+        getBlob: () => source.file.slice(f.offset, f.offset + f.size)
+      }));
+      log(`XDVDFS: ${entries.length} files discovered (partition @ 0x${parsed.partOff.toString(16)})`);
+    } else {
+      const files = Array.from(source.files);
+      // Strip common root folder prefix (e.g. "Otomedius/")
+      const firstSlash = files[0].webkitRelativePath.indexOf('/');
+      const prefix = firstSlash >= 0 ? files[0].webkitRelativePath.slice(0, firstSlash + 1) : '';
+      entries = files.map(f => ({
+        path: f.webkitRelativePath.startsWith(prefix) ? f.webkitRelativePath.slice(prefix.length) : f.name,
+        size: f.size,
+        getBlob: () => f
+      }));
+      log(`Folder: ${entries.length} files selected`);
+    }
+
+    const xexEntry = entries.find(e => e.path.toLowerCase() === 'default.xex');
+    if (!xexEntry) throw new Error(t('noXex'));
+
+    setProgress(t('verifyingXex'), 5);
+    const xexBuf = await xexEntry.getBlob().arrayBuffer();
+    const xexSha = await sha256Hex(xexBuf);
+    log(`default.xex SHA-256 = ${xexSha}`);
+    if (xexSha !== EXPECTED_XEX_SHA) throw new Error(t('badXex'));
+
+    const expectedObjects = await fetchTsv('/build/objects.tsv');
+    const expectedExec = (await fetchTsv('/build/executable.tsv'))[0];
+    const objMap = new Map(expectedObjects.map(o => [o.name, o]));
+
+    // 1. Lift default.xex in WASM
+    setProgress(t('lifting'), 8);
+    const liftWorker = new Worker('/build/worker.js');
+    const lifted = await workerCall(liftWorker, { cmd: 'lift', xexBuffer: xexBuf }, [xexBuf]);
+    liftWorker.terminate();
+    log(`Lifted ${Object.keys(lifted.generated).length} C++/H files + 4 boot blobs.`);
+
+    // 2. Compile 77 units in parallel Web Workers (with IndexedDB cache)
+    const db = await openCacheDb();
+    const units = expectedObjects.map(o => o.name.replace(/\.o$/, ''));
+    const compiled = {};
+    const pending = [];
+    for (const unit of units) {
+      const objName = unit + '.o';
+      const exp = objMap.get(objName);
+      const cached = await idbGet(db, `${objName}:${exp.sha}`);
+      if (cached && cached.byteLength === exp.size) {
+        compiled[objName] = cached;
+      } else {
+        pending.push(unit);
+      }
+    }
+    let doneCount = units.length - pending.length;
+    if (doneCount > 0) log(`IndexedDB cache hit: ${doneCount}/${units.length} object files.`);
+
+    const numWorkers = Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 4) >> 1), pending.length);
+    if (pending.length > 0) {
+      let nextIdx = 0;
+      const workers = Array.from({ length: numWorkers }, () => new Worker('/build/worker.js'));
+      await Promise.all(workers.map(async (w) => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= pending.length) break;
+          const unit = pending[idx];
+          const objName = unit + '.o';
+          const files = {
+            'otomedius_excellent_pch.h': lifted.generated['otomedius_excellent_pch.h'],
+            [unit]: lifted.generated[unit]
+          };
+          if (unit === 'otomedius_excellent_init.cpp') {
+            files['otomedius_excellent_init.h'] = lifted.generated['otomedius_excellent_init.h'];
+            files['otomedius_excellent_funcs.h'] = lifted.generated['otomedius_excellent_funcs.h'];
+          } else {
+            const uNum = unit.split('.')[1];
+            const fh = `otomedius_excellent_funcs.${uNum}.h`;
+            files[fh] = lifted.generated[fh];
+          }
+          const res = await workerCall(w, { cmd: 'compile', unit, files });
+          const exp = objMap.get(objName);
+          if (res.sha256 !== exp.sha || res.buffer.byteLength !== exp.size) {
+            throw new Error(`Hash mismatch for ${objName}: got ${res.sha256}, expected ${exp.sha}`);
+          }
+          compiled[objName] = res.buffer;
+          await idbPut(db, `${objName}:${exp.sha}`, res.buffer);
+          doneCount++;
+          const pct = 12 + (doneCount / units.length) * 53;
+          setProgress(`${t('compiling')} (${doneCount}/${units.length})...`, pct);
+          if (doneCount % 10 === 0 || doneCount === units.length) {
+            log(`Compiled & verified ${doneCount}/${units.length} units`);
+          }
+        }
+        w.terminate();
+      }));
+    }
+
+    // 3. Link app.elf + FSELF eboot.bin in WASM
+    setProgress(t('linking'), 68);
+    const linkWorker = new Worker('/build/worker.js');
+    const unitOrder = expectedObjects.map(o => o.name);
+    const linked = await workerCall(linkWorker, {
+      cmd: 'link',
+      boot: lifted.boot,
+      unitOrder,
+      objects: compiled
+    });
+    linkWorker.terminate();
+    if (linked.sha256 !== expectedExec.sha || linked.buffer.byteLength !== expectedExec.size) {
+      throw new Error(`eboot.bin hash mismatch: ${linked.sha256} != ${expectedExec.sha}`);
+    }
+    log(`Verified eboot.bin (${(linked.buffer.byteLength / 1e6).toFixed(2)} MB, SHA-256 OK!)`, 'ok');
+
+    // 4. Stream game data to PS4 /data/otomedius/ (smart /has skip!)
+    setProgress(t('uploadingData'), 72);
+    const dataEntries = entries.filter(e => e.path.toLowerCase() !== 'default.xex');
+    let uploaded = 0, skipped = 0;
+    for (let i = 0; i < dataEntries.length; i++) {
+      const e = dataEntries[i];
+      const q = `path=${encodeURIComponent(e.path)}&size=${e.size}`;
+      const hasRes = await fetch('/has?' + q);
+      if (hasRes.ok && (await hasRes.text()).trim() === '1') {
+        skipped++;
+      } else {
+        const up = await fetch('/upload/file?path=' + encodeURIComponent(e.path), {
+          method: 'POST',
+          body: e.getBlob()
+        });
+        if (!up.ok) throw new Error(`Upload failed for ${e.path}: ${await up.text()}`);
+        uploaded++;
+      }
+      if ((i + 1) % 50 === 0 || i + 1 === dataEntries.length) {
+        const pct = 72 + ((i + 1) / dataEntries.length) * 23;
+        setProgress(`${t('uploadingData')} (${i + 1}/${dataEntries.length}, skip ${skipped})`, pct);
+      }
+    }
+    log(`Game data synced: ${uploaded} uploaded, ${skipped} already on PS4.`);
+
+    // 5. Upload eboot.bin and assemble final PKG on PS4
+    setProgress(t('uploadingEboot'), 96);
+    const pkgRes = await fetch('/upload/eboot.bin', {
+      method: 'POST',
+      body: new Uint8Array(linked.buffer)
+    });
+    const pkgText = await pkgRes.text();
+    if (!pkgRes.ok) throw new Error(`PS4 PKG assembly failed: ${pkgText}`);
+
+    setProgress(t('done'), 100);
+    log(pkgText, 'ok');
+    log(t('done'), 'ok');
+  } catch (err) {
+    log('ERROR: ' + (err && err.message ? err.message : String(err)), 'err');
+    setProgress('Error: ' + (err && err.message ? err.message : String(err)), 0);
+  } finally {
+    busy = false;
+    document.getElementById('pickIsoBtn').disabled = false;
+    document.getElementById('pickDirBtn').disabled = false;
+  }
+}
+
+document.getElementById('pickIsoBtn').onclick = () => document.getElementById('isoInput').click();
+document.getElementById('pickDirBtn').onclick = () => document.getElementById('dirInput').click();
+document.getElementById('isoInput').onchange = (e) => { if (e.target.files[0]) runPipeline({ type: 'iso', file: e.target.files[0] }); };
+document.getElementById('dirInput').onchange = (e) => { if (e.target.files.length) runPipeline({ type: 'dir', files: e.target.files }); };
+
+const dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+dz.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dz.classList.remove('drag');
+  const f = e.dataTransfer.files[0];
+  if (f && f.name.toLowerCase().endsWith('.iso')) runPipeline({ type: 'iso', file: f });
+  else if (e.dataTransfer.files.length > 1) runPipeline({ type: 'dir', files: e.dataTransfer.files });
+});
+</script>
+</body>
+</html>

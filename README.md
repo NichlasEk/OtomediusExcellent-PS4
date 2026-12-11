@@ -1,4 +1,20 @@
-# Otomedius Excellent
+# Otomedius Excellent — PS4 Static Recompilation (EutherPort)
+
+**Apothic TECH presents** — a static Xbox 360 → PlayStation 4 recompilation of **Otomedius Excellent (USA)** with a 100% zero-copyright **EutherPort** browser installer.
+
+## Quick Start (PS4 Release)
+
+1. Download **`Otomedius-EutherPort.pkg`** (`EPRT00061`) from the [GitHub Releases](https://github.com/NichlasEk/OtomediusExcellent-PS4/releases) page and install it on your PS4.
+2. Launch **Otomedius-EutherPort** on your PS4 — a LAN URL and QR code will appear on your TV.
+3. Open that URL in a PC browser on the same local network and select your own legal **Otomedius Excellent (USA)** Xbox 360 `.iso` (or extracted game folder).
+4. Your browser lifts PowerPC → C++, compiles all 77 units, links `eboot.bin` locally in WebAssembly, streams your game data to `/data/otomedius/`, and assembles **`/data/pkg/EutherPort-Otomedius.pkg`** (`OTMD00001`) on the PS4.
+5. Install **`EutherPort-Otomedius.pkg`** via Package Installer and play!
+
+See [eutherport/README.md](eutherport/README.md) for the full zero-copyright architecture and build instructions.
+
+---
+
+## Development & Build Notes
 
 Porten byggs i [XenonReComp](https://github.com/NichlasEk/XenonReComp). Klona huvudrepot med `--recurse-submodules` och kör kommandona nedan från dess rot.
 
