@@ -2,6 +2,12 @@
 
 **Apothic TECH presents** — a static Xbox 360 → PlayStation 4 recompilation of **Otomedius Excellent (USA)** with a 100% zero-copyright **EutherPort** browser installer.
 
+## Screenshots
+
+| Stage 1 (3D City Gameplay) | Stage 1 (Warp-In) | Intro FMV |
+| :---: | :---: | :---: |
+| ![Stage 1 City](docs/screenshots/stage1-city.png) | ![Stage 1 Warp-In](docs/screenshots/stage1-warp.png) | ![Intro FMV](docs/screenshots/intro.png) |
+
 ## Quick Start (PS4 Release)
 
 1. Download **`Otomedius-EutherPort.pkg`** (`EPRT00061`) from the [GitHub Releases](https://github.com/NichlasEk/OtomediusExcellent-PS4/releases) page and install it on your PS4.
