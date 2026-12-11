@@ -314,11 +314,14 @@ Worker workers[worker_capacity];
 struct Mutant {
     char name[128];
     u32 handle;
-    u32 owner;
-    u32 depth;
+    std::atomic<u32> owner{0};
+    std::atomic<u32> waiters{0};
+    u32 depth{0};
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 };
 Mutant mutants[16];
-unsigned mutant_count;
+std::atomic<unsigned> mutant_count{0};
 struct XenosRing {
     u8* data;
     u8* writeback;
@@ -1782,7 +1785,8 @@ REX_EXTERN(__imp__ObOpenObjectByName) {
     object_name(ctx.r3.u32, name);
     u8* out = checked(ctx.r6.u32, 4);
     ctx.r3.u64 = rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND;
-    for (unsigned i = 0; i < mutant_count; ++i) {
+    const unsigned mc = mutant_count.load(std::memory_order_relaxed);
+    for (unsigned i = 0; i < mc; ++i) {
         if (!std::strcmp(mutants[i].name, name)) {
             write_word(out, mutants[i].handle);
             ctx.r3.u64 = 0;
@@ -1794,17 +1798,20 @@ REX_EXTERN(__imp__ObOpenObjectByName) {
 
 REX_EXTERN(__imp__NtCreateMutant) {
     KernelLock guard;
-    if (mutant_count == sizeof(mutants) / sizeof(*mutants)) stop("mutant table full");
-    Mutant& mutant = mutants[mutant_count];
+    const unsigned mc = mutant_count.load(std::memory_order_relaxed);
+    if (mc == sizeof(mutants) / sizeof(*mutants)) stop("mutant table full");
+    Mutant& mutant = mutants[mc];
     object_name(ctx.r4.u32, mutant.name);
-    for (unsigned i = 0; i < mutant_count; ++i)
+    for (unsigned i = 0; i < mc; ++i)
         if (!std::strcmp(mutants[i].name, mutant.name)) stop("duplicate diagnostic mutant");
     mutant.handle = next_handle;
-    mutant.owner = ctx.r5.u32 ? thread_address(ctx) : 0;
-    mutant.depth = mutant.owner ? 1 : 0;
+    const u32 init_owner = ctx.r5.u32 ? thread_address(ctx) : 0;
+    mutant.owner.store(init_owner, std::memory_order_relaxed);
+    mutant.waiters.store(0, std::memory_order_relaxed);
+    mutant.depth = init_owner ? 1 : 0;
     write_word(checked(ctx.r3.u32, 4), next_handle);
     next_handle += 4;
-    ++mutant_count;
+    mutant_count.store(mc + 1, std::memory_order_release);
     ctx.r3.u64 = 0;
     reached("NtCreateMutant", ctx);
 }
@@ -2526,26 +2533,50 @@ REX_EXTERN(__imp__NtWaitForSingleObjectEx) {
 #ifdef OTOMEDIUS_GNM
     if (ctx.r13.u32 == pcr_address && deferred_effect_mask) flush_deferred_effect_wakes();
 #endif
-    KernelLock guard;
     const u32 handle = ctx.r3.u32;
-    Worker* thread = find_worker(thread_address(ctx), true);
-    u8* event = find_wait_object(handle);
     if (ctx.r4.u32 > 1 || ctx.r5.u32 > 1)
         stop("unsupported event wait", 1, u32(ctx.lr));
-    reached("NtWaitForSingleObjectEx", ctx);
-    if (!event) {
-        for (unsigned i = 0; i < mutant_count; ++i) {
+    // Lock-free Dekker CAS fast-path for Mutants (never touches global kernel_lock).
+    {
+        const unsigned mc = mutant_count.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < mc; ++i) {
             Mutant& mutant = mutants[i];
             if (mutant.handle != handle) continue;
             const u32 owner = thread_address(ctx);
-            while (mutant.owner && mutant.owner != owner) guard.wait();
-            mutant.owner = owner;
-            ++mutant.depth;
+            u32 expected = 0;
+            if (mutant.owner.compare_exchange_strong(expected, owner, std::memory_order_acquire, std::memory_order_relaxed)) {
+                mutant.depth = 1;
+                ctx.r3.u64 = 0;
+                reached("NtWaitForSingleObjectEx", ctx);
+                return;
+            }
+            if (expected == owner) {
+                ++mutant.depth;
+                ctx.r3.u64 = 0;
+                reached("NtWaitForSingleObjectEx", ctx);
+                return;
+            }
+            if (pthread_mutex_lock(&mutant.mutex)) stop("mutant lock failed");
+            mutant.waiters.fetch_add(1, std::memory_order_seq_cst);
+            for (;;) {
+                expected = 0;
+                if (mutant.owner.compare_exchange_strong(expected, owner, std::memory_order_acquire, std::memory_order_relaxed))
+                    break;
+                if (pthread_cond_wait(&mutant.cond, &mutant.mutex)) stop("mutant wait failed");
+            }
+            mutant.waiters.fetch_sub(1, std::memory_order_relaxed);
+            pthread_mutex_unlock(&mutant.mutex);
+            mutant.depth = 1;
             ctx.r3.u64 = 0;
+            reached("NtWaitForSingleObjectEx", ctx);
             return;
         }
-        stop("unsupported wait handle", 1, u32(ctx.lr));
     }
+    KernelLock guard;
+    Worker* thread = find_worker(thread_address(ctx), true);
+    u8* event = find_wait_object(handle);
+    reached("NtWaitForSingleObjectEx", ctx);
+    if (!event) stop("unsupported wait handle", 1, u32(ctx.lr));
     if (thread && !read_word(event + 4)) {
         thread->wait_handle = handle;
         observe_workers();
@@ -2945,15 +2976,20 @@ REX_EXTERN(__imp__KeResetEvent) {
 }
 
 REX_EXTERN(__imp__NtReleaseMutant) {
-    KernelLock guard;
     const u32 owner = thread_address(ctx);
-    for (unsigned i = 0; i < mutant_count; ++i) {
+    const unsigned mc = mutant_count.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < mc; ++i) {
         Mutant& mutant = mutants[i];
         if (mutant.handle != ctx.r3.u32) continue;
-        if (mutant.owner != owner || !mutant.depth) stop("unexpected mutant owner");
+        if (mutant.owner.load(std::memory_order_relaxed) != owner || !mutant.depth)
+            stop("unexpected mutant owner");
         if (!--mutant.depth) {
-            mutant.owner = 0;
-            guard.notify();
+            mutant.owner.store(0, std::memory_order_seq_cst);
+            if (mutant.waiters.load(std::memory_order_seq_cst)) {
+                if (pthread_mutex_lock(&mutant.mutex)) stop("mutant unlock lock failed");
+                pthread_cond_signal(&mutant.cond);
+                pthread_mutex_unlock(&mutant.mutex);
+            }
         }
         ctx.r3.u64 = 0;
         reached("NtReleaseMutant", ctx);
@@ -4348,11 +4384,121 @@ extern "C" void sub_822B74B8(PPCContext& ctx, uint8_t* base) {
     profile_effect_call<4, __imp__sub_822B74B8>(ctx, base);
 }
 
-// Replace busy-spin RtlTryEnterCriticalSection in sub_82292670 with blocking RtlEnterCriticalSection.
+// Lock-free atomic work-stealer for sub_82292670 + single-lock batch-wake for sub_822920C0.
+static u32 g_92670_arr1 = 0;
+static u32 g_92670_arr2 = 0;
+static float g_92670_dt = 0.0f;
+static std::atomic<i32> g_92670_cnt1{0};
+static std::atomic<i32> g_92670_cnt2{0};
+
+extern "C" void sub_8227D780(PPCContext&, uint8_t*);
+extern "C" void sub_82292830(PPCContext&, uint8_t*);
 extern "C" void __imp__sub_82292670(PPCContext&, uint8_t*);
 extern "C" void sub_82292670(PPCContext& ctx, uint8_t* base) {
-    if (ctx.r3.u32 == 0) ctx.r3.u64 = 1;
-    __imp__sub_82292670(ctx, base);
+    const u64 saved_lr = ctx.lr;
+    const u32 arr1 = g_92670_arr1;
+    const u32 arr2 = g_92670_arr2;
+    const f64 dt = f64(g_92670_dt);
+    for (;;) {
+        const i32 idx = g_92670_cnt1.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (idx < 0) break;
+        ctx.r3.u64 = arr1 + u32(idx) * 1500u;
+        ctx.f1.f64 = dt;
+        sub_8227D780(ctx, base);
+    }
+    for (;;) {
+        const i32 idx = g_92670_cnt2.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (idx < 0) break;
+        ctx.r3.u64 = arr2 + u32(idx) * 596u;
+        ctx.f1.f64 = dt;
+        sub_82292830(ctx, base);
+    }
+    ctx.lr = saved_lr;
+}
+
+extern "C" void __imp__sub_822920C0(PPCContext&, uint8_t*);
+extern "C" void sub_82291618(PPCContext&, uint8_t*);
+extern "C" void sub_822920C0(PPCContext& ctx, uint8_t* base) {
+    if (ctx.r13.u32 != pcr_address) {
+        __imp__sub_822920C0(ctx, base);
+        return;
+    }
+    const u32 r3 = ctx.r3.u32;
+    const u32 r4 = ctx.r4.u32;
+    if (read_word(base + r4) == 0) return;
+    const u64 saved_lr = ctx.lr;
+    const f64 f1 = ctx.f1.f64;
+    if (read_word(base + r3 + 8u) != r4) {
+        write_word(base + r3 + 8u, r4);
+        u32 i = 0;
+        while (i < read_word(base + r3)) {
+            ctx.r3.u64 = read_word(base + r3 + 4u) + i * 1500u;
+            ctx.r4.u64 = read_word(base + r3 + 8u);
+            sub_82291618(ctx, base);
+            ++i;
+        }
+    }
+    const u32 cnt1 = read_word(base + r3 + 0u);
+    const u32 arr1 = read_word(base + r3 + 4u);
+    const u32 cnt2 = read_word(base + r3 + 32u);
+    const u32 arr2 = read_word(base + r3 + 36u);
+    u32 scale_bits = read_word(base + r3 + 16u);
+    float scale_f;
+    std::memcpy(&scale_f, &scale_bits, 4);
+    const float dt = float(f64(scale_f) * f1);
+    u32 dt_bits;
+    std::memcpy(&dt_bits, &dt, 4);
+    write_word(base + 0x82711D30u + 0u, arr1);
+    write_word(base + 0x82711D30u + 4u, 0u);
+    write_word(base + 0x82711D30u + 8u, arr2);
+    write_word(base + 0x82711D30u + 12u, 0u);
+    write_word(base + 0x82711D30u + 16u, dt_bits);
+    g_92670_arr1 = arr1;
+    g_92670_arr2 = arr2;
+    g_92670_dt = dt;
+    g_92670_cnt1.store(i32(cnt1), std::memory_order_release);
+    g_92670_cnt2.store(i32(cnt2), std::memory_order_release);
+    if (cnt1 + cnt2 <= 2u) {
+        ctx.r3.u64 = 0;
+        sub_82292670(ctx, base);
+        ctx.lr = saved_lr;
+        return;
+    }
+    // Wake all 3 workers under a single KernelLock, flushing EVFs outside the lock.
+    {
+        PendingEvfWakes wakes;
+        {
+            KernelLock guard;
+            const u64 now = fast_tsc();
+            for (u32 k = 0; k < 3; ++k) {
+                const u32 h = read_word(base + 0x82711D18u + k * 4u);
+                const int slot = find_event_slot(h);
+                if (slot >= 0) {
+                    u8* ev = guest_base + event_objects + unsigned(slot) * event_stride;
+                    event_last_signal_tsc[slot].store(now, std::memory_order_relaxed);
+                    if (!read_word(ev + 4)) {
+                        write_word(ev + 4, 1);
+                        if (event_waiters[slot].load(std::memory_order_relaxed)) notify_event_collect(ev, wakes);
+                    }
+                }
+            }
+        }
+        wakes.flush();
+    }
+    ctx.r3.u64 = 0;
+    sub_82292670(ctx, base);
+    if (deferred_effect_mask) flush_deferred_effect_wakes();
+    {
+        KernelLock guard;
+        u8* done_evs[3];
+        for (u32 k = 0; k < 3; ++k) {
+            const u32 h = read_word(base + 0x82711D24u + k * 4u);
+            done_evs[k] = find_wait_object(h);
+            if (!done_evs[k]) unbound("invalid 920C0 done handle", ctx);
+        }
+        wait_events(done_evs, 3, true, 0, ctx, guard);
+    }
+    ctx.lr = saved_lr;
 }
 
 // Native SSSE3 big-endian 4x4 float matrix multiply (out = A * B) for any alignment.
