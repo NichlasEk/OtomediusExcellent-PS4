@@ -1,0 +1,29 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Otomedius Excellent",
+  "system": "Xbox 360",
+  "type": "recomp",
+  "project": "OtomediusExcellent-PS4",
+  "status": "released",
+  "targets": [
+    "PS4"
+  ],
+  "maintainers": [
+    {
+      "name": "NichlasEk",
+      "link": "https://github.com/NichlasEk"
+    }
+  ],
+  "notes": "Use the US Xbox 360 disc with EutherPort. The title ID is 4B4E083A.",
+  "links": [
+    {
+      "label": "Releases",
+      "url": "https://github.com/NichlasEk/OtomediusExcellent-PS4/releases"
+    }
+  ],
+  "toolchain": "ReXGlue",
+  "original": {
+    "region": "USA",
+    "revision": "0.0.0.4"
+  }
+}
